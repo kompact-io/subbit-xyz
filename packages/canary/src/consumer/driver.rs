@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 
 use super::fsm::{Action, Event, Fsm, Status};
 
+#[cfg(test)]
 pub fn drive(
     f: &mut impl Fsm,
     start: Instant,

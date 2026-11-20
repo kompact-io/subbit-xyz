@@ -2,6 +2,7 @@
 members = [
   "packages/build-info",
   "packages/config",
+  "packages/telemetry",
   "packages/core",
   "packages/cost",
   "packages/l1-dto",
@@ -9,6 +10,7 @@ members = [
   "packages/index-dto",
   "packages/conformance",
   "packages/tx",
+  "packages/floe",
   "packages/gate",
   "packages/gate-client",
   "packages/stamp",
@@ -118,6 +120,8 @@ subbit-l2-dto = { path = "packages/l2-dto", default-features = false }
 subbit-index = { path = "packages/index", default-features = false }
 subbit-index-dto = { path = "packages/index-dto", default-features = false }
 subbit-stamp = { path = "packages/stamp", default-features = false }
+subbit-telemetry = { path = "packages/telemetry", default-features = false }
+subbit-floe = { path = "packages/floe", default-features = false }
 subbit-gate = { path = "packages/gate", default-features = false }
 subbit-tx = { path = "packages/tx", default-features = false }
 # Self-contained embedded-wallet crate (plan-embedded-wallet.md) -- a

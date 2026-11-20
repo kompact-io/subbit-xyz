@@ -25,6 +25,7 @@ rand.workspace = true
 reqwest.workspace = true
 reqwest-middleware.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = [
   "rt-multi-thread",
@@ -33,6 +34,7 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 toml.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 
 cardano-sdk = { workspace = true, features = ["serde"] }
@@ -41,12 +43,13 @@ floe-client = { workspace = true, default-features = false, features = [
 ] }
 subbit-claim = { workspace = true }
 subbit-config = { workspace = true, features = ["clap"] }
-subbit-console = { workspace = true, default-features = false, features = [
-  "admin",
-] }
+subbit-console = { workspace = true, default-features = false }
 subbit-core = { workspace = true, features = ["serde"] }
+subbit-floe = { workspace = true }
 subbit-index = { workspace = true, features = ["native"] }
-subbit-wallet = { workspace = true, default-features = false }
+subbit-wallet = { workspace = true, default-features = false, features = [
+  "tokio",
+] }
 subbit-stamp = { workspace = true, features = [
   "reqwest",
   "local",

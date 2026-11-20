@@ -48,6 +48,8 @@ pub async fn run(l2_seed: [u8; 32], scan_consumers: usize, mut chain: Chain) -> 
 fn known_seeds(l2_seed: &[u8; 32], scan_consumers: usize) -> Vec<[u8; 32]> {
     let mut seeds = vec![identity::provider_seed(l2_seed)];
     for i in 0..scan_consumers {
+        // `--status`/`--tidy` only scan consumer indices below `scan_consumers` -- a longer
+        // run (see `spawn_threshold`) needs it raised to cover every index it spawned.
         seeds.push(identity::consumer_seed(l2_seed, i));
     }
     seeds

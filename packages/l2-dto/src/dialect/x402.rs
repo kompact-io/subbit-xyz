@@ -18,4 +18,4 @@ mod request;
 pub use request::{Payload, Request};
 
 mod response;
-pub use response::{Response, SubbitExtension, extension, settlement};
+pub use response::{Response, SubbitExtension, from_settlement_response, to_settlement_response};

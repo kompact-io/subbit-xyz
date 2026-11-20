@@ -1,16 +1,16 @@
-//! Tx tab: building -- staging an Open/Want and checking out.
-//! "History"/lineage display is a Channels-tab concern instead (see
-//! `channels::lineage`'s own doc): Tx is purely the acting side,
-//! Channels is purely the observing side (live snapshot *and* full
-//! lineage, both are "what do I see"). The actual staging/pick/build
-//! state lives in `subbit_tx::queue::Queue` directly now -- no console-
-//! level wrapper (`Basket` is gone; it was pure delegation). `Ctx`'s
-//! own `basket_*`/`basketXxx` method names stay as they are (not
-//! renamed to `queue_*`) to avoid a wide, low-value rename across
-//! every already-shipped identifier in `wasm.rs`/`main.rs`/`app.js`.
+//! Acting on the chain: `submit` (and its `sync_and_submit` wrapper)
+//! drain the queue into transactions; `plain` is everything that is not a
+//! channel step -- reference-script upload/teardown, a plain payment, a
+//! sweep. Observing the chain (live snapshot and full lineage) is the
+//! `channels` module's job instead.
+//!
+//! The queue itself is `subbit_tx::queue::Queue`, used directly through
+//! `Ctx`'s `queue_*` methods; there is no console-level wrapper.
 
 mod submit;
-pub use submit::submit;
+pub use submit::{submit, sync_and_submit};
 
 mod plain;
-pub use plain::{send_payment, sweep, teardown_reference_script, upload_reference_script};
+pub use plain::{
+    send_payment, send_payments, sweep, teardown_reference_script, upload_reference_script,
+};

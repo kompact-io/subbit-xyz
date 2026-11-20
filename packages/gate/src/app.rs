@@ -9,7 +9,7 @@
 //! real, unmodified router in-process -- see
 //! `benches/worker_threads.rs`.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -21,11 +21,12 @@ use axum::{
 };
 use tokio::sync::Semaphore;
 
-use crate::{Backing, Ctx, Keytag, wire::Wire};
+use crate::{Backing, Ctx, Keytag, config::HealthConfig, wire::Wire};
 
 #[derive(Clone)]
 pub struct AppState {
     pub ctx: Arc<Ctx>,
+    pub health: HealthConfig,
     /// Caps how many `handle_spend`/`handle_refund` calls run on
     /// `spawn_blocking` OS threads at once. Profiling (back-of-envelope
     /// calc in `results.md`) found tokio's blocking pool otherwise
@@ -42,21 +43,48 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(ctx: Arc<Ctx>) -> Self {
+    pub fn new(ctx: Arc<Ctx>, health: HealthConfig) -> Self {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
         Self {
             ctx,
+            health,
             blocking_limit: Arc::new(Semaphore::new(cores)),
         }
     }
 }
 
+impl subbit_telemetry::Ready for AppState {
+    fn ready(&self) -> Result<(), String> {
+        self.ctx.ready(self.health.max_index_staleness)
+    }
+}
+
+/// The private `GET /metrics` router, for its own listener (see
+/// `Config::metrics`). The render runs on a blocking thread: the
+/// channel scan it may trigger reads the whole table.
+pub fn metrics_router(state: AppState, channel_scan_interval: Duration) -> Router {
+    Router::new().route(
+        "/metrics",
+        get(move || {
+            let ctx = state.ctx.clone();
+            async move {
+                let body =
+                    tokio::task::spawn_blocking(move || ctx.render_metrics(channel_scan_interval))
+                        .await
+                        .unwrap_or_else(|_| panic!("render_metrics panicked"));
+                subbit_telemetry::metrics_response(body)
+            }
+        }),
+    )
+}
+
 /// One shared resource-guard path per verb, not a route tree per
 /// dialect: `Ctx::handle_spend`/`Ctx::handle_refund` each select a
 /// dialect from headers themselves. Admin routes are dialect-
-/// independent and always mounted.
+/// independent and always mounted. `/health/*` is public and free of
+/// db access (`Ctx::ready`).
 pub fn router(state: AppState) -> Router {
     let v1 = Router::<AppState>::new()
         .route("/spend/{*path}", get(handle_spend))
@@ -78,7 +106,8 @@ pub fn router(state: AppState) -> Router {
         // discovery path too, so a consumer can hit either without
         // a proxy translating between them.
         .route(subbit_l2_dto::WELL_KNOWN_PATH, get(handle_terms))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(subbit_telemetry::health_router(state))
 }
 
 async fn handle_spend(
@@ -219,40 +248,42 @@ async fn handle_index(State(state): State<AppState>, body: Bytes) -> AxumRespons
     }
 }
 
-async fn handle_ious(State(state): State<AppState>) -> AxumResponse {
-    let Ok(ious) = state.ctx.ious() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "db error".to_string()).into_response();
-    };
-    let Ok(body) = minicbor::to_vec(ious) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "encode failed".to_string(),
+/// Admin read failures: both are server-side, both 500, both logged
+/// by `#[instrument(err)]` on the readers below.
+#[derive(Debug, thiserror::Error)]
+enum ReadError {
+    #[error("db: {0}")]
+    Db(#[from] subbit_l2_dto::Error),
+    #[error("encode: {0}")]
+    Encode(#[from] minicbor::encode::Error<std::convert::Infallible>),
+}
+
+#[tracing::instrument(skip_all, err(Debug))]
+fn read_ious(state: &AppState) -> Result<Vec<u8>, ReadError> {
+    Ok(minicbor::to_vec(state.ctx.ious()?)?)
+}
+
+#[tracing::instrument(skip_all, err(Debug))]
+fn read_channels(state: &AppState) -> Result<Vec<u8>, ReadError> {
+    Ok(minicbor::to_vec(state.ctx.channel_summaries()?)?)
+}
+
+fn cbor_response(result: Result<Vec<u8>, ReadError>) -> AxumResponse {
+    match result {
+        Ok(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/cbor")],
+            body,
         )
-            .into_response();
-    };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/cbor")],
-        body,
-    )
-        .into_response()
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("err: {e}")).into_response(),
+    }
+}
+
+async fn handle_ious(State(state): State<AppState>) -> AxumResponse {
+    cbor_response(read_ious(&state))
 }
 
 async fn handle_channels(State(state): State<AppState>) -> AxumResponse {
-    let Ok(summaries) = state.ctx.channel_summaries() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "db error".to_string()).into_response();
-    };
-    let Ok(body) = minicbor::to_vec(summaries) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "encode failed".to_string(),
-        )
-            .into_response();
-    };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/cbor")],
-        body,
-    )
-        .into_response()
+    cbor_response(read_channels(&state))
 }

@@ -10,14 +10,16 @@
 //! config a user sets up once and rarely touches again, not domain
 //! data that changes as channels progress (that's `channels`/`tx`).
 
+pub mod assets;
 pub mod floe;
 pub mod keys;
 pub mod providers;
 pub mod wallet;
 pub mod whitelist;
 
-pub use floe::discover_history;
+pub use assets::{AssetClass, Assets};
+pub use floe::{ReferenceSource, discover_history};
 pub use keys::{Consumers, IouKeys, Keyring, SigningKeyHex};
-pub use providers::{ProviderEntry, Providers};
+pub use providers::{ManualTerms, ProviderEntry, Providers};
 pub use wallet::View as WalletView;
 pub use whitelist::Whitelist;

@@ -315,7 +315,7 @@ fn main() {
     });
     sweep_worker_threads("real server (app::router)", TEST_A_CONCURRENCY, || {
         let (_file, ctx, headers) = build_ctx(TEST_A_CONCURRENCY);
-        let router = app::router(AppState::new(ctx));
+        let router = app::router(AppState::new(ctx, Default::default()));
         (router, SPEND_PATH.to_string(), headers[0].clone())
     });
 

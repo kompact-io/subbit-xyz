@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/logo.png" />
+    <title>Subbit console</title>
+    <!-- The splash is plain HTML + inline CSS so it paints before any script or
+         stylesheet (or the 4 MB wasm engine) has loaded. It is replaced when
+         the app mounts. It fades in after a beat, so a warm load (engine
+         already cached) does not flash it. -->
+    <style>
+      .splash {
+        min-height: 100vh;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 1rem;
+        color: #111;
+        background: #fff;
+        font:
+          14px/1.5 ui-monospace,
+          "SF Mono",
+          Menlo,
+          Consolas,
+          monospace;
+        opacity: 0;
+        animation: splash-in 0.3s 0.15s forwards;
+      }
+      .splash img {
+        width: min(240px, 60vw);
+        height: auto;
+      }
+      .splash .name {
+        font-weight: 600;
+        font-size: 1.1rem;
+      }
+      .splash .bar {
+        width: 10rem;
+        height: 2px;
+        background: #d1d5db;
+        overflow: hidden;
+      }
+      .splash .bar::before {
+        content: "";
+        display: block;
+        width: 40%;
+        height: 100%;
+        background: currentColor;
+        animation: splash-bar 1.2s ease-in-out infinite;
+      }
+      @keyframes splash-in {
+        to {
+          opacity: 1;
+        }
+      }
+      @keyframes splash-bar {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(250%);
+        }
+      }
+      @media (prefers-color-scheme: dark) {
+        .splash {
+          color: #eee;
+          background: #111;
+        }
+        .splash .bar {
+          background: #333;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .splash .bar::before {
+          animation: none;
+          width: 100%;
+          opacity: 0.4;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div class="splash" role="status">
+        <img src="/logo.png" alt="Subbit.xyz" />
+        <div class="name">Subbit console</div>
+        <div class="bar" aria-hidden="true"></div>
+        <div>Loading the console…</div>
+        <noscript>This app needs JavaScript.</noscript>
+      </div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

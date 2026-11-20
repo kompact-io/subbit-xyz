@@ -5447,11 +5447,13 @@ dependencies = [
  "reqwest 0.13.5",
  "reqwest-middleware",
  "serde",
+ "serde_json",
  "subbit-claim",
  "subbit-config",
  "subbit-console",
  "subbit-core",
  "subbit-cost",
+ "subbit-floe",
  "subbit-gate",
  "subbit-index",
  "subbit-l1-dto",
@@ -5462,6 +5464,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -5469,28 +5472,28 @@ dependencies = [
 name = "subbit-claim"
 version = "0.0.0"
 dependencies = [
- "amaru-kernel",
  "anyhow",
  "cardano-sdk",
  "clap",
  "floe-client",
  "floe-dto-http",
  "hex",
- "minicbor 0.25.1",
  "minicbor 2.3.0",
  "reqwest 0.13.5",
  "serde",
  "subbit-build-info",
  "subbit-config",
  "subbit-core",
+ "subbit-floe",
  "subbit-index-dto",
  "subbit-l1-dto",
+ "subbit-telemetry",
  "subbit-tx",
+ "subbit-wallet",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "url",
 ]
 
@@ -5530,16 +5533,17 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "floe-client",
  "floe-dto-http",
- "getrandom 0.4.3",
  "gloo-net",
  "hex",
  "js-sys",
  "minicbor 0.25.1",
  "minicbor 2.3.0",
  "rand 0.10.2",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "subbit-core",
+ "subbit-floe",
  "subbit-index",
  "subbit-index-dto",
  "subbit-l1-dto",
@@ -5552,6 +5556,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -5649,6 +5654,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "subbit-floe"
+version = "0.0.0"
+dependencies = [
+ "amaru-kernel",
+ "cardano-sdk",
+ "floe-client",
+ "floe-dto-http",
+ "hex",
+ "minicbor 0.25.1",
+ "minicbor 2.3.0",
+ "subbit-l1-dto",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "subbit-gate"
 version = "0.0.0"
 dependencies = [
@@ -5679,12 +5699,12 @@ dependencies = [
  "subbit-l1-dto",
  "subbit-l2-dto",
  "subbit-stamp",
+ "subbit-telemetry",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -5699,7 +5719,6 @@ dependencies = [
 name = "subbit-index"
 version = "0.0.0"
 dependencies = [
- "amaru-kernel",
  "anyhow",
  "clap",
  "csv",
@@ -5713,14 +5732,14 @@ dependencies = [
  "subbit-build-info",
  "subbit-config",
  "subbit-core",
+ "subbit-floe",
  "subbit-index-dto",
  "subbit-l1-dto",
- "subbit-tx",
+ "subbit-telemetry",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "url",
 ]
 
@@ -5785,6 +5804,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "subbit-telemetry"
+version = "0.0.0"
+dependencies = [
+ "axum 0.8.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "subbit-tx"
 version = "0.0.0"
 dependencies = [
@@ -5799,7 +5828,6 @@ dependencies = [
  "subbit-l1-dto",
  "thiserror 2.0.20",
  "tracing",
- "web-time",
 ]
 
 [[package]]
@@ -5809,12 +5837,13 @@ dependencies = [
  "cardano-sdk",
  "floe-client",
  "floe-dto-http",
- "minicbor 0.25.1",
  "serde",
  "serde_json",
+ "subbit-floe",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
+ "web-time",
 ]
 
 [[package]]
@@ -6423,6 +6452,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6432,12 +6471,15 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata 0.4.18",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]

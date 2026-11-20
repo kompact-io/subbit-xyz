@@ -21,11 +21,12 @@
 pub mod brief;
 pub mod finality;
 pub mod lineage;
+pub mod meta;
 pub mod reconcile;
 pub mod status;
 
 pub use brief::{Brief, ProviderMatch};
 pub use finality::is_final;
-pub use lineage::{ConstantsLines, LineView, LineageView};
+pub use lineage::{ChannelRow, ConstantsLines, LineRow, LineView, LineageView};
 pub use reconcile::{Divergence, Match, reconcile};
 pub use status::{Status, statuses};

@@ -9,21 +9,17 @@
 
 use std::time::{Duration, Instant};
 
-use super::fsm::{Action, Event, Fsm, Phase, Status, transition};
+use super::fsm::{Action, Event, Fsm, Phase, Status, StopReason, Verdict, classify, transition};
 
-/// How long a rejected request (`InsufficientFunds`/`NoChannel`) makes this agent
-/// wait before trying again -- applied on top of whatever `due_at` `pace` already
-/// set, never instead of it. Independent of `pace` itself: at `pace = Duration::ZERO`
-/// (every persona by default) there's otherwise nothing to stop a rejected request
-/// from being retried on the very next `poll`, which is what a preprod run
-/// showed as a sustained ~2.8k req/s flood of 402s against `subbit-gate` while a
-/// channel's `Open` was still clearing `finality_depth` -- see
-/// `canary-results.md`/this session's own history.
-const REJECT_BACKOFF: Duration = Duration::from_secs(5);
+/// Default for `Paced::reject_backoff` (see `with_reject_backoff`); what every test
+/// and a `Paced::new` without the builder gets. The run-wide value comes from
+/// `config::Config::reject_backoff_secs`, same default.
+pub const REJECT_BACKOFF: Duration = Duration::from_secs(5);
 
 /// A time-based cutoff: either a budget measured from when the current
 /// wave started, or a fixed wall-clock deadline.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // variants are exercised by tests; production only uses a subset
 pub enum TimeCutoff {
     Relative(Duration),
     Absolute(Instant),
@@ -31,6 +27,7 @@ pub enum TimeCutoff {
 
 /// Same shape as `TimeCutoff`, for the amount spent instead.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // see `TimeCutoff`
 pub enum AmountCutoff {
     Relative(u64),
     Absolute(u64),
@@ -38,12 +35,31 @@ pub enum AmountCutoff {
 
 pub struct Paced {
     phase: Phase,
+    /// `Some` while this agent is (or is about to be) returning `Action::Stop` -- a
+    /// terminal reason once `phase == End`, or `Cutoff` while a wave is parked.
+    /// Cleared by the restart `next()` arms. See `Status::stop_reason`.
+    stop_reason: Option<StopReason>,
     funds_total: u64,
     ious_total: u64,
+    events_total: u64,
+
+    /// Unbroken run of `Verdict::Failure` events (see `fsm::classify`'s table for
+    /// what counts). Reset to 0 by `Accepted`; untouched by `Await`.
+    consecutive_failures: u32,
+    /// `None` = never give up on failures (every test, and the default here).
+    failure_cap: Option<u32>,
 
     /// The one catalog route this agent always pays -- see `Action::Pay`'s own doc.
     level: char,
     pace: Duration,
+    /// How long a rejected request makes this agent wait before trying again --
+    /// applied on top of whatever `due_at` `pace` already set, never instead of it.
+    /// Independent of `pace` itself: at `pace = Duration::ZERO` (every persona by
+    /// default) there's otherwise nothing to stop a rejected request from being
+    /// retried on the very next `poll`, which is what a preprod run showed as a
+    /// sustained ~2.8k req/s flood of 402s against `subbit-gate` while a channel's
+    /// `Open` was still clearing `finality_depth` -- see `canary-results.md`.
+    reject_backoff: Duration,
     due_at: Option<Instant>,
     /// The `now` most recently handed to `poll` -- `handle_event` has no `now` of its
     /// own (see `Fsm::handle_event`'s signature), so a rejection's backoff is measured
@@ -69,10 +85,15 @@ impl Paced {
     pub fn new(now: Instant, level: char, pace: Duration, restarts: u32) -> Self {
         Self {
             phase: Phase::Waiting,
+            stop_reason: None,
             funds_total: 0,
             ious_total: 0,
+            events_total: 0,
+            consecutive_failures: 0,
+            failure_cap: None,
             level,
             pace,
+            reject_backoff: REJECT_BACKOFF,
             due_at: None,
             last_poll_at: now,
             time_cutoff: None,
@@ -84,6 +105,7 @@ impl Paced {
         }
     }
 
+    #[cfg(test)]
     pub fn with_time_cutoff(mut self, cutoff: TimeCutoff) -> Self {
         self.time_cutoff = Some(cutoff);
         self
@@ -92,6 +114,34 @@ impl Paced {
     pub fn with_amount_cutoff(mut self, cutoff: AmountCutoff) -> Self {
         self.amount_cutoff = Some(cutoff);
         self
+    }
+
+    /// Overrides the post-rejection backoff (default `REJECT_BACKOFF`).
+    pub fn with_reject_backoff(mut self, backoff: Duration) -> Self {
+        self.reject_backoff = backoff;
+        self
+    }
+
+    /// Stop for good (`StopReason::TooManyFailures`) once this many `Verdict::Failure`
+    /// events arrive with no `Accepted` in between. At `reject_backoff` spacing, `cap`
+    /// is also roughly how many multiples of that the agent tolerates being wedged.
+    pub fn with_failure_cap(mut self, cap: u32) -> Self {
+        self.failure_cap = Some(cap);
+        self
+    }
+
+    fn stop(&mut self, reason: StopReason) {
+        self.stop_reason = Some(reason);
+        self.phase = Phase::End;
+    }
+
+    /// `reject_backoff` from the last `poll`, never pulling an existing `due_at` in.
+    fn back_off(&mut self) {
+        let backoff_due = self.last_poll_at + self.reject_backoff;
+        self.due_at = Some(match self.due_at {
+            Some(due) => due.max(backoff_due),
+            None => backoff_due,
+        });
     }
 
     /// OR across whichever cutoffs are set -- whichever is reached first
@@ -121,11 +171,16 @@ impl Fsm for Paced {
             self.wave_start_funds = self.funds_total;
             self.due_at = None;
             self.pending_restart = false;
+            // Only a parked wave is revivable; a terminal reason stays put.
+            if self.stop_reason == Some(StopReason::Cutoff) {
+                self.stop_reason = None;
+            }
         }
         if self.phase == Phase::End {
             return Action::Stop;
         }
         if self.cutoff_reached(now) {
+            self.stop_reason = Some(StopReason::Cutoff);
             return Action::Stop;
         }
         match self.due_at {
@@ -139,43 +194,54 @@ impl Fsm for Paced {
         }
     }
 
+    /// The per-cause decision itself is `fsm::classify`'s; this only acts on it.
     fn handle_event(&mut self, event: Event) {
-        match event {
-            Event::Accepted(amount) => {
+        self.events_total = self.events_total.saturating_add(1);
+        let verdict = classify(event, self.ious_total > 0);
+        match verdict {
+            Verdict::Accepted(amount) => {
                 self.funds_total = self.funds_total.saturating_add(amount);
                 self.ious_total = self.ious_total.saturating_add(1);
+                self.consecutive_failures = 0;
             }
             // Retriable, but not for free: back off so a channel that isn't
-            // spendable yet (pre-`Open`-finality, or a `Close` already landed on
-            // gate's side but not this agent's) doesn't get hammered on every next
-            // `poll` -- the only thing that otherwise stops that at `pace =
-            // Duration::ZERO` is a cutoff, which most personas don't set.
-            //
-            // `Other` gets the same treatment: every rejection folded into it
-            // (`OldIou`, `InvalidIou`, `OldAuth`, `InvalidAuth`, `RateLimited`,
-            // `MutualNotSupported`) is just as retriable-but-not-free as
-            // `InsufficientFunds`/`NoChannel` -- and x402's own legitimate
-            // challenge/response handshake never reaches here at all, it's fully
-            // absorbed inside `AnyStamp::spend`'s own retry-once logic (see
-            // `plan-canary-l2-oldiou-backoff.md`'s TODO 2), so there's no
-            // handshake case to carve out.
-            Event::InsufficientFunds | Event::NoChannel | Event::Other => {
-                let backoff_due = self.last_poll_at + REJECT_BACKOFF;
-                self.due_at = Some(match self.due_at {
-                    Some(due) => due.max(backoff_due),
-                    None => backoff_due,
-                });
+            // spendable yet (pre-`Open`-finality, or an `Add` still landing) doesn't
+            // get hammered on every next `poll` -- the only thing that otherwise
+            // stops that at `pace = Duration::ZERO` is a cutoff, which most personas
+            // don't set. Not counted: resolving it is L1's job, on L1's schedule.
+            Verdict::Await => self.back_off(),
+            // Same backoff, but counted: these are documented as self-correcting on
+            // *this agent's* own next attempt (stamp resync-on-rejection, liveness
+            // refresh; x402's legitimate challenge/response never reaches here at
+            // all, it's absorbed inside `AnyStamp::spend`'s retry-once logic). An
+            // unbroken run of them past `failure_cap` means they aren't actually
+            // self-correcting, and retrying forever only hides that.
+            Verdict::Failure => {
+                self.back_off();
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self
+                    .failure_cap
+                    .is_some_and(|cap| self.consecutive_failures >= cap)
+                {
+                    self.stop(StopReason::TooManyFailures);
+                    return;
+                }
             }
-            Event::Inactive => {}
+            Verdict::Stop(reason) => {
+                self.stop(reason);
+                return;
+            }
         }
-        self.phase = transition(self.phase, event);
+        self.phase = transition(self.phase, verdict);
     }
 
     fn status(&self) -> Status {
         Status {
             phase: self.phase,
+            stop_reason: self.stop_reason,
             funds_total: self.funds_total,
             ious_total: self.ious_total,
+            events_total: self.events_total,
         }
     }
 
@@ -224,21 +290,104 @@ mod tests {
     }
 
     #[test]
-    fn an_other_rejection_backs_off_even_at_pace_zero() {
+    fn a_counted_failure_backs_off_even_at_pace_zero() {
         // Mirrors `a_rejection_backs_off_even_at_pace_zero`, but for the
-        // catch-all `Event::Other` (what `OldIou`, `InvalidIou`, `OldAuth`,
-        // `InvalidAuth`, `RateLimited`, `MutualNotSupported` all classify
-        // into, per `fsm::Event::from`) -- this is the regression test for
-        // the firehose-throughput bug: `Other` used to fall through to a
-        // no-op, so an agent retrying a stale `OldIou` spend at `pace =
-        // Duration::ZERO` would spin at full speed forever instead of
-        // backing off.
+        // `Verdict::Failure` causes -- the regression test for the
+        // firehose-throughput bug: these used to fall through to a no-op, so an
+        // agent retrying a stale `OldIou` spend at `pace = Duration::ZERO` would
+        // spin at full speed forever instead of backing off.
+        for event in [
+            Event::OldIou,
+            Event::RateLimited,
+            Event::Other,
+            Event::Transport,
+        ] {
+            let t0 = Instant::now();
+            let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 0);
+            assert_eq!(f.poll(t0), Action::Pay(LEVEL));
+            f.handle_event(event);
+            assert_eq!(f.poll(t0), Action::Wait(t0 + REJECT_BACKOFF), "{event:?}");
+            assert_eq!(f.poll(t0 + REJECT_BACKOFF), Action::Pay(LEVEL), "{event:?}");
+            assert_eq!(f.status().stop_reason, None);
+        }
+    }
+
+    #[test]
+    fn reject_backoff_is_overridable() {
         let t0 = Instant::now();
-        let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 0);
+        let backoff = Duration::from_millis(1);
+        let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 0).with_reject_backoff(backoff);
         assert_eq!(f.poll(t0), Action::Pay(LEVEL));
-        f.handle_event(Event::Other);
-        assert_eq!(f.poll(t0), Action::Wait(t0 + REJECT_BACKOFF));
+        f.handle_event(Event::InsufficientFunds);
+        assert_eq!(f.poll(t0), Action::Wait(t0 + backoff));
+    }
+
+    #[test]
+    fn failures_stop_for_good_at_the_cap_and_accepted_resets_the_count() {
+        let t0 = Instant::now();
+        let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 5).with_failure_cap(3);
+        f.handle_event(Event::OldIou);
+        f.handle_event(Event::OldIou);
+        f.handle_event(Event::Accepted(10)); // resets: the run above never reached 3
+        f.handle_event(Event::OldIou);
+        f.handle_event(Event::OldIou);
+        assert_eq!(f.status().phase, Phase::Running);
+        assert_eq!(f.status().stop_reason, None);
+        f.handle_event(Event::Transport); // third in a row
+        assert_eq!(f.status().phase, Phase::End);
+        assert_eq!(f.status().stop_reason, Some(StopReason::TooManyFailures));
+        assert_eq!(f.poll(t0), Action::Stop);
+        f.next();
+        assert_eq!(f.poll(t0), Action::Stop); // terminal, not a revivable cutoff
+    }
+
+    #[test]
+    fn insufficient_funds_never_counts_toward_the_cap() {
+        let t0 = Instant::now();
+        let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 0).with_failure_cap(1);
+        for _ in 0..10 {
+            f.handle_event(Event::InsufficientFunds);
+        }
+        assert_eq!(f.status().phase, Phase::Waiting);
+        assert_eq!(f.status().stop_reason, None);
+    }
+
+    #[test]
+    fn no_channel_awaits_before_first_acceptance_then_means_completed() {
+        let t0 = Instant::now();
+        let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 5);
+        f.handle_event(Event::NoChannel); // pre-`Open` indexing lag
+        assert_eq!(f.status().phase, Phase::Waiting);
         assert_eq!(f.poll(t0 + REJECT_BACKOFF), Action::Pay(LEVEL));
+        f.handle_event(Event::Accepted(10));
+        f.handle_event(Event::NoChannel); // channel was live, now gone
+        assert_eq!(f.status().phase, Phase::End);
+        assert_eq!(f.status().stop_reason, Some(StopReason::Completed));
+        assert_eq!(f.poll(t0), Action::Stop);
+    }
+
+    #[test]
+    fn mutual_not_supported_stops_immediately() {
+        let t0 = Instant::now();
+        let mut f = Paced::new(t0, LEVEL, Duration::ZERO, 5);
+        f.handle_event(Event::MutualNotSupported);
+        assert_eq!(f.status().stop_reason, Some(StopReason::Unsupported));
+        assert_eq!(f.poll(t0), Action::Stop);
+    }
+
+    #[test]
+    fn a_parked_cutoff_reports_as_such_and_clears_on_restart() {
+        let t0 = Instant::now();
+        let mut f =
+            Paced::new(t0, LEVEL, Duration::ZERO, 1).with_amount_cutoff(AmountCutoff::Relative(10));
+        assert_eq!(f.poll(t0), Action::Pay(LEVEL));
+        f.handle_event(Event::Accepted(10));
+        assert_eq!(f.poll(t0), Action::Stop);
+        assert_eq!(f.status().phase, Phase::Running);
+        assert_eq!(f.status().stop_reason, Some(StopReason::Cutoff));
+        f.next();
+        assert_eq!(f.poll(t0), Action::Pay(LEVEL));
+        assert_eq!(f.status().stop_reason, None);
     }
 
     #[test]

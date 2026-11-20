@@ -28,3 +28,9 @@ pub(crate) async fn sleep(duration: Duration) {
     });
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
+
+/// The `Mule`'s clock in this crate: `web-time`'s monotonic time (a browser's
+/// `std::time::Instant` panics) and this module's own [`sleep`].
+pub(crate) fn clock() -> subbit_wallet::Clock {
+    subbit_wallet::Clock::real(|d| Box::pin(sleep(d)))
+}

@@ -61,12 +61,31 @@ impl Command {
         Ok(())
     }
 
-    async fn serve(config: Config, listen: SocketAddr) -> anyhow::Result<()> {
+    /// The public listener always; the private metrics listener only
+    /// when `config.metrics` is set. Either one ending ends the process.
+    async fn serve(mut config: Config, listen: SocketAddr) -> anyhow::Result<()> {
+        let metrics = config.metrics.take();
+        let health = config.health;
         let ctx = Arc::new(Ctx::from_config(config)?);
-        let app = app::router(AppState::new(ctx));
+        let state = AppState::new(ctx, health);
+        let app = app::router(state.clone());
         let listener = tokio::net::TcpListener::bind(listen).await?;
-        tracing::info!(%listen, "Starting");
-        axum::serve(listener, app).await?;
+        tracing::info!(%listen, metrics = metrics.is_some(), "Starting");
+        let public = axum::serve(listener, app);
+        match metrics {
+            None => public.await?,
+            Some(metrics) => {
+                let metrics_listen: SocketAddr = metrics
+                    .listen
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("metrics.listen {:?}: {e}", metrics.listen))?;
+                let private = subbit_telemetry::serve(
+                    metrics_listen,
+                    app::metrics_router(state, metrics.channel_scan_interval),
+                );
+                tokio::try_join!(public, private)?;
+            }
+        }
         Ok(())
     }
 }
@@ -82,14 +101,7 @@ fn init_tracing() {
         return;
     }
     #[cfg(not(feature = "console"))]
-    {
-        let filter =
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .init();
-    }
+    subbit_telemetry::init_tracing("info");
 }
 
 /// Built by hand rather than `#[tokio::main]` so worker-thread count

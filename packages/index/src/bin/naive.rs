@@ -1,11 +1,9 @@
 use std::path::Path;
 
 use clap::{Parser, Subcommand};
-use subbit_tx::VALIDATOR;
 use tokio::time::{Duration as TokioDuration, interval};
 use tracing::{info, warn};
 
-use subbit_index::cardano;
 use subbit_index::gate::Gate;
 use subbit_index::naive::{Config, rows_from_utxos};
 
@@ -47,14 +45,16 @@ impl Cli {
         }
 
         let config: Config = sources.load()?;
-        let mut cardano = config.cardano.connect().await?;
+        config.cardano.check()?;
+        let mut cardano = floe_client::grpc::Client::connect(&config.cardano.endpoint).await?;
         let client = Gate::new(config.endpoint.clone());
-        let pay_hash = <[u8; 28]>::from(VALIDATOR.hash);
         let mut ticker = interval(TokioDuration::from_secs(config.poll_interval_secs));
         loop {
             ticker.tick().await;
 
-            let utxos = cardano::search_all(&mut cardano, pay_hash, None).await?;
+            let utxos =
+                subbit_floe::search_live(&mut cardano, config.cardano.spec().validator_hash, None)
+                    .await?;
             let rows = rows_from_utxos(&utxos, &config);
             info!(count = rows.len(), "posting naive rows");
             match client.send(rows).await {
@@ -67,11 +67,6 @@ impl Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
+    subbit_telemetry::init_tracing("info");
     Cli::parse().run().await
 }

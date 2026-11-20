@@ -49,8 +49,19 @@ pub struct Config {
     /// `subbit-claim` tracks its own in-flight submissions across ticks and
     /// keeps offering a still-pending one at this cadence until Floe observes
     /// it or its inputs are known to be spent -- see
-    /// `subbit_claim::pending`.
+    /// `subbit_tx::pending`.
     pub wait_interval_secs: u64,
+    /// `/health/*` and `/metrics` listener. Absent, none is opened.
+    /// This service has no public surface, so the two share one
+    /// listener; keep it internal.
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// e.g. `127.0.0.1:9824`
+    pub listen: String,
 }
 
 impl Default for Config {
@@ -69,6 +80,7 @@ impl Default for Config {
             panic_settle_ms: 5 * 60 * 1000,
             build_config: Default::default(),
             wait_interval_secs: 10,
+            telemetry: None,
         }
     }
 }

@@ -1,5 +1,5 @@
 //! One top-level `Error` for all of `subbit-console`'s own Rust logic
-//! (Keyring, Consumers, IouKeys, Providers, Basket) -- see
+//! (Keyring, Consumers, IouKeys, Providers, Queue) -- see
 //! plan-subbit-console.md section H. Never unwound into a panic:
 //! `ui::wasm` maps every variant into a `JsError` at the boundary.
 //! Storage errors (a missing/corrupt file, a failed `localStorage`
@@ -12,7 +12,7 @@
 //! No `anyhow` anywhere in this crate -- every fallible lib-side call
 //! site returns this typed `Error` (a foreign error gets
 //! `.to_string()`'d into whichever variant fits, same as
-//! `Wallet`/`Basket` above), so a caller always gets something it can
+//! `Wallet`/`Queue` above), so a caller always gets something it can
 //! match on, including the `cli` feature's own binary.
 
 #[derive(Debug, thiserror::Error)]
@@ -30,13 +30,27 @@ pub enum Error {
     #[error("invalid network: {0}")]
     Network(String),
     #[error("{0}")]
-    Basket(String),
-    /// Distinct from `Basket`: the basket was (or became, mid-`submit`, once a
+    Queue(String),
+    /// Distinct from `Queue`: the queue was (or became, mid-`submit`, once a
     /// stale intent racing a concurrent step got dropped) genuinely empty --
     /// not a failure, just nothing left to do. Kept as its own variant rather
-    /// than a `Basket(String)` payload so a caller can match on it directly
+    /// than a `Queue(String)` payload so a caller can match on it directly
     /// instead of string-comparing messages (see this module's own doc).
-    #[error("nothing staged to submit")]
+    #[error("{0}")]
+    Tag(String),
+    #[error("{0}")]
+    Amount(String),
+    #[error("nothing fetched yet -- refresh from Floe first")]
+    NotFetched,
+    #[error("provider mode is off (Settings)")]
+    ProviderModeOff,
+    #[error("floe: {0}")]
+    Floe(String),
+    #[error("http: {0}")]
+    Http(String),
+    #[error("{0}")]
+    Asset(String),
+    #[error("nothing queued to submit")]
     NothingStaged,
     #[error("{0}")]
     Wallet(String),

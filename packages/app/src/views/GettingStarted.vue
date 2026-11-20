@@ -1,0 +1,48 @@
+<script setup>
+// First-run guidance: what is still missing before the first channel. It
+// disappears by itself once a provider with terms and a wallet are in place.
+import { computed } from "vue";
+import { host, view, goSettings, J } from "../engine.js";
+import Icon from "../components/Icon.vue";
+
+const cfg = view((s) => J(s.configJson()));
+const providers = view(
+  (s) => J(s.providersJson()).filter(([, e]) => e.terms).length,
+);
+const steps = computed(() => [
+  {
+    done: !!cfg.value.floe_url,
+    text: `Floe: ${cfg.value.floe_url || "not set"} (${cfg.value.network})`,
+    go: "floe",
+    label: "Change",
+  },
+  {
+    done: providers.value > 0,
+    text: "Add a provider to open channels with",
+    go: "providers",
+    label: "Add provider",
+  },
+  {
+    done: !!host.session,
+    text: "Connect a wallet to sign and submit",
+    go: "wallet",
+    label: "Connect wallet",
+  },
+]);
+const show = computed(() => !steps.value.every((s) => s.done));
+</script>
+
+<template>
+  <section v-if="show" class="start">
+    <h2>Getting started</h2>
+    <ol class="steps-list">
+      <li v-for="s in steps" :key="s.go" :class="{ done: s.done }">
+        <Icon :name="s.done ? 'check' : 'circle'" />
+        <span class="t">{{ s.text }}</span>
+        <button v-if="!s.done" class="small" @click="goSettings(s.go)">
+          {{ s.label }}
+        </button>
+      </li>
+    </ol>
+  </section>
+</template>

@@ -17,7 +17,6 @@ serde = [
   "subbit-core/serde",
   "subbit-l1-dto/serde",
 ]
-web = ["dep:web-time"]
 
 [dependencies]
 anyhow.workspace = true
@@ -31,4 +30,3 @@ minicbor_old.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde = { workspace = true, optional = true }
-web-time = { workspace = true, optional = true }

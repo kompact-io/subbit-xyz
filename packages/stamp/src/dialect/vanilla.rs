@@ -3,10 +3,10 @@
 //! equivalent of this module is `subbit-gate`'s `dialect::vanilla`.
 
 use subbit_core::base64::{from_base64, to_base64};
-use subbit_l2_dto::{Error as CoreError, Status, dialect::vanilla::Response};
+use subbit_l2_dto::{Error as CoreError, dialect::vanilla::Response};
 
 use crate::Stamp;
-use crate::stamp::ResponseError;
+use crate::stamp::{ReplyError, ResponseError};
 
 pub static HEADER: &str = "subbit";
 
@@ -44,40 +44,37 @@ pub fn response_bytes(stamp: &mut Stamp, bytes: &[u8]) -> Result<(), Error> {
     apply(stamp, result)
 }
 
+/// As `response_bytes`, for a failed reply whose HTTP `status` is known. A body
+/// that doesn't decode (a reverse proxy's own error page, say) is classified
+/// off `status` where that names a cause on its own (`429` is `RateLimited`);
+/// otherwise it is still a `Decode` error.
+pub fn response_failure(stamp: &mut Stamp, status: u16, bytes: &[u8]) -> Result<(), Error> {
+    match response_bytes(stamp, bytes) {
+        Err(Error::Decode) => Err(subbit_l2_dto::dialect::vanilla::error_from_status(status)
+            .map_or(Error::Decode, Error::Protocol)),
+        other => other,
+    }
+}
+
 fn apply(stamp: &mut Stamp, result: Response) -> Result<(), Error> {
-    if result.success {
-        let Status { channel, mac } = result.status;
-        let status = channel.ok_or(Error::Decode)?;
-        return Ok(stamp.apply_status(status, mac)?);
+    Ok(stamp.apply_reply(result)?)
+}
+
+impl From<ReplyError> for Error {
+    fn from(e: ReplyError) -> Self {
+        match e {
+            ReplyError::Decode => Error::Decode,
+            ReplyError::Protocol(err) => Error::Protocol(err),
+            ReplyError::Core(e) => Error::Core(e),
+        }
     }
-    let err = result.error.unwrap_or(CoreError::Other);
-    if err == CoreError::InvalidAuth {
-        stamp.clear_mac();
-    }
-    // A rejection can still carry the channel's real current status
-    // (gate attaches one whenever there's a real, backed channel behind
-    // the error -- see `Ctx::dialect_error`'s own doc). Adopt it the
-    // same way a success reply would (`apply_status` verifies the
-    // iou's signature before trusting it) so the next attempt is sized
-    // off gate's truth instead of repeating this same stale amount
-    // forever. Concurrent requests from other seats racing this same
-    // channel aren't this crate's concern -- `apply_status` already
-    // only ever moves `committed` forward, never back.
-    if let Status {
-        channel: Some(status),
-        mac,
-    } = result.status
-    {
-        stamp.apply_status(status, mac)?;
-    }
-    Err(Error::Protocol(err))
 }
 
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::SigningKey;
     use subbit_core::{Duration, Tag};
-    use subbit_l2_dto::ChannelStatus;
+    use subbit_l2_dto::{ChannelStatus, Status};
 
     use super::*;
     use crate::Id;
@@ -127,6 +124,15 @@ mod tests {
         let envelope = subbit_core::base64::to_base64(&result);
         response(&mut stamp, &envelope).unwrap();
         assert_eq!(stamp.committed(), Some(7_000));
+    }
+
+    #[test]
+    fn an_undecodable_429_is_rate_limited() {
+        let mut stamp = stamp();
+        let err = response_failure(&mut stamp, 429, b"slow down").unwrap_err();
+        assert!(matches!(err, Error::Protocol(CoreError::RateLimited)));
+        let err = response_failure(&mut stamp, 502, b"bad gateway").unwrap_err();
+        assert!(matches!(err, Error::Decode));
     }
 
     #[test]

@@ -9,3 +9,6 @@ pub use request::Request;
 
 mod response;
 pub use response::Response;
+
+mod status;
+pub use status::{error_from_status, http_status};

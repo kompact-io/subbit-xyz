@@ -1,0 +1,32 @@
+{
+  "items": [
+    {
+      "txo_ref": {
+        "hash": "abababababababababababababababababababababababababababababababab",
+        "index": 0
+      },
+      "output": {
+        "address": "addr_test1wpkcwarrrlkwx8gvw690h9svn29fj4lc4p06x802uy2ep9qdkk0vv",
+        "coin": 7000000,
+        "assets": [],
+        "datum": {
+          "hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "original_cbor": "9f581c6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae11590949f476532652d746167d879805820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c581c8b218424ad74df25d35c2ea8e094a4c5c5aeb2cbb442419331569313581c020202020202020202020202020202020202020202020202020202021a000dbba0ffd8799f00ffff"
+        },
+        "script": null
+      },
+      "block_ref": {
+        "slot": 1000,
+        "hash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "height": 100,
+        "timestamp": 1700000000000
+      }
+    }
+  ],
+  "ledger_tip": {
+    "slot": 2000,
+    "hash": "2222222222222222222222222222222222222222222222222222222222222222",
+    "height": 200,
+    "timestamp": 1700001000000
+  }
+}

@@ -1,13 +1,17 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use minicbor::{Decode, Encode};
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
+use subbit_telemetry::Line;
 
 use crate::{Channel, Keytag, buffer::Buffer, channel};
 
@@ -116,9 +120,77 @@ impl Default for ExposureConfig {
 // Db
 // ---------------------------------------------------------------------------
 
+/// Exposure accumulated since the last checkpoint. Atomics, not a
+/// mutex: this is touched on every exposed write. The reset after a
+/// checkpoint races with concurrent adds exactly as the old mutex did
+/// (it was released during the flush); the bound is a heuristic.
 struct Exposure {
-    at_risk: u64,
-    last_checkpoint: Instant,
+    at_risk: AtomicU64,
+    start: Instant,
+    last_checkpoint_millis: AtomicU64,
+}
+
+impl Exposure {
+    fn new() -> Self {
+        Self {
+            at_risk: AtomicU64::new(0),
+            start: Instant::now(),
+            last_checkpoint_millis: AtomicU64::new(0),
+        }
+    }
+
+    fn since_checkpoint(&self) -> Duration {
+        let now = self.start.elapsed().as_millis() as u64;
+        let last = self.last_checkpoint_millis.load(Ordering::Relaxed);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+
+    fn reset(&self) {
+        self.at_risk.store(0, Ordering::Relaxed);
+        self.last_checkpoint_millis
+            .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Flush outcomes, for `/metrics`. Off the request path.
+#[derive(Default)]
+pub struct Stats {
+    pub flushes_none_ok: Line,
+    pub flushes_none_err: Line,
+    pub flushes_immediate_ok: Line,
+    pub flushes_immediate_err: Line,
+}
+
+/// One full scan of every channel, committed or buffered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChannelCounts {
+    pub active_backed: u64,
+    pub active_unbacked: u64,
+    pub inactive_backed: u64,
+    pub inactive_unbacked: u64,
+    pub settleable: u64,
+    pub committed: u64,
+    pub spent: u64,
+}
+
+impl ChannelCounts {
+    fn add(&mut self, channel: &Channel) {
+        let backed = channel.backing().is_some();
+        let slot = match (channel.aux().is_active(), backed) {
+            (true, true) => &mut self.active_backed,
+            (true, false) => &mut self.active_unbacked,
+            (false, true) => &mut self.inactive_backed,
+            (false, false) => &mut self.inactive_unbacked,
+        };
+        *slot += 1;
+        if channel.safe_to_settle().is_some_and(|s| !s.is_empty()) {
+            self.settleable += 1;
+        }
+        self.committed = self
+            .committed
+            .saturating_add(channel.committed().unwrap_or(0));
+        self.spent = self.spent.saturating_add(channel.spent());
+    }
 }
 
 /// All writes commit at `Durability::None`. Durability is instead
@@ -145,17 +217,10 @@ struct Exposure {
 pub struct Db {
     inner: Arc<Database>,
     config: ExposureConfig,
-    exposure: Arc<Mutex<Exposure>>,
+    exposure: Arc<Exposure>,
     buffer: Arc<Buffer>,
     buffer_config: BufferConfig,
-    /// Serializes flushes against each other (not against `merge`,
-    /// which only ever contends with the brief swap inside
-    /// `Buffer::take`). Needed because `Buffer::draining` can only
-    /// safely hold one not-yet-committed generation at a time -- a
-    /// second, concurrent flush calling `take` before the first's
-    /// commit finishes would silently overwrite it. See `buffer.rs`'s
-    /// own doc comment.
-    flush_lock: Arc<Mutex<()>>,
+    stats: Arc<Stats>,
 }
 
 impl Db {
@@ -183,54 +248,96 @@ impl Db {
         Ok(Self {
             inner: Arc::new(db),
             config,
-            exposure: Arc::new(Mutex::new(Exposure {
-                at_risk: 0,
-                last_checkpoint: Instant::now(),
-            })),
+            exposure: Arc::new(Exposure::new()),
             buffer: Arc::new(Buffer::new()),
             buffer_config,
-            flush_lock: Arc::new(Mutex::new(())),
+            stats: Arc::new(Stats::default()),
         })
     }
 
-    /// Only call site that touches the exposure lock. Every other write
-    /// path is exposure-blind by construction.
-    fn note_exposed_write(&self, amount: u64) -> Result<(), BackendError> {
-        let should_checkpoint = {
-            let mut exposure = self.exposure.lock().unwrap();
-            if amount > self.config.single_write_threshold {
-                exposure.at_risk += amount;
+    // Gauges and counters, read on a metrics scrape.
+
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    pub fn exposure_at_risk(&self) -> u64 {
+        self.exposure.at_risk.load(Ordering::Relaxed)
+    }
+
+    pub fn buffer_pending(&self) -> u64 {
+        self.buffer.pending()
+    }
+
+    pub fn buffer_entries(&self) -> usize {
+        self.buffer.live_len()
+    }
+
+    pub fn buffer_draining(&self) -> bool {
+        self.buffer.is_draining()
+    }
+
+    /// Every channel, committed or buffered, folded into counts. One
+    /// read transaction over the whole table: O(channels). For metrics
+    /// only, never on a request.
+    pub fn scan_channels(&self) -> Result<ChannelCounts, Error> {
+        let mut channels: BTreeMap<Keytag, Channel> = BTreeMap::new();
+        {
+            let tx = self.inner.begin_read().map_err(BackendError::from)?;
+            let table = tx.open_table(TABLE).map_err(BackendError::from)?;
+            for row in table.iter().map_err(BackendError::from)? {
+                let (k, v) = row.map_err(BackendError::from)?;
+                channels.insert(k.value(), v.value());
             }
-            let stale = exposure.last_checkpoint.elapsed() > self.config.max_checkpoint_interval;
-            exposure.at_risk > self.config.max_cumulative_exposure || stale
+        }
+        for (k, v) in self.buffer.entries() {
+            channels.insert(k, v);
+        }
+        let mut counts = ChannelCounts::default();
+        for channel in channels.values() {
+            counts.add(channel);
+        }
+        Ok(counts)
+    }
+
+    /// Only call site that touches exposure. Every other write path is
+    /// exposure-blind by construction.
+    fn note_exposed_write(&self, amount: u64) -> Result<(), BackendError> {
+        let at_risk = if amount > self.config.single_write_threshold {
+            self.exposure.at_risk.fetch_add(amount, Ordering::Relaxed) + amount
+        } else {
+            self.exposure.at_risk.load(Ordering::Relaxed)
         };
-        if should_checkpoint {
+        let stale = self.exposure.since_checkpoint() > self.config.max_checkpoint_interval;
+        if at_risk > self.config.max_cumulative_exposure || stale {
             self.force_checkpoint()?;
         }
         Ok(())
     }
 
     /// Drain the buffer's current generation into one `redb` write
-    /// transaction at `durability`, atomically swapping in a fresh
-    /// empty generation first so nothing landing after the swap point
-    /// is at risk of being dropped. Runs even when the buffer is empty:
-    /// an `Immediate` flush with nothing to drain is still how a stale
-    /// earlier `None` write actually becomes durable.
+    /// transaction at `durability`. Runs even when the buffer is empty:
+    /// an `Immediate` flush with nothing to drain is still how an
+    /// earlier `None` commit becomes durable.
     ///
-    /// Holds `flush_lock` for the whole call, not just the swap: while
-    /// this flush's commit is in flight, the drained generation sits
-    /// in `Buffer::draining` as the one and only fallback a concurrent
-    /// `merge` has between the (now-empty) live generation and `redb`
-    /// itself (which doesn't have this data yet). `mark_drained` only
-    /// runs after a successful commit -- on failure `draining` is left
-    /// populated, since it's the only place this flush's data still
-    /// exists; `flush_lock`'s guard still drops on that `Err` return
-    /// though, same as on success, so a later, overlapping `take` is
-    /// always possible here -- `Buffer::take` itself (not this lock)
-    /// is what guarantees that one carries this flush's still-unwritten
-    /// data forward instead of discarding it (see its own doc).
+    /// On any `?` the `Drained` drops uncommitted and `Buffer` retries
+    /// its entries on the next flush (see `buffer.rs`).
     fn flush_with(&self, durability: Durability) -> Result<(), BackendError> {
-        let _flush_guard = self.flush_lock.lock().unwrap();
+        let result = self.flush_inner(durability);
+        let immediate = matches!(durability, Durability::Immediate);
+        match (&result, immediate) {
+            (Ok(()), false) => self.stats.flushes_none_ok.inc(),
+            (Err(_), false) => self.stats.flushes_none_err.inc(),
+            (Ok(()), true) => self.stats.flushes_immediate_ok.inc(),
+            (Err(_), true) => self.stats.flushes_immediate_err.inc(),
+        }
+        if let Err(e) = &result {
+            tracing::error!(error = %e, ?durability, "buffer flush failed; entries kept for retry");
+        }
+        result
+    }
+
+    fn flush_inner(&self, durability: Durability) -> Result<(), BackendError> {
         let drained = self.buffer.take();
         let mut write_txn = self.inner.begin_write()?;
         write_txn.set_durability(durability)?;
@@ -241,7 +348,7 @@ impl Db {
             }
         }
         write_txn.commit()?;
-        self.buffer.mark_drained();
+        drained.commit();
         Ok(())
     }
 
@@ -263,9 +370,7 @@ impl Db {
     /// next write will retry it.
     fn force_checkpoint(&self) -> Result<(), BackendError> {
         self.flush_with(Durability::Immediate)?;
-        let mut exposure = self.exposure.lock().unwrap();
-        exposure.at_risk = 0;
-        exposure.last_checkpoint = Instant::now();
+        self.exposure.reset();
         Ok(())
     }
 
@@ -356,25 +461,6 @@ impl Db {
         Ok(table.get(key)?.map(|guard| guard.value()))
     }
 
-    /// No live caller today. Flushes first so nothing buffered for
-    /// `key` resurrects it on the next flush after this removes it.
-    pub fn remove(&self, key: &Keytag) -> Result<Option<Channel>, Error> {
-        self.flush_with(Durability::None).map_err(Error::from)?;
-        Ok(self.remove_inner(key)?)
-    }
-
-    fn remove_inner(&self, key: &Keytag) -> Result<Option<Channel>, BackendError> {
-        let mut write_txn = self.inner.begin_write()?;
-        write_txn.set_durability(Durability::None)?;
-        let removed;
-        {
-            let mut table = write_txn.open_table(TABLE)?;
-            removed = table.remove(key)?.map(|g| g.value());
-        }
-        write_txn.commit()?;
-        Ok(removed)
-    }
-
     /// Requires `key` to exist, use `upsert` to create.
     pub fn update<F>(&self, key: &Keytag, f: F) -> Result<Channel, Error>
     where
@@ -393,9 +479,9 @@ impl Db {
 
     /// The one write path with exposure. `f` returns the new state and
     /// the amount at risk for this specific change (e.g. an applied
-    /// `Iou`), `Db` doesn't infer it from the value itself. Requires
-    /// `key` to exist.
-    pub fn update_exposed<F>(&self, key: &Keytag, f: F) -> Result<Channel, Error>
+    /// `Iou`), `Db` doesn't infer it from the value itself. Returns
+    /// both. Requires `key` to exist.
+    pub fn update_exposed<F>(&self, key: &Keytag, f: F) -> Result<(Channel, u64), Error>
     where
         F: FnOnce(Channel) -> Result<(Channel, u64), channel::Error>,
     {
@@ -408,7 +494,7 @@ impl Db {
         })?;
         self.note_exposed_write(amount).map_err(Error::from)?;
         self.maybe_flush().map_err(Error::from)?;
-        Ok(result)
+        Ok((result, amount))
     }
 }
 
@@ -477,8 +563,9 @@ mod tests {
         // first's buffered result as its baseline, not the committed
         // pre-spend state, or it would double-charge (or under-charge).
         db.update_exposed(&key(1), apply_spend(30)).unwrap();
-        let after = db.update_exposed(&key(1), apply_spend(20)).unwrap();
+        let (after, exposed) = db.update_exposed(&key(1), apply_spend(20)).unwrap();
         assert_eq!(after.spent(), 50);
+        assert_eq!(exposed, 20);
         assert_eq!(db.get(&key(1)).unwrap().unwrap().spent(), 50);
     }
 
@@ -520,6 +607,55 @@ mod tests {
     }
 
     #[test]
+    fn scan_counts_committed_and_buffered_channels_once_each() {
+        let (_file, db) = open(never_checkpoints(), never_flushes());
+        db.upsert(channel_with_iou(0, 100), &key(1), Ok).unwrap();
+        db.upsert(channel_with_iou(0, 200), &key(2), Ok).unwrap();
+        db.checkpoint().unwrap();
+        // Buffered update over a committed row: counted once, latest state.
+        db.update_exposed(&key(1), apply_spend(40)).unwrap();
+        // Buffered only.
+        let mut inactive = channel_with_iou(0, 300);
+        inactive = Channel::new(
+            None,
+            inactive.iou().cloned(),
+            0,
+            Bucket::default(),
+            {
+                let mut aux = Aux::default();
+                aux.deactive();
+                aux
+            },
+            Some(vec![]),
+        );
+        db.upsert(inactive, &key(3), Ok).unwrap();
+
+        let counts = db.scan_channels().unwrap();
+        assert_eq!(
+            counts,
+            ChannelCounts {
+                active_backed: 2,
+                active_unbacked: 0,
+                inactive_backed: 0,
+                inactive_unbacked: 1,
+                settleable: 0,
+                committed: 600,
+                spent: 40,
+            }
+        );
+    }
+
+    #[test]
+    fn flush_stats_count_each_durability() {
+        let (_file, db) = open(never_checkpoints(), never_flushes());
+        db.upsert(channel_with_iou(0, 100), &key(1), Ok).unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(db.stats().flushes_immediate_ok.get(), 1);
+        assert_eq!(db.stats().flushes_none_ok.get(), 0);
+        assert_eq!(db.exposure_at_risk(), 0);
+    }
+
+    #[test]
     fn update_requires_key_to_already_exist() {
         let (_file, db) = open(never_checkpoints(), never_flushes());
         let err = db.update(&key(1), Ok).unwrap_err();
@@ -552,7 +688,7 @@ mod tests {
                 scope.spawn(move || {
                     let mut history: Vec<(u64, u64, u64)> = Vec::new();
                     for n in 1..=SPENDS_PER_CHANNEL {
-                        let ch = db
+                        let (ch, _) = db
                             .update_exposed(&key(i), |mut ch| {
                                 let baseline = ch.spent();
                                 ch.apply_spend(1)?;

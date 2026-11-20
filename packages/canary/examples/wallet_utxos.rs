@@ -6,7 +6,7 @@
 use anyhow::Context;
 use cardano_sdk::{NetworkId, SigningKey};
 use floe_client::grpc::Client;
-use subbit_wallet::{Embedded, LandingPolicy, Wallet, wait_for_landing_with};
+use subbit_wallet::{Clock, Embedded, Mule, Policy, Resolution, Wallet};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let seed: [u8; 32] = match which.as_str() {
-        "main" | "fund-claim" => main_seed()?,
+        "main" | "fund-claim" | "fan-out" => main_seed()?,
         "claim" => *blake3::hash(&[l2_seed.as_slice(), b"claim-fee-wallet"].concat()).as_bytes(),
         other => anyhow::bail!("expected `main`, `claim`, or `fund-claim`, got {other:?}"),
     };
@@ -50,17 +50,57 @@ async fn main() -> anyhow::Result<()> {
         )
         .change_address()
         .await?;
-        let mut main = Embedded::new(
+        let mut main = Mule::new(
+            Embedded::new(
+                Client::connect(&endpoint).await?,
+                SigningKey::from(main_seed()?),
+                network,
+                None,
+            ),
             Client::connect(&endpoint).await?,
-            SigningKey::from(main_seed()?),
-            network,
-            None,
+            Policy::PATIENT,
+            Clock::tokio(),
         );
         let hash =
             subbit_console::send_payment(&mut main, "preprod", claim_address, lovelace).await?;
         println!("fund-claim: submitted {hash} for {lovelace} lovelace; waiting for landing");
-        wait_for_landing_with(&mut main, hash, tokio::time::sleep, LandingPolicy::PATIENT).await?;
+        anyhow::ensure!(
+            matches!(
+                main.await_resolved(&[hash]).await.as_slice(),
+                [(_, Resolution::Landed)]
+            ),
+            "{hash} did not land"
+        );
         println!("fund-claim: landed");
+        return Ok(());
+    }
+
+    if which == "fan-out" {
+        let count: usize = args.next().unwrap_or_else(|| "150".into()).parse()?;
+        let lovelace: u64 = args.next().unwrap_or_else(|| "100000000".into()).parse()?;
+        let mut main = Mule::new(
+            Embedded::new(
+                Client::connect(&endpoint).await?,
+                SigningKey::from(main_seed()?),
+                network,
+                None,
+            ),
+            Client::connect(&endpoint).await?,
+            Policy::PATIENT,
+            Clock::tokio(),
+        );
+        let own = main.change_address().await?;
+        let payments = (0..count).map(|_| (own.clone(), lovelace)).collect();
+        let hash = subbit_console::send_payments(&mut main, "preprod", payments).await?;
+        println!("fan-out: submitted {hash} ({count} x {lovelace} lovelace); waiting for landing");
+        anyhow::ensure!(
+            matches!(
+                main.await_resolved(&[hash]).await.as_slice(),
+                [(_, Resolution::Landed)]
+            ),
+            "{hash} did not land"
+        );
+        println!("fan-out: landed");
         return Ok(());
     }
 

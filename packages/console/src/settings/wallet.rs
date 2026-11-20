@@ -12,14 +12,14 @@
 //! why.
 //!
 //! Deliberately a free-function module over `&Store`/`&mut Store`
-//! (mirroring `crate::tx::basket`'s own shape, not a `Keyring`-style
+//! (mirroring `crate::tx::queue`'s own shape, not a `Keyring`-style
 //! type with its own methods) since there's exactly one
 //! `subbit_wallet::Store` per `Ctx` -- nothing here needs a label or a
 //! collection.
 
 use std::str::FromStr;
 
-use cardano_sdk::{Credential, LeakableSigningKey, NetworkId, SigningKey, address::kind};
+use cardano_sdk::{Credential, LeakableSigningKey, NetworkId, address::kind};
 
 use crate::Error;
 
@@ -46,8 +46,8 @@ pub fn view(store: &Store) -> View {
 /// serializable key itself, not a pre-formatted string: hex-encoding it
 /// (or any other representation) is the caller's decision, same as
 /// `Keyring::generate` returning `SigningKeyHex` rather than a string.
-pub fn generate(store: &mut Store) -> LeakableSigningKey {
-    let key = LeakableSigningKey::from(SigningKey::new());
+pub fn generate(store: &mut Store, seed: [u8; 32]) -> LeakableSigningKey {
+    let key = LeakableSigningKey::from_str(&hex::encode(seed)).expect("any 32 bytes is a key");
     store.signing_key = Some(key.clone());
     key
 }
@@ -103,7 +103,7 @@ mod tests {
         let mut store = Store::default();
         assert!(!view(&store).has_key);
 
-        let key = generate(&mut store);
+        let key = generate(&mut store, [7u8; 32]);
         assert!(view(&store).has_key);
 
         let mut other = Store::default();
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn scrub_clears_key_and_delegation() {
         let mut store = Store::default();
-        generate(&mut store);
+        generate(&mut store, [9u8; 32]);
         set_delegation(
             &mut store,
             Credential::from_key(cardano_sdk::Hash::<28>::from([1u8; 28])),
@@ -141,7 +141,7 @@ mod tests {
     fn address_is_none_until_a_key_exists() {
         let mut store = Store::default();
         assert!(address(&store, NetworkId::from(cardano_sdk::Network::Preprod)).is_none());
-        generate(&mut store);
+        generate(&mut store, [9u8; 32]);
         assert!(address(&store, NetworkId::from(cardano_sdk::Network::Preprod)).is_some());
     }
 }

@@ -1,280 +1,161 @@
 //! subbit-console via cli.
 //!
-//! Initially intended for testdriving logic. YMMV.
-//!
-//! Should operate just like the wasm.
+//! Same engine as the web app (`Ctx`); this file only parses arguments,
+//! does the native I/O (file, HTTP, Floe) and hands every result to
+//! `render::Render`, the only thing here that prints. Every command
+//! takes `--json`.
 
-use std::path::{Path, PathBuf};
+mod args;
+mod io;
+mod render;
 
-use clap::{Parser, Subcommand};
+use std::str::FromStr;
 
-#[cfg(feature = "admin")]
-use cardano_sdk::Input;
-use cardano_sdk::{Credential, Hash, Network, NetworkId};
-#[cfg(feature = "admin")]
-use subbit_core::Signature;
-use subbit_core::{Hash28, Tag, VerifyingKey};
+use cardano_sdk::{Credential, Hash};
+use clap::Parser;
+use serde_json::json;
 
-use crate::{Ctx, Error, Level, Logs, ProviderEntry, SigningKeyHex};
+use crate::{Ctx, Error, ManualTerms, OpenRequest, SigningKeyHex};
+use args::*;
+use io::*;
+use render::Render;
 
-fn load(path: &Path) -> Result<Ctx, Error> {
-    if !path.exists() {
-        return Ok(Ctx::default());
-    }
-    let text = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
-}
-
-fn save(ctx: &Ctx, path: &Path) -> Result<(), Error> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, serde_json::to_string(ctx)?)?;
-    Ok(())
-}
-
-#[derive(Parser)]
-struct Cli {
-    #[arg(
-        long,
-        env = "SUBBIT_CONSOLE_PATH",
-        default_value = "subbit-console.json"
-    )]
-    path: PathBuf,
-    #[command(subcommand)]
-    cmd: Cmd,
-}
-
-#[derive(Subcommand)]
-enum Cmd {
-    #[command(subcommand)]
-    Keyring(KeyringCmd),
-    #[command(subcommand)]
-    Consumers(ConsumersCmd),
-    #[command(subcommand)]
-    Iou(IouCmd),
-    #[command(subcommand)]
-    Providers(ProvidersCmd),
-    #[command(subcommand)]
-    Basket(BasketCmd),
-    #[command(subcommand)]
-    Wallet(WalletCmd),
-    /// Dump the whole store as JSON (what "Export" sends to a file).
-    Export,
-    /// Permanently clear the store at `--path`.
-    Delete,
-}
-
-/// Manages signing keys. Populates relevant known keys
-#[derive(Subcommand)]
-enum KeyringCmd {
-    /// Add an existing signing key (hex-encoded 32-byte ed25519 seed).
-    Add {
-        label: String,
-        key: SigningKeyHex,
-        /// Flags this key's derived vkh as usable for `Constants.consumer`.
-        #[arg(long)]
-        consumer: bool,
-        /// Flags this key's verifying key as usable for `Constants.iou_key`.
-        #[arg(long)]
-        iou: bool,
-        /// Flags this key's derived vkh as usable to sign a provider-
-        /// required `Will` (`Sub`/`Settle`). Only meaningful with the
-        /// `admin` feature -- console's `submit` is otherwise never
-        /// asked to cover a provider signatory.
-        #[arg(long)]
-        provider: bool,
-    },
-    /// Mint a fresh signing key and store it; prints the new key's hex
-    /// seed once, for exporting into a `subbit-stamp` config.
-    Generate {
-        label: String,
-        #[arg(long)]
-        consumer: bool,
-        #[arg(long)]
-        iou: bool,
-        #[arg(long)]
-        provider: bool,
-    },
-    /// Remove a key fom keyring
-    Remove { label: String },
-    /// List all keys
-    List,
-}
-
-/// Manage known Consumer VKH.
-#[derive(Subcommand)]
-enum ConsumersCmd {
-    /// Add a verifying-only consumer vkh.
-    Add {
-        label: String,
-        vkh: Hash28,
-    },
-    Remove {
-        label: String,
-    },
-    /// Every consumer identity currently known, including ones derived
-    /// from `Keyring` entries flagged `--consumer`.
-    List,
-}
-
-/// Manage known Verifying Keys
-#[derive(Subcommand)]
-enum IouCmd {
-    /// Add a verifying-only iou_key.
-    Add {
-        label: String,
-        key: VerifyingKey,
-    },
-    Remove {
-        label: String,
-    },
-    /// Every iou_key identity currently known, including ones derived
-    /// from `Keyring` entries flagged `--iou`.
-    List,
-}
-
-/// Manage known providers
-#[derive(Subcommand)]
-enum ProvidersCmd {
-    Add { label: String, base_url: String },
-    Remove { label: String },
-    List,
-}
-
-/// Manage the "Basket" of steps you want commited in txs onchain.
-#[derive(Subcommand)]
-enum BasketCmd {
-    /// Open a new channel
-    Open {
-        tag: Tag,
-        // FIXME :: takes a raw key, not a stored label like `IouCmd::Add`'s `key` does.
-        iou_key: VerifyingKey,
-        // FIXME :: takes a raw hash, not a stored label like `ConsumersCmd::Add`'s `vkh` does.
-        consumer: Hash28,
-        provider: Hash28,
-        close_period_secs: u64,
-        amount: u64,
-    },
-    /// Un-stages an Open by its hex keytag.
-    DropOpen { keytag: String },
-    /// Every Open currently staged.
-    List,
-    /// Stage a `Sub` want directly against exactly one channel
-    /// (ambiguous if `keytag` matches more than one -- pass `tx_oref`
-    /// to disambiguate). No stage auto-detection -- see `Ctx::sub`.
-    #[cfg(feature = "admin")]
-    Sub {
-        keytag: String,
-        #[arg(long)]
-        tx_oref: Option<Input>,
-        amount: u64,
-        signature: Signature,
-    },
-    /// Stage a `Settle` want directly against exactly one channel
-    /// (ambiguous if `keytag` matches more than one -- pass `tx_oref`
-    /// to disambiguate). No stage auto-detection -- see `Ctx::settle`.
-    #[cfg(feature = "admin")]
-    Settle {
-        keytag: String,
-        #[arg(long)]
-        tx_oref: Option<Input>,
-        amount: u64,
-        signature: Signature,
-    },
-    /// Stage whichever of `Sub`/`Settle` is actually legal, per
-    /// channel, for every channel matching `keytag` (or just
-    /// `tx_oref` directly). See `Ctx::claim`'s own doc for what this
-    /// does and doesn't do.
-    #[cfg(feature = "admin")]
-    Claim {
-        keytag: String,
-        /// Overrides the keytag lookup -- the only way to claim a
-        /// channel the basket doesn't locally know about yet.
-        #[arg(long)]
-        tx_oref: Option<Input>,
-        amount: u64,
-        signature: Signature,
-    },
-    /// `Claim`'s batch sibling: stage many claims from a file of
-    /// `keytag,tx_oref,amount,signature` lines (no header, no
-    /// quoting) -- leave `tx_oref` empty to resolve it from `keytag`.
-    #[cfg(feature = "admin")]
-    ClaimMany { file: PathBuf },
-}
-
-/// Logs one `ClaimOutcome`, or an error, the same way for
-/// `Sub`/`Settle`/`Claim`/`ClaimMany` -- makes clear this only
-/// *stages*: a `basket build` + submit is still needed to actually
-/// settle on-chain.
-#[cfg(feature = "admin")]
-fn log_outcome(logs: &mut Logs, keytag: &str, result: Result<crate::ClaimOutcome, Error>) {
-    match result {
-        Ok(outcome) => logs.info(format!(
-            "staged {} for keytag={} tx_oref={} -- still needs `basket build` + submit to actually settle",
-            outcome.step, outcome.keytag, outcome.tx_oref
-        )),
-        Err(e) => logs.error(format!("failed to stage claim for keytag={keytag}: {e}")),
-    }
-}
-
-/// `BasketCmd::Claim`/`ClaimMany`'s shared plumbing: calls `Ctx::claim`
-/// (which may stage more than one `Will`, e.g. across a reopened
-/// channel's lineage) and logs every outcome.
-#[cfg(feature = "admin")]
-fn claim(
-    ctx: &mut Ctx,
-    logs: &mut Logs,
-    keytag: &str,
-    tx_oref: Option<Input>,
-    amount: u64,
-    signature: Signature,
-) {
-    for result in ctx.claim(keytag, tx_oref, amount, signature) {
-        log_outcome(logs, keytag, result);
-    }
-}
-
-#[derive(Subcommand)]
-enum WalletCmd {
-    /// Mints a fresh key, stores it, and prints its hex seed once --
-    /// save it now.
-    Generate,
-    /// Imports an existing raw hex signing key, read from stdin (one
-    /// line) -- never as a CLI argument, which would leak it into shell
-    /// history and `ps` output.
-    Import,
-    SetDelegation {
-        credential_hex: Hash28,
-    },
-    ClearDelegation,
-    /// Clears both the key and the delegation.
-    Scrub,
-    /// The held signing key's raw hex seed -- prints nothing if none
-    /// is configured.
-    Reveal,
-    /// This wallet's address on `network` (`preprod`/`mainnet`).
-    Address {
-        network: String,
-    },
-    View,
-}
+// --- run --------------------------------------------------------------------
 
 pub fn run() -> Result<(), Error> {
     let cli = Cli::parse();
-    let mut ctx = load(&cli.path)?;
-    let mut logs = Logs::default();
-    match cli.cmd {
-        Cmd::Keyring(cmd) => match cmd {
+    let r = Render::new(cli.json, cli.full);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let mut ctx = load(&cli.path)?;
+        let mut dirty = false;
+        let result = dispatch(cli.cmd, &mut ctx, &r, &mut dirty).await;
+        // Even a failed submit has moved the queue (rollbacks): persist first.
+        if dirty {
+            save(&ctx, &cli.path)?;
+        }
+        result
+    });
+    if let Err(e) = &result {
+        r.error(e);
+    }
+    result
+}
+
+async fn dispatch(cmd: Cmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Result<(), Error> {
+    match cmd {
+        Cmd::Config(c) => match c {
+            ConfigCmd::Show => r.out(ctx.config())?,
+            ConfigCmd::Floe { url, network } => {
+                ctx.config_set_floe(url, network)?;
+                *dirty = true;
+                r.out(ctx.config())?;
+            }
+            ConfigCmd::ProviderMode { mode } => {
+                ctx.config_set_provider_mode(matches!(mode, Toggle::On));
+                *dirty = true;
+                r.out(ctx.config())?;
+            }
+        },
+        Cmd::Channels { depth } => {
+            let mut backend = floe(ctx).await?;
+            let live = ctx.refresh(&mut backend).await?;
+            *dirty = true;
+            r.note(format!("{live} live txo(s)"));
+            let view = ctx.lineage(depth, ctx.wallet_vkh())?;
+            let table: Vec<_> = view
+                .rows()
+                .into_iter()
+                .map(|c| json!({ "consumer": c.consumer, "provider": c.provider, "tag": c.tag_text, "state": c.state, "finality": c.finality, "actions": c.actions, "lines": c.lines.len(), "mine": c.mine, "known": c.known }))
+                .collect();
+            r.out_as(&view, &table)?;
+        }
+        Cmd::Queue(q) => queue(q, ctx, r, dirty)?,
+        Cmd::Tag { keytag, mode } => {
+            ctx.channel_set_tag_unicode(&keytag, matches!(mode, Toggle::On));
+            *dirty = true;
+            r.out(&json!({ "keytag": keytag, "is_tag_unicode": ctx.channel_meta(&keytag).meta.is_tag_unicode }))?;
+        }
+        Cmd::Submit => {
+            let mut backend = floe(ctx).await?;
+            let mut wallet = submitter(ctx, subbit_wallet::Policy::QUICK).await?;
+            *dirty = true;
+            r.note("submitting -- waiting for it to land");
+            let hash = crate::sync_and_submit(&mut wallet, &mut backend, ctx).await?;
+            r.out(&json!({ "tx": hash.to_string() }))?;
+        }
+        Cmd::Providers(p) => match p {
+            ProvidersCmd::Add {
+                label,
+                base_url,
+                no_fetch,
+            } => {
+                if no_fetch {
+                    ctx.providers_set(
+                        label,
+                        crate::ProviderEntry {
+                            base_url,
+                            terms: None,
+                            fetched_at: None,
+                        },
+                    );
+                } else {
+                    let body = http_get(&Ctx::providers_terms_url(&base_url)).await?;
+                    ctx.providers_ingest(label, base_url, &body, now_secs())?;
+                }
+                *dirty = true;
+                r.out(&rows(
+                    "label",
+                    "base_url",
+                    ctx.providers_list()
+                        .into_iter()
+                        .map(|(l, e)| (l, &e.base_url)),
+                ))?;
+            }
+            ProvidersCmd::Fetch { label } => {
+                let base_url = ctx
+                    .providers_list()
+                    .into_iter()
+                    .find(|(l, _)| **l == label)
+                    .map(|(_, e)| e.base_url.clone())
+                    .ok_or_else(|| Error::LabelNotFound(label.clone()))?;
+                let body = http_get(&Ctx::providers_terms_url(&base_url)).await?;
+                ctx.providers_ingest(label.clone(), base_url, &body, now_secs())?;
+                *dirty = true;
+                r.note(format!("fetched terms for {label}"));
+            }
+            ProvidersCmd::Manual {
+                label,
+                base_url,
+                provider,
+                close_period_secs,
+                confirmation_depth,
+            } => {
+                let manual = serde_json::from_value::<ManualTerms>(json!({
+                    "provider": provider, "close_period_secs": close_period_secs, "confirmation_depth": confirmation_depth,
+                }))?;
+                ctx.providers_set_manual(label, base_url, manual);
+                *dirty = true;
+            }
+            ProvidersCmd::Remove { label } => {
+                *dirty = ctx.providers_remove(&label);
+                r.out(&json!({ "removed": *dirty }))?;
+            }
+            ProvidersCmd::List => r.out(&ctx.providers_rows())?,
+        },
+        Cmd::Keyring(k) => match k {
             KeyringCmd::Add {
                 label,
-                key,
                 consumer,
                 iou,
                 provider,
             } => {
+                let key = SigningKeyHex::from_str(&read_secret(r, "signing key (hex)")?)
+                    .map_err(|e| Error::Key(e.to_string()))?;
                 ctx.keyring_add(label, key, consumer, iou, provider)?;
-                save(&ctx, &cli.path)?;
+                *dirty = true;
             }
             KeyringCmd::Generate {
                 label,
@@ -282,312 +163,294 @@ pub fn run() -> Result<(), Error> {
                 iou,
                 provider,
             } => {
-                let key = ctx.keyring_generate(label.clone(), consumer, iou, provider)?;
-                save(&ctx, &cli.path)?;
-                println!("{}", hex::encode(key.to_bytes()));
-                logs.info(format!("generated key under label {label}"));
+                let key =
+                    ctx.keyring_generate(label.clone(), consumer, iou, provider, entropy())?;
+                *dirty = true;
+                r.note(format!("generated {label} -- the seed below is shown once"));
+                r.secret(&label, &hex::encode(key.to_bytes()))?;
             }
             KeyringCmd::Remove { label } => {
-                let removed = ctx.keyring_remove(&label);
-                save(&ctx, &cli.path)?;
-                println!("{removed}");
+                *dirty = ctx.keyring_remove(&label);
+                r.out(&json!({ "removed": *dirty }))?;
             }
-            KeyringCmd::List => {
-                for label in ctx.keyring_labels() {
-                    println!("{label}");
-                }
-            }
+            KeyringCmd::List => r.out(&ctx.keyring_labels())?,
         },
-        Cmd::Consumers(cmd) => match cmd {
+        Cmd::Consumers(c) => match c {
             ConsumersCmd::Add { label, vkh } => {
                 ctx.consumers_add(label, vkh)?;
-                save(&ctx, &cli.path)?;
+                *dirty = true;
             }
             ConsumersCmd::Remove { label } => {
-                let removed = ctx.consumers_remove(&label);
-                save(&ctx, &cli.path)?;
-                println!("{removed}");
+                *dirty = ctx.consumers_remove(&label);
+                r.out(&json!({ "removed": *dirty }))?;
             }
-            ConsumersCmd::List => {
-                for (label, vkh) in ctx.consumers_effective() {
-                    println!("{label}\t{vkh}");
-                }
-            }
+            ConsumersCmd::List => r.out(&rows("label", "vkh", ctx.consumers_effective()))?,
         },
-        Cmd::Iou(cmd) => match cmd {
+        Cmd::Iou(c) => match c {
             IouCmd::Add { label, key } => {
                 ctx.iou_add(label, key)?;
-                save(&ctx, &cli.path)?;
+                *dirty = true;
             }
             IouCmd::Remove { label } => {
-                let removed = ctx.iou_remove(&label);
-                save(&ctx, &cli.path)?;
-                println!("{removed}");
+                *dirty = ctx.iou_remove(&label);
+                r.out(&json!({ "removed": *dirty }))?;
             }
-            IouCmd::List => {
-                for (label, key) in ctx.iou_effective() {
-                    println!("{label}\t{key}");
-                }
+            IouCmd::List => r.out(&rows("label", "key", ctx.iou_effective()))?,
+        },
+        Cmd::Assets(a) => match a {
+            AssetsCmd::Add {
+                symbol,
+                decimals,
+                hash,
+                name,
+            } => {
+                ctx.assets_set(asset_of(hash, name)?, symbol, decimals)?;
+                *dirty = true;
+            }
+            AssetsCmd::Remove { hash, name } => {
+                *dirty = ctx.assets_remove(&asset_of(hash, name)?);
+                r.out(&json!({ "removed": *dirty }))?;
+            }
+            AssetsCmd::List => {
+                let saved = ctx.assets_saved();
+                let human: Vec<_> = saved
+                    .iter()
+                    .map(|c| {
+                        let asset = match &c.asset {
+                            subbit_core::Asset::Lovelace => "lovelace".to_string(),
+                            subbit_core::Asset::Native { hash, name } => format!("{hash}.{}", hex::encode(name)),
+                        };
+                        json!({ "symbol": c.symbol, "decimals": c.decimals, "asset": asset, "example": ctx.amount_text(&c.asset, 12_345_678) })
+                    })
+                    .collect();
+                r.out_as(&saved, &human)?;
             }
         },
-        Cmd::Providers(cmd) => match cmd {
-            ProvidersCmd::Add { label, base_url } => {
-                // No fetch here -- a real Terms fetch is the frontend's
-                // job (plain `fetch` in the browser, section D). The
-                // native test-driving path only exercises storage.
-                ctx.providers_insert(
-                    label.clone(),
-                    ProviderEntry {
-                        base_url,
-                        terms: None,
-                        fetched_at: None,
-                    },
-                )?;
-                save(&ctx, &cli.path)?;
-                logs.info(format!("saved provider {label}"));
+        Cmd::Whitelist(w) => match w {
+            WhitelistCmd::Add { script_hash } => {
+                ctx.whitelist_add(script_hash);
+                *dirty = true;
             }
-            ProvidersCmd::Remove { label } => {
-                let removed = ctx.providers_remove(&label);
-                save(&ctx, &cli.path)?;
-                println!("{removed}");
+            WhitelistCmd::Remove { script_hash } => {
+                *dirty = ctx.whitelist_remove(&script_hash);
+                r.out(&json!({ "removed": *dirty }))?;
             }
-            ProvidersCmd::List => {
-                for (label, entry) in ctx.providers_list() {
-                    println!("{label}\t{}", entry.base_url);
-                }
-            }
+            WhitelistCmd::List => r.out(ctx.whitelist())?,
         },
-        Cmd::Basket(cmd) => match cmd {
-            BasketCmd::Open {
-                tag,
-                iou_key,
-                consumer,
-                provider,
-                close_period_secs,
-                amount,
-            } => {
-                let close_period = subbit_core::Duration::from_secs(close_period_secs);
-                ctx.basket_add_open(
-                    tag.clone(),
-                    subbit_l1_dto::Asset::Lovelace,
-                    iou_key,
-                    consumer,
-                    provider,
-                    close_period,
-                    None,
-                    amount,
-                );
-                save(&ctx, &cli.path)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(ctx.basket_opens()).map_err(Error::from)?
-                );
-                logs.info(format!("staged open, tag={tag}"));
-            }
-            BasketCmd::DropOpen { keytag } => {
-                let removed = ctx.basket_drop_open(&keytag);
-                save(&ctx, &cli.path)?;
-                println!("{removed}");
-            }
-            BasketCmd::List => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(ctx.basket_opens()).map_err(Error::from)?
-                );
-            }
-            #[cfg(feature = "admin")]
-            BasketCmd::Sub {
-                keytag,
-                tx_oref,
-                amount,
-                signature,
-            } => {
-                let result = ctx.sub(&keytag, tx_oref, amount, signature);
-                log_outcome(&mut logs, &keytag, result);
-                save(&ctx, &cli.path)?;
-            }
-            #[cfg(feature = "admin")]
-            BasketCmd::Settle {
-                keytag,
-                tx_oref,
-                amount,
-                signature,
-            } => {
-                let result = ctx.settle(&keytag, tx_oref, amount, signature);
-                log_outcome(&mut logs, &keytag, result);
-                save(&ctx, &cli.path)?;
-            }
-            #[cfg(feature = "admin")]
-            BasketCmd::Claim {
-                keytag,
-                tx_oref,
-                amount,
-                signature,
-            } => {
-                claim(&mut ctx, &mut logs, &keytag, tx_oref, amount, signature);
-                save(&ctx, &cli.path)?;
-            }
-            #[cfg(feature = "admin")]
-            BasketCmd::ClaimMany { file } => {
-                let text = std::fs::read_to_string(&file)?;
-                for (lineno, line) in text.lines().enumerate() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let fields: Vec<&str> = line.split(',').collect();
-                    let [keytag, tx_oref, amount, signature] = fields[..] else {
-                        logs.error(format!(
-                            "{file}:{}: expected `keytag,tx_oref,amount,signature`, got {line:?}",
-                            lineno + 1,
-                            file = file.display()
-                        ));
-                        continue;
-                    };
-                    let tx_oref = if tx_oref.is_empty() {
-                        Ok(None)
-                    } else {
-                        tx_oref.parse::<Input>().map(Some)
-                    };
-                    match (
-                        tx_oref,
-                        amount.parse::<u64>(),
-                        signature.parse::<Signature>(),
-                    ) {
-                        (Ok(tx_oref), Ok(amount), Ok(signature)) => {
-                            claim(&mut ctx, &mut logs, keytag, tx_oref, amount, signature)
-                        }
-                        _ => logs.error(format!(
-                            "{}:{}: couldn't parse `{line}` as keytag,tx_oref,amount,signature",
-                            file.display(),
-                            lineno + 1
-                        )),
-                    }
-                }
-                save(&ctx, &cli.path)?;
-            }
-        },
-        Cmd::Wallet(cmd) => match cmd {
+        Cmd::Wallet(w) => match w {
             WalletCmd::Generate => {
-                let key = ctx.wallet_generate();
-                save(&ctx, &cli.path)?;
-                println!("{}", subbit_wallet::reveal_hex(&key));
+                let key = ctx.wallet_generate(entropy());
+                *dirty = true;
+                r.note("generated -- the seed below is shown once");
+                r.secret("wallet", &subbit_wallet::reveal_hex(&key))?;
             }
             WalletCmd::Import => {
-                let mut key_hex = String::new();
-                std::io::stdin().read_line(&mut key_hex)?;
-                ctx.wallet_import(key_hex.trim())?;
-                save(&ctx, &cli.path)?;
-                logs.info("embedded wallet key imported");
+                ctx.wallet_import(&read_secret(r, "signing key (hex)")?)?;
+                *dirty = true;
+                r.note("embedded wallet key imported");
             }
             WalletCmd::SetDelegation { credential_hex } => {
-                let hash = Hash::<28>::from(<[u8; 28]>::from(credential_hex));
-                ctx.wallet_set_delegation(Credential::from_key(hash));
-                save(&ctx, &cli.path)?;
+                ctx.wallet_set_delegation(Credential::from_key(Hash::<28>::from(
+                    <[u8; 28]>::from(credential_hex),
+                )));
+                *dirty = true;
             }
             WalletCmd::ClearDelegation => {
                 ctx.wallet_clear_delegation();
-                save(&ctx, &cli.path)?;
+                *dirty = true;
             }
             WalletCmd::Scrub => {
                 ctx.wallet_scrub();
-                save(&ctx, &cli.path)?;
-                logs.info("embedded wallet scrubbed");
+                *dirty = true;
+                r.note("embedded wallet scrubbed");
             }
-            WalletCmd::Reveal => {
-                if let Some(key) = ctx.wallet_reveal() {
-                    println!("{}", subbit_wallet::reveal_hex(&key));
-                } else {
-                    logs.info("reveal: no key configured");
+            WalletCmd::Reveal => match ctx.wallet_reveal() {
+                Some(key) => r.secret("wallet", &subbit_wallet::reveal_hex(&key))?,
+                None => r.warn("no key configured"),
+            },
+            WalletCmd::Address => match ctx.wallet_address(ctx.config().network_id()?) {
+                Some(a) => {
+                    r.out(&json!({ "network": ctx.config().network, "address": a.to_string() }))?
                 }
+                None => r.warn("no wallet key configured"),
+            },
+            WalletCmd::Send { address, amount } => {
+                let lovelace = ctx.parse_amount(&subbit_core::Asset::Lovelace, &amount)?;
+                let to = cardano_sdk::Address::from_str(&address)
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+                let mut wallet = embedded(ctx).await?;
+                r.note("sending -- waiting for it to land");
+                let hash =
+                    crate::send_payment(&mut wallet, &ctx.config().network.clone(), to, lovelace)
+                        .await?;
+                r.out(&json!({ "tx": hash.to_string(), "amount": ctx.amount_text(&subbit_core::Asset::Lovelace, lovelace) }))?;
             }
-            WalletCmd::Address { network } => {
-                let network = NetworkId::from(
-                    Network::try_from(network.as_str())
-                        .map_err(|e| Error::Network(e.to_string()))?,
-                );
-                if let Some(address) = ctx.wallet_address(network) {
-                    println!("{address}");
-                } else {
-                    logs.info("address: no wallet key configured");
-                }
+            WalletCmd::Sweep {
+                address,
+                margin,
+                max_inputs,
+            } => {
+                let margin = ctx.parse_amount(&subbit_core::Asset::Lovelace, &margin)?;
+                let to = cardano_sdk::Address::from_str(&address)
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+                let mut wallet = submitter(ctx, subbit_wallet::Policy::DEFAULT).await?;
+                r.note("sweeping -- waiting for each batch to land");
+                let txs = crate::sweep(
+                    &mut wallet,
+                    &ctx.config().network.clone(),
+                    to,
+                    max_inputs,
+                    margin,
+                )
+                .await?;
+                r.out(&json!({ "transactions": txs }))?;
             }
-            WalletCmd::View => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&ctx.wallet_view()).map_err(Error::from)?
-                );
-            }
+            WalletCmd::View => r.out(&ctx.wallet_view())?,
         },
-        Cmd::Export => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&ctx).map_err(Error::from)?
-            );
+        Cmd::Reference(c) => {
+            let mut wallet = embedded(ctx).await?;
+            let network = ctx.config().network.clone();
+            let hash = match c {
+                ReferenceCmd::Upload { address } => {
+                    let address = address
+                        .map(|a| cardano_sdk::Address::from_str(&a))
+                        .transpose()
+                        .map_err(|e| Error::Wallet(e.to_string()))?;
+                    crate::upload_reference_script(&mut wallet, &network, address).await?
+                }
+                ReferenceCmd::Teardown => {
+                    crate::teardown_reference_script(&mut wallet, &network).await?
+                }
+            };
+            r.out(&json!({ "tx": hash.to_string() }))?;
         }
+        Cmd::Export => r.document(&*ctx)?,
         Cmd::Delete => {
-            ctx = Ctx::default();
-            save(&ctx, &cli.path)?;
-            logs.info("all data deleted");
-        }
-    }
-    for entry in logs.entries() {
-        match entry.level {
-            Level::Info => eprintln!("[info] {}", entry.message),
-            Level::Error => eprintln!("[error] {}", entry.message),
+            *ctx = Ctx::default();
+            *dirty = true;
+            r.note("all data deleted");
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_roundtrips_and_missing_file_is_a_fresh_default() {
-        let dir = std::env::temp_dir().join(format!("subbit-console-test-{}", std::process::id()));
-        let path = dir.join("store.json");
-
-        // No file yet -- `load` must hand back a fresh default, not error.
-        let mut ctx = load(&path).unwrap();
-        assert!(ctx.keyring_labels().is_empty());
-
-        ctx.keyring_generate("alice".to_string(), false, false, false)
-            .unwrap();
-        save(&ctx, &path).unwrap();
-
-        let restored = load(&path).unwrap();
-        assert_eq!(restored.keyring_labels(), vec![&"alice".to_string()]);
-
-        std::fs::remove_dir_all(&dir).unwrap();
+fn queue(cmd: QueueCmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Result<(), Error> {
+    use subbit_tx::step::Want;
+    let mut want = |ctx: &mut Ctx, keytag: String, w: Want| -> Result<(), Error> {
+        let step = w.label();
+        let replaced = ctx.queue_want(&keytag, w).map_err(|e| {
+            Error::Queue(format!(
+                "{e} (run `channels` first to load the live channels)"
+            ))
+        })?;
+        *dirty = true;
+        r.out(&json!({ "queued": step, "keytag": keytag, "replaced": replaced }))
+    };
+    match cmd {
+        QueueCmd::Show => {
+            let view = ctx.queue_view();
+            let opens: Vec<_> = view
+                .open_rows
+                .iter()
+                .map(|o| json!({ "keytag": o.keytag, "tag": o.tag_text, "provider": o.provider, "amount": o.amount_text, "close period": o.close_period_text }))
+                .collect();
+            let actions: Vec<_> = view
+                .actions
+                .iter()
+                .map(|a| json!({ "channel": a.channel, "action": a.action, "amount": a.amount_text, "known": a.live }))
+                .collect();
+            r.out_as(&view, &json!({ "opens": opens, "actions": actions, "in_flight": view.in_flight, "ready": view.ready }))?;
+        }
+        QueueCmd::Open {
+            provider,
+            iou,
+            consumer,
+            tag,
+            amount,
+        } => {
+            let amount = ctx.parse_open_amount(&provider, &amount)?;
+            let (tag, is_tag_unicode) = match tag {
+                Some(input) => crate::parse_tag(&input, None)?,
+                None => (Ctx::new_tag(entropy()), false),
+            };
+            let req = OpenRequest {
+                tag,
+                is_tag_unicode,
+                provider,
+                iou,
+                consumer: ctx.resolve_consumer(consumer.as_deref())?,
+                amount,
+            };
+            let tag = crate::tag_text(&req.tag, is_tag_unicode);
+            let keytag = ctx.queue_open(req)?;
+            *dirty = true;
+            r.out(&json!({ "queued": "Open", "keytag": keytag, "tag": tag }))?;
+        }
+        QueueCmd::Add { keytag, amount } => {
+            let amount = ctx.parse_channel_amount(&keytag, &amount)?;
+            want(ctx, keytag, Want::Add { amount })?
+        }
+        QueueCmd::Close { keytag } => want(ctx, keytag, Want::Close)?,
+        QueueCmd::Elapse { keytag } => want(ctx, keytag, Want::Elapse)?,
+        QueueCmd::End { keytag } => want(ctx, keytag, Want::End)?,
+        QueueCmd::DropOpen { keytag } => {
+            *dirty = ctx.queue_drop_open(&keytag);
+            r.out(&json!({ "removed": *dirty }))?;
+        }
+        QueueCmd::DropAction { channel } => {
+            let n = ctx.queue_drop_action(&channel);
+            *dirty = n > 0;
+            r.out(&json!({ "removed": n }))?;
+        }
+        QueueCmd::Clear => {
+            ctx.queue_drop_all_opens();
+            ctx.queue_drop_all_intents();
+            *dirty = true;
+        }
+        QueueCmd::Sub {
+            keytag,
+            tx_oref,
+            amount,
+            signature,
+        } => {
+            let o = ctx.sub(&keytag, tx_oref, amount, signature);
+            *dirty = true;
+            r.out(&o?)?;
+        }
+        QueueCmd::Settle {
+            keytag,
+            tx_oref,
+            amount,
+            signature,
+        } => {
+            let o = ctx.settle(&keytag, tx_oref, amount, signature);
+            *dirty = true;
+            r.out(&o?)?;
+        }
+        QueueCmd::Claim {
+            keytag,
+            tx_oref,
+            amount,
+            signature,
+        } => {
+            let rows = ctx.claim_rows(&keytag, tx_oref, amount, signature)?;
+            *dirty = true;
+            report_claims(r, &rows)?;
+        }
+        QueueCmd::ClaimMany { file } => {
+            let rows = ctx.claim_lines(&std::fs::read_to_string(&file)?)?;
+            *dirty = true;
+            report_claims(r, &rows)?;
+        }
     }
+    Ok(())
+}
 
-    #[test]
-    fn basket_survives_a_json_file_roundtrip() {
-        use subbit_core::{Duration, Hash28, Tag, VerifyingKey};
-        use subbit_l1_dto::Asset;
-
-        let dir =
-            std::env::temp_dir().join(format!("subbit-console-test-basket-{}", std::process::id()));
-        let path = dir.join("store.json");
-
-        let mut ctx = Ctx::default();
-        ctx.basket_add_open(
-            Tag::from(b"t".to_vec()),
-            Asset::Lovelace,
-            VerifyingKey::from([1u8; 32]),
-            Hash28::from([2u8; 28]),
-            Hash28::from([3u8; 28]),
-            Duration::from_secs(900),
-            None,
-            5_000_000,
-        );
-        save(&ctx, &path).unwrap();
-
-        let restored = load(&path).unwrap();
-        assert_eq!(restored.basket_opens().len(), 1);
-
-        std::fs::remove_dir_all(&dir).unwrap();
+/// Prints claim rows, and says on stderr how many couldn't be queued.
+fn report_claims(r: &Render, rows: &[crate::ClaimRow]) -> Result<(), Error> {
+    let failed = rows.iter().filter(|c| c.error.is_some()).count();
+    if failed > 0 {
+        r.warn(format!("{failed} of {} could not be queued", rows.len()));
     }
+    r.out(&rows)
 }

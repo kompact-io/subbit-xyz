@@ -1,7 +1,7 @@
 //! x402's `errorReason` is an open string (x402-specification-v2.md
 //! §5.3/§5.4), with a standard vocabulary (§9) plus room for a scheme
-//! to mint its own codes, as the EVM `batch-settlement` binding
-//! already does (`invalid_batch_settlement_evm_cumulative_amount_mismatch`).
+//! to mint its own codes. Ours are all `invalid_batch_settlement_cardano_subbit_`
+//! plus the variant name in snake case.
 //! [`X402Error`] is that encoding for Cardano: a newtype over `Error`
 //! rather than a parallel enum, with `Display`/`FromStr` a faithful
 //! bijection -- one code per `Error` variant, in declaration order.
@@ -16,24 +16,36 @@ use crate::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct X402Error(pub Error);
 
+/// Every code is `PREFIX` + the variant name in snake case, nothing else, so
+/// a code is predictable from the variant and the other way round.
+const PREFIX: &str = "invalid_batch_settlement_cardano_subbit_";
+
+impl X402Error {
+    /// `Error`'s variants paired with their snake-case suffix, in
+    /// declaration order. The one place the suffixes are written down;
+    /// `Display` and `FromStr` both read it, and the round-trip test walks it.
+    const ALL: [(Error, &'static str); 11] = [
+        (Error::Other, "other"),
+        (Error::NoChannel, "no_channel"),
+        (Error::Inactive, "inactive"),
+        (Error::OldAuth, "old_auth"),
+        (Error::InvalidAuth, "invalid_auth"),
+        (Error::NoIou, "no_iou"),
+        (Error::OldIou, "old_iou"),
+        (Error::InvalidIou, "invalid_iou"),
+        (Error::InsufficientFunds, "insufficient_funds"),
+        (Error::RateLimited, "rate_limited"),
+        (Error::MutualNotSupported, "mutual_not_supported"),
+    ];
+}
+
 impl fmt::Display for X402Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self.0 {
-            Error::Other => "unexpected_verify_error",
-            Error::NoChannel => "invalid_payload",
-            Error::Inactive => "invalid_batch_settlement_cardano_channel_inactive",
-            Error::OldAuth => "invalid_batch_settlement_cardano_auth_old",
-            Error::InvalidAuth => "invalid_batch_settlement_cardano_auth_invalid",
-            Error::NoIou => "invalid_batch_settlement_cardano_no_iou",
-            // Mirrors the EVM binding's own
-            // `invalid_batch_settlement_evm_cumulative_amount_mismatch`.
-            Error::OldIou => "invalid_batch_settlement_cardano_cumulative_amount_mismatch",
-            Error::InvalidIou => "invalid_batch_settlement_cardano_invalid_iou",
-            Error::InsufficientFunds => "insufficient_funds",
-            Error::RateLimited => "invalid_batch_settlement_cardano_rate_limited",
-            Error::MutualNotSupported => "invalid_batch_settlement_cardano_mutual_unsupported",
-        };
-        f.write_str(s)
+        let (_, suffix) = Self::ALL
+            .iter()
+            .find(|(err, _)| *err == self.0)
+            .expect("ALL covers every Error variant");
+        write!(f, "{PREFIX}{suffix}")
     }
 }
 
@@ -42,21 +54,12 @@ impl FromStr for X402Error {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = match s {
-            "unexpected_verify_error" => Error::Other,
-            "invalid_payload" => Error::NoChannel,
-            "invalid_batch_settlement_cardano_channel_inactive" => Error::Inactive,
-            "invalid_batch_settlement_cardano_auth_old" => Error::OldAuth,
-            "invalid_batch_settlement_cardano_auth_invalid" => Error::InvalidAuth,
-            "invalid_batch_settlement_cardano_no_iou" => Error::NoIou,
-            "invalid_batch_settlement_cardano_cumulative_amount_mismatch" => Error::OldIou,
-            "invalid_batch_settlement_cardano_invalid_iou" => Error::InvalidIou,
-            "insufficient_funds" => Error::InsufficientFunds,
-            "invalid_batch_settlement_cardano_rate_limited" => Error::RateLimited,
-            "invalid_batch_settlement_cardano_mutual_unsupported" => Error::MutualNotSupported,
-            _ => return Err(()),
-        };
-        Ok(X402Error(err))
+        let suffix = s.strip_prefix(PREFIX).ok_or(())?;
+        Self::ALL
+            .iter()
+            .find(|(_, name)| *name == suffix)
+            .map(|(err, _)| X402Error(*err))
+            .ok_or(())
     }
 }
 
@@ -90,6 +93,36 @@ pub fn core_error(reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Adding an `Error` variant is a compile error here until `ALL` covers it.
+    #[test]
+    fn all_covers_every_variant() {
+        for err in X402Error::ALL.map(|(e, _)| e) {
+            match err {
+                Error::Other
+                | Error::NoChannel
+                | Error::Inactive
+                | Error::OldAuth
+                | Error::InvalidAuth
+                | Error::NoIou
+                | Error::OldIou
+                | Error::InvalidIou
+                | Error::InsufficientFunds
+                | Error::RateLimited
+                | Error::MutualNotSupported => {}
+            }
+        }
+        assert_eq!(X402Error::ALL.len(), 11);
+    }
+
+    #[test]
+    fn codes_are_prefix_plus_snake_case_variant() {
+        assert_eq!(
+            error_reason(&Error::OldIou),
+            "invalid_batch_settlement_cardano_subbit_old_iou"
+        );
+        assert_eq!(core_error("insufficient_funds"), Error::Other);
+    }
 
     #[test]
     fn every_error_round_trips_exactly_through_the_wire_string() {

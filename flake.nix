@@ -69,6 +69,10 @@
               pkgs.cargo-machete
               pkgs.wasm-pack
               pkgs.wasm-bindgen-cli
+              # CONSOLE WEB UI (Vue + Vite + PWA; npm deps live in packages/app)
+              pkgs.nodejs_24
+              # headless browser for packages/app/test/e2e.mjs
+              pkgs.ungoogled-chromium
               # PRE-COMMIT
               pkgs.prek
               pkgs.jless

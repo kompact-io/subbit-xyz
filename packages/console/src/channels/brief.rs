@@ -35,7 +35,7 @@ pub struct Brief {
     /// the one place that decision is made, not two).
     pub mine: bool,
     /// Whether this console can actually *sign* as this Constants' own
-    /// `consumer` right now -- the one thing that should gate staging
+    /// `consumer` right now -- the one thing that should gate queueing
     /// a consumer action (`Line::can`'s own buttons), not `mine` (which
     /// also counts a vkh merely *labelled* via an independent
     /// `Consumers` entry, with no key behind it at all -- e.g. a CIP-30
@@ -69,6 +69,17 @@ pub struct ProviderMatch {
     /// Empty iff this entry's Terms (when known) fully agrees with the
     /// txo's own Constants.
     pub divergences: Vec<Divergence>,
+}
+
+impl Brief {
+    /// Does anyone on this channel -- consumer, iou key or provider -- match
+    /// something this console already knows by label?
+    pub fn known(&self) -> bool {
+        self.mine
+            || self.consumer_label.is_some()
+            || self.iou_key_label.is_some()
+            || !self.provider_matches.is_empty()
+    }
 }
 
 pub fn brief(

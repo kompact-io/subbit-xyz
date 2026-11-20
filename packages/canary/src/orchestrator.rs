@@ -3,50 +3,160 @@
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
 use anyhow::Context;
-use subbit_core::{Duration, Instant as SubbitInstant};
-use subbit_l1_dto::Constants;
 use subbit_tx::step::{Can, Want};
 
-use crate::chain::Chain;
-use crate::consumer::{Consumer, Dialect};
+use crate::chain::{Chain, Role};
+use crate::consumer::{AgentStatus, Consumer, Dialect, Request, Roster, StopReason, View};
 use crate::identity::Identity;
 use crate::provider::Provider;
 use crate::time::Round;
 
-// Must stay well above close_upper's 180s margin + close_period (~240s before Elapse is even
-// reachable), plus landing time under load (observed 790-845s for a 40-consumer batch
-// when the margin was still 600s). Left at 2400s rather than shrunk alongside the margin: the
-// 790-845s landing-time figure predates this change and hasn't been re-measured at 180s.
-const MAX_LOOP_TIME: StdDuration = StdDuration::from_secs(2400);
+/// Every bound/cadence the round loop runs under. Values and their rationale live with
+/// their defaults in `config::Config`; this is just what `Orchestrator` carries.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Hard cap on active rounds before every consumer's `Agent` is killed and the
+    /// whole run switches over to `Round::Tidying` regardless of any seat's own
+    /// schedule. Irrelevant to a `new_tidy` build, which starts in `Round::Tidying`.
+    /// Set to a very large value for an endurance run that should only stop when killed.
+    pub max_rounds: u64,
+    /// How long the slow-poll phase waits before forcing the next round --
+    /// irrelevant to a `new_tidy` build (see `max_rounds`).
+    pub round_poll_upper_bound: StdDuration,
+    /// Elapsed time an agent may report active with zero new events (a hung spend
+    /// future, not a rejected one -- `failure_cap` already covers rejections) before
+    /// it's killed. Checked once per round, but measured in wall time, not a round
+    /// count: a round's length varies with its own chain step, so a round count would
+    /// be an elastic time budget that could exceed `max_loop_time` itself.
+    pub agent_stall_timeout: StdDuration,
+    /// Whole-run bound on `run_until_done`, against a stuck chain.
+    pub max_loop_time: StdDuration,
+    /// Bound on a single chain step (a batched `Open`, or one round's `flush`),
+    /// independent of `max_loop_time`'s whole-run budget -- so a hung
+    /// `submit`/`wait_for_landing` surfaces promptly instead of silently eating the
+    /// whole budget.
+    pub chain_step_timeout: StdDuration,
+    /// How often an active run sweeps the claim wallet's leftover balance back to the
+    /// canary wallet, independent of the final teardown sweep `reclaim_claim_wallet`
+    /// always does. See `Config::claim_refund_interval_secs`'s own doc for why this is a
+    /// flat interval rather than a balance check.
+    pub claim_refund_interval: StdDuration,
+}
 
-/// Bound on a single chain step (a batched `Open`, or one round's `flush`), independent
-/// of `MAX_LOOP_TIME`'s whole-run budget. Without this, a hung `submit`/`wait_for_landing`
-/// blocks the whole loop silently until `MAX_LOOP_TIME` finally trips, 2400s later, rather
-/// than surfacing the stall promptly. Must stay well above genuine landing latency, though,
-/// or it fires on a tx that was never actually stuck -- just slow to confirm (see
-/// `MAX_LOOP_TIME`'s own doc: 790-845s observed for a 40-consumer batch). Confirmed live at
-/// 120s: a severity-40 `Open` timed out here, but `canary status` afterwards showed all 40
-/// channels landed `Opened` anyway -- a false-positive failure, not a real stall. Set well
-/// above that figure rather than just above it: the 790-845s number predates this exact
-/// path and amaru's own confirmation-view lag (the plain `rejected by amaru: Transaction is
-/// a duplicate` wording, correlated with these slow landings) isn't itself bounded.
-const CHAIN_STEP_TIMEOUT: StdDuration = StdDuration::from_secs(900);
+/// Per-consumer memory for the agent-stall backstop (`Limits::agent_stall_timeout`),
+/// plus one-shot reporting of a terminal `StopReason`.
+#[derive(Clone, Copy)]
+struct AgentWatch {
+    last_events: Option<u64>,
+    last_progress: StdInstant,
+    reported: Option<StopReason>,
+    killed: bool,
+}
+
+impl Default for AgentWatch {
+    fn default() -> Self {
+        Self {
+            last_events: None,
+            last_progress: StdInstant::now(),
+            reported: None,
+            killed: false,
+        }
+    }
+}
+
+impl AgentWatch {
+    fn observe(
+        &mut self,
+        idx: usize,
+        status: &AgentStatus,
+        consumer: &Consumer,
+        agent_stall_timeout: StdDuration,
+    ) {
+        if let Some(reason) = status.stop_reason.filter(|r| r.is_terminal()) {
+            if self.reported != Some(reason) {
+                println!(
+                    "canary: consumer #{idx}: agent stopped ({reason:?}) after {} spend(s), {} event(s)",
+                    status.ious_total, status.events_total
+                );
+                self.reported = Some(reason);
+            }
+            return;
+        }
+        // Parked on a cutoff (`Some(Cutoff)`) is idle by design, not a stall; and
+        // there's nothing left to watch once killed.
+        if self.killed || status.stop_reason.is_some() {
+            self.last_events = Some(status.events_total);
+            self.last_progress = StdInstant::now();
+            return;
+        }
+        match self.last_events {
+            Some(last) if last == status.events_total => {}
+            _ => {
+                self.last_events = Some(status.events_total);
+                self.last_progress = StdInstant::now();
+            }
+        }
+        if self.last_progress.elapsed() >= agent_stall_timeout {
+            println!(
+                "canary: consumer #{idx}: agent reports active but produced no event for \
+                 {agent_stall_timeout:?} (stuck at {} event(s), {} spend(s)) -- killing it",
+                status.events_total, status.ious_total
+            );
+            consumer.kill_agent();
+            self.killed = true;
+        }
+    }
+}
+
+/// Keeps the consumer population topped up during an active run.
+pub struct Spawner {
+    pub roster: Roster,
+    /// Spawn whenever fewer than this many consumers aren't `Done`.
+    pub threshold: usize,
+}
+
+/// Off-chain totals for one dialect.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    consumers: usize,
+    spent: u64,
+    committed: u64,
+}
+
+/// Off-chain totals by dialect, kept for consumers already reaped.
+#[derive(Clone, Default)]
+struct L2Tally {
+    vanilla: Tally,
+    x402: Tally,
+}
+
+impl L2Tally {
+    fn add(&mut self, consumer: &Consumer) {
+        let (Some(dialect), Some(status)) = (consumer.settings().dialect, consumer.status()) else {
+            return;
+        };
+        let t = match dialect {
+            Dialect::Vanilla => &mut self.vanilla,
+            Dialect::X402 => &mut self.x402,
+        };
+        t.consumers += 1;
+        t.spent += status.spent;
+        t.committed += status.committed.unwrap_or(0);
+    }
+}
 
 pub struct Orchestrator {
     chain: Chain,
     /// Held only so the provider's child processes live as long as the run does.
     _provider: Option<Provider>,
-    provider_identity: Identity,
+    /// Not-yet-reaped consumers; each carries its own `Open`.
     consumers: Vec<Consumer>,
-    resume_round: u8,
-    /// Hard cap on active rounds before every consumer's `Agent` is killed and the
-    /// whole run switches over to `Round::Tidying` regardless of any seat's own
-    /// schedule. Irrelevant to a `new_tidy` build, which starts in `Round::Tidying`
-    /// right away.
-    max_rounds: u8,
-    /// How long the slow-poll phase waits before forcing the next round --
-    /// irrelevant to a `new_tidy` build (see `max_rounds`'s own doc).
-    round_poll_upper_bound_secs: u64,
+    /// Same length/order as `consumers`.
+    watch: Vec<AgentWatch>,
+    retired: L2Tally,
+    spawner: Option<Spawner>,
+    resume_round: u64,
+    limits: Limits,
     /// `None` only for a tidy-only build (`tidy()` never calls `run()`).
     floe_endpoint: Option<String>,
     /// A separately-funded wallet for the spawned `subbit-claim` process's own fee/collateral.
@@ -60,81 +170,73 @@ pub struct Orchestrator {
     /// Test-only invariant: the live claim service must settle every closed channel
     /// before the consumer can stage its own unilateral `Elapse`.
     require_claim_win: bool,
-    /// The provider's close period, mirrored into every opened channel's `Constants`.
-    close_period: Duration,
 }
 
 impl Orchestrator {
-    /// Each `Consumer` already carries and has spawned its own `Agent` (`Consumer::init`)
-    /// -- this layer never touches that wiring. Every consumer heads to `Elapse` on its
-    /// own once its `Close` lands (`L1::want`'s standard behaviour), racing
-    /// `subbit-claim`'s `Settle` rather than waiting for it exclusively.
+    /// Every consumer heads to `Elapse` on its own once its `Close` lands (`L1::want`'s
+    /// standard behaviour), racing `subbit-claim`'s `Settle` rather than waiting for it.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain: Chain,
         provider: Provider,
-        provider_identity: Identity,
         consumers: Vec<Consumer>,
-        resume_round: u8,
-        max_rounds: u8,
-        round_poll_upper_bound_secs: u64,
+        spawner: Option<Spawner>,
+        resume_round: u64,
+        limits: Limits,
         floe_endpoint: String,
         claim_wallet: Identity,
         require_claim_win: bool,
-        close_period: Duration,
     ) -> Self {
         Self {
             chain,
             _provider: Some(provider),
-            provider_identity,
+            watch: vec![AgentWatch::default(); consumers.len()],
             consumers,
+            retired: L2Tally::default(),
+            spawner,
             resume_round,
-            max_rounds,
-            round_poll_upper_bound_secs,
+            limits,
             floe_endpoint: Some(floe_endpoint),
             claim_wallet: Some(claim_wallet),
             admin_settle: false,
             require_claim_win,
-            close_period,
         }
     }
 
     /// Tidy-only build: `tidy()` never needs a `Provider`, and its placeholder
-    /// consumers (`Consumer::init` with no `AgentConfig`) never have an `Agent` to
-    /// go with them. `max_rounds`/`round_poll_upper_bound_secs` are irrelevant here --
-    /// `tidy()` drives straight into `Round::Tidying` from the first pass.
+    /// consumers (no `AgentConfig`) never have an `Agent`. It starts in `Round::Tidying`,
+    /// so `limits.max_rounds`/`round_poll_upper_bound` are irrelevant.
     pub fn new_tidy(
         chain: Chain,
-        provider_identity: Identity,
         consumers: Vec<Consumer>,
+        limits: Limits,
         floe_endpoint: String,
         claim_wallet: Identity,
-        close_period: Duration,
     ) -> Self {
         Self {
             chain,
             _provider: None,
-            provider_identity,
+            watch: vec![AgentWatch::default(); consumers.len()],
             consumers,
+            retired: L2Tally::default(),
+            spawner: None,
             resume_round: 0,
-            max_rounds: 0,
-            round_poll_upper_bound_secs: 0,
+            limits,
             floe_endpoint: Some(floe_endpoint),
             claim_wallet: Some(claim_wallet),
             admin_settle: true,
             require_claim_win: false,
-            close_period,
         }
     }
 
     /// Verifies the chain has no duplicate-identity channels, and any existing channel is still
     /// `Opened` (resumable) unless `--resume` is set. `Err` means `tidy` should run first.
     pub fn check(&self) -> anyhow::Result<()> {
+        let dashboard = self.chain.dashboard();
         for (i, consumer) in self.consumers.iter().enumerate() {
             let id = &consumer.settings().identity;
             if let Some((_, can)) =
-                self.chain
-                    .can_for_consumer(&id.iou_key, id.tag.as_ref(), &id.vkh)?
+                Chain::can_for_consumer(&dashboard, &id.iou_key, id.tag.as_ref(), &id.vkh)?
             {
                 anyhow::ensure!(
                     self.resume_round > 0 || is_resumable(&can),
@@ -177,12 +279,11 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Drives the full lifecycle: open, loop until done.
+    /// Drives the full lifecycle. Every consumer opens its own channel when its round
+    /// comes, so there's no separate open phase.
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        self.open_pending().await?;
-        // FIXME: each Agent is always built fresh (Consumer::init), unaware of
-        // resume_round -- only L1's own schedule resumes correctly. Not an issue while
-        // --resume is unused.
+        // FIXME: each Agent is always built fresh, unaware of resume_round -- only L1's
+        // own schedule resumes correctly. Not an issue while --resume is unused.
         self.run_until_done(Round::Active(self.resume_round))
             .await?;
         println!("canary: full lifecycle complete");
@@ -190,60 +291,61 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Opens a fresh batched `Open` for every consumer `check` didn't find an existing channel for.
-    /// FIXME :: Move to consumer
-    async fn open_pending(&mut self) -> anyhow::Result<()> {
-        let mut to_open = Vec::new();
-        for (i, consumer) in self.consumers.iter().enumerate() {
-            let s = consumer.settings();
-            let id = &s.identity;
-            let existing = self
-                .chain
-                .can_for_consumer(&id.iou_key, id.tag.as_ref(), &id.vkh)?;
-            if existing.is_some() {
-                println!("canary: [{i}] resuming already-open channel (skipping Open)");
-                continue;
+    /// Builds new consumers (starting at or after `round`) until `spawner.threshold` of
+    /// them aren't concluded. A failure is logged and retried next round.
+    async fn spawn_consumers(&mut self, round: u64) {
+        let Some(spawner) = &mut self.spawner else {
+            return;
+        };
+        let mut active = self.consumers.iter().filter(|c| !c.is_concluded()).count();
+        while active < spawner.threshold {
+            let (consumer, identity) = match spawner.roster.next(round).await {
+                Ok(built) => built,
+                Err(e) => {
+                    println!("canary: spawning a consumer failed (will retry next round): {e:#}");
+                    return;
+                }
+            };
+            let label = format!("consumer-{}", consumer.settings().index);
+            if let Err(e) = self.chain.register(label, identity.seed(), Role::Consumer) {
+                println!("canary: registering a spawned consumer failed: {e:#}");
+                return;
             }
-            println!("canary: [{i}] queuing for batched Open");
-            let constants = Constants::new(
-                id.tag.clone(),
-                subbit_l1_dto::Asset::Lovelace,
-                id.iou_key,
-                id.vkh,
-                self.provider_identity.hash28,
-                self.close_period,
-            );
-            to_open.push((constants, s.deposit));
+            self.consumers.push(consumer);
+            self.watch.push(AgentWatch::default());
+            active += 1;
         }
-        if !to_open.is_empty() {
-            println!(
-                "canary: opening {} channel(s), saturating as many per transaction as the chain accepts",
-                to_open.len()
-            );
-            tokio::time::timeout(CHAIN_STEP_TIMEOUT, self.chain.open(to_open))
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "batched Open timed out after {CHAIN_STEP_TIMEOUT:?} (chain step hung)"
-                    )
-                })?
-                .context("batched Open")?;
-        }
-        Ok(())
     }
 
-    /// Four-phase loop, driven entirely by `round`: slow-poll (skipped once
-    /// `Round::Tidying`), do one round (collect every consumer's next `Want`),
-    /// drain it (submit, handling failures by leaving them for the next round's own
-    /// fresh `can` to re-decide), then `next()` every consumer unconditionally -- the
-    /// coupling that keeps `next()` from ever firing on an independent cadence.
-    /// `max_rounds` bounds the active phase; once exceeded, every `Agent` is killed and
-    /// `round` becomes `Round::Tidying` for good. Bounded overall by `MAX_LOOP_TIME`
-    /// against a stuck chain.
+    /// Drops concluded consumers, folding their off-chain totals into `retired`.
+    fn reap(&mut self) {
+        let mut i = 0;
+        while i < self.consumers.len() {
+            if self.consumers[i].is_concluded() {
+                let consumer = self.consumers.swap_remove(i);
+                self.watch.swap_remove(i);
+                consumer.kill_agent();
+                self.retired.add(&consumer);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// One pass per round: slow-poll (skipped once `Round::Tidying`, and on the first
+    /// pass), refresh, spawn, ask every consumer for its request against the chain's
+    /// view of it, stage them all, flush once, then `next()` every consumer
+    /// unconditionally -- the coupling that keeps `next()` from ever firing on an
+    /// independent cadence. `limits.max_rounds` bounds the active phase; once exceeded,
+    /// every `Agent` is killed and `round` becomes `Round::Tidying` for good. Bounded
+    /// overall by `limits.max_loop_time` against a stuck chain.
     async fn run_until_done(&mut self, start_round: Round) -> anyhow::Result<()> {
+        let limits = self.limits;
         let start = StdInstant::now();
         let mut round = start_round;
         let mut elapse_staged = 0u64;
+        let mut last_refund = StdInstant::now();
+        let mut first_pass = true;
         if let Round::Active(r) = round
             && r > 0
         {
@@ -252,95 +354,136 @@ impl Orchestrator {
 
         loop {
             anyhow::ensure!(
-                start.elapsed() < MAX_LOOP_TIME,
-                "lifecycle loop exceeded {MAX_LOOP_TIME:?} without every channel completing"
+                start.elapsed() < limits.max_loop_time,
+                "lifecycle loop exceeded {:?} without every channel completing",
+                limits.max_loop_time
             );
 
-            // Phase 1 (slow poll): no smarter round-due signal yet (see
-            // `plan-canary-orchestrator-triggers.md`'s own open question 1) -- simplest
-            // version is just the upper bound itself, every active pass. Moot once
-            // `Tidying`: there's only one thing left to ask every consumer.
-            if let Round::Active(_) = round {
-                tokio::time::sleep(StdDuration::from_secs(self.round_poll_upper_bound_secs)).await;
+            // No smarter round-due signal yet (see `plan-canary-orchestrator-triggers.md`'s
+            // own open question 1) -- just the upper bound itself. Skipped on the first
+            // pass so round 0's `Open`s go out immediately.
+            // Tidying polls at the same cadence (it used to spin on `refresh` with no pause
+            // while waiting on close-period margins).
+            if !first_pass {
+                tokio::time::sleep(limits.round_poll_upper_bound).await;
             }
+            first_pass = false;
 
             self.chain
                 .refresh()
                 .await
                 .context("refreshing tracked channels")?;
 
-            let mut live = Vec::new();
-            for consumer in &self.consumers {
-                let id = &consumer.settings().identity;
-                for (input, can) in
-                    self.chain
-                        .channels_for_consumer(&id.iou_key, id.tag.as_ref(), &id.vkh)
-                {
-                    live.push((input, can, consumer));
-                }
+            if let Round::Active(r) = round {
+                self.spawn_consumers(r).await;
             }
-            if live.is_empty() {
-                break;
-            }
+
+            let dashboard = self.chain.dashboard();
+            let index = Chain::index(&dashboard);
+            let rows_of = |keytag: &str| index.get(keytag).map(Vec::as_slice).unwrap_or(&[]);
 
             // Admin-only (`tidy` builds): force a `Settle` for any `Closed` channel right away
             // -- `Stage::Settled => vec![Can::End]` (`packages/tx/src/channel.rs`) means this
             // turns an otherwise-long `Elapse` wait (the full close-period margin) into an
             // immediate `End` next round, rather than the consumer's own `exit_want` having to
-            // wait it out. Staged here, submitted below alongside this round's other wants.
-            // Needs an `Agent` to re-sign the committed IOU from -- a tidy build's
-            // placeholder consumers never have one (see `new_tidy`'s own doc), so this is
-            // a no-op there in practice until a run's own seats carry it forward.
+            // wait it out. Staged here, submitted below alongside this round's other requests.
             let mut staged_settles = 0usize;
+            // Inputs an admin `Settle` was staged against this round: the consumer's own want
+            // for the same channel (typically a long-wait `Elapse`) must not be staged over it.
+            let mut settled_inputs = std::collections::BTreeSet::new();
             if self.admin_settle {
-                for (input, can, consumer) in &live {
-                    if !can.iter().any(|c| matches!(c, Can::Settle { .. })) {
-                        continue;
-                    }
-                    let iou = match consumer.status().and_then(|s| s.committed_iou) {
-                        Some(iou) => iou,
-                        // No connected `Agent` to ask (a `tidy` placeholder consumer
-                        // never has one) -- sign a zero-gain IOU for the channel's own
-                        // already-on-chain `subbed` instead, entirely offline, so this
-                        // Closed channel still gets a `Settle` rather than
-                        // silently falling through to the consumer's own `Elapse`
-                        // (see `Identity::sign_iou`'s own doc).
-                        None => {
-                            let Some(channel) = self.chain.channels().get(input) else {
-                                continue;
-                            };
-                            let subbed = match channel.variables().stage() {
-                                subbit_l1_dto::Stage::Closed { subbed, .. } => *subbed,
-                                _ => continue,
-                            };
-                            consumer.settings().identity.sign_iou(subbed)
+                for consumer in &self.consumers {
+                    let identity = &consumer.settings().identity;
+                    let keytag = identity.keytag();
+                    for row in rows_of(&keytag) {
+                        if !row.can.iter().any(|c| matches!(c, Can::Settle { .. })) {
+                            continue;
                         }
-                    };
-                    let keytag = consumer.settings().identity.keytag();
-                    match self.chain.stage_settle(&keytag, iou) {
-                        Ok(()) => staged_settles += 1,
-                        Err(e) => println!(
-                            "canary: tidy: admin settle failed for a consumer (will retry next round): {e:#}"
-                        ),
+                        let iou = match consumer.status().and_then(|s| s.committed_iou) {
+                            Some(iou) => iou,
+                            // A `tidy` placeholder has no `Agent` to supply one -- sign a
+                            // zero-gain IOU for the channel's own on-chain `subbed`
+                            // instead, entirely offline (see `Identity::sign_iou`).
+                            None => {
+                                let Some(channel) = self.chain.channels().get(&row.input) else {
+                                    continue;
+                                };
+                                let subbed = match channel.variables().stage() {
+                                    subbit_l1_dto::Stage::Closed { subbed, .. } => *subbed,
+                                    _ => continue,
+                                };
+                                identity.sign_iou(subbed)
+                            }
+                        };
+                        match self.chain.stage_settle(&keytag, iou) {
+                            Ok(()) => {
+                                staged_settles += 1;
+                                settled_inputs.insert(row.input.clone());
+                            }
+                            Err(e) => println!(
+                                "canary: tidy: admin settle failed for a consumer (will retry next round): {e:#}"
+                            ),
+                        }
                     }
                 }
             }
 
-            let close_upper = close_upper();
-            let wants: Vec<_> = live
-                .iter()
-                .filter_map(|(input, can, consumer)| {
-                    consumer
-                        .run(round, can, close_upper)
-                        .map(|w| (input.clone(), consumer.settings().identity.keytag(), w))
-                })
-                .collect();
+            // Every consumer decides for itself: an `Open` when it has no channel yet,
+            // a `Want` against each channel it has.
+            let now = crate::time::now();
+            let mut wants = Vec::new();
+            let mut opens = 0usize;
+            for consumer in self.consumers.iter_mut() {
+                let keytag = consumer.settings().identity.keytag();
+                let rows = rows_of(&keytag);
+                if rows.is_empty() {
+                    if let Some(Request::Open(spec)) = consumer.run(round, View::NoChannel, now) {
+                        self.chain.stage_open(&spec.constants, spec.deposit);
+                        opens += 1;
+                    }
+                    continue;
+                }
+                for row in rows {
+                    if settled_inputs.contains(&row.input) {
+                        continue;
+                    }
+                    if let Some(Request::Want(want)) =
+                        consumer.run(round, View::Channel(&row.can), now)
+                    {
+                        wants.push((row.input.clone(), keytag.clone(), want));
+                    }
+                }
+            }
+
+            let spawning = self.spawner.is_some() && matches!(round, Round::Active(_));
+            if !spawning && self.consumers.iter().all(|c| c.is_done(round)) {
+                break;
+            }
+
+            if matches!(round, Round::Tidying)
+                && wants.is_empty()
+                && opens == 0
+                && staged_settles == 0
+            {
+                let waiting: Vec<usize> = self
+                    .consumers
+                    .iter()
+                    .filter(|c| !c.is_done(round))
+                    .map(|c| c.settings().index)
+                    .collect();
+                println!(
+                    "canary: tidying: nothing to submit, waiting on {} consumer(s) {waiting:?} \
+                     ({:?} elapsed)",
+                    waiting.len(),
+                    start.elapsed()
+                );
+            }
 
             let chain_start = StdInstant::now();
-            let mut submitted = 0usize;
+            let mut submitted = opens;
             let mut targeted_inputs = Vec::new();
             for (input, keytag, want) in wants {
-                if matches!(&want, Want::Elapse { .. }) {
+                if matches!(&want, Want::Elapse) {
                     elapse_staged += 1;
                 }
                 // An `Add` is staged by the channel's own identity, not a
@@ -360,82 +503,126 @@ impl Orchestrator {
                 }
             }
             if submitted > 0 || staged_settles > 0 {
-                let flush_result =
-                    match tokio::time::timeout(CHAIN_STEP_TIMEOUT, self.chain.flush()).await {
-                        Ok(result) => result,
-                        Err(_) => {
-                            anyhow::bail!(
-                                "round {round:?}: flush timed out after {CHAIN_STEP_TIMEOUT:?} \
-                             (chain step hung)"
-                            );
+                // A failed `Open` is re-requested by its consumer next round, so only a
+                // round with nothing but wants/settles treats a flush failure as fatal.
+                println!(
+                    "canary: round {round:?}: flush start ({opens} open(s), {} want(s), \
+                     {staged_settles} settle(s))",
+                    submitted - opens
+                );
+                let flush_started = StdInstant::now();
+                let flushed = {
+                    let flush = tokio::time::timeout(limits.chain_step_timeout, self.chain.flush());
+                    tokio::pin!(flush);
+                    let mut beat = tokio::time::interval(StdDuration::from_secs(30));
+                    beat.tick().await;
+                    loop {
+                        tokio::select! {
+                            r = &mut flush => break r,
+                            _ = beat.tick() => println!(
+                                "canary: round {round:?}: still flushing after {:?} (timeout {:?})",
+                                flush_started.elapsed(),
+                                limits.chain_step_timeout
+                            ),
                         }
-                    };
-                if let Err(e) = flush_result {
-                    // `flush`'s own `wait_for_landing` only ever watches the one hash it
-                    // itself submitted -- it has no way to notice a *different* tx
-                    // (an earlier retry of this exact step that the client-side error
-                    // handling wrongly treated as rejected, or a genuinely competing
-                    // step) consuming the same channel input and landing the intended
-                    // effect anyway. Re-check directly: if every input this round
-                    // targeted is already gone from the chain's live view, the step's
-                    // effect already happened on-chain under some other tx -- resolved,
-                    // not a failure. Mirrors `subbit-claim`'s own `Pending::advance`
-                    // Dead-on-missing-input rule (`packages/claim/src/pending.rs`),
-                    // generalized to this round loop, which had no equivalent check.
-                    self.chain.refresh().await.context(
-                        "refreshing to check for contention after a lifecycle-step error",
-                    )?;
-                    let live_channels = self.chain.channels();
-                    let contended = targeted_inputs
-                        .iter()
-                        .filter(|i| !live_channels.contains_key(i))
-                        .count();
-                    if contended == 0 {
-                        return Err(e).context("batched lifecycle step");
                     }
-                    println!(
-                        "canary: round {round:?}: batched lifecycle step didn't confirm landing \
-                         under its own tx, but {contended}/{} targeted input(s) were already \
-                         spent by something else -- treating this round's effect as resolved \
-                         ({e:#})",
-                        targeted_inputs.len(),
-                    );
+                };
+                println!(
+                    "canary: round {round:?}: flush done in {:?}",
+                    flush_started.elapsed()
+                );
+                match flushed {
+                    Err(_) if opens == 0 => anyhow::bail!(
+                        "round {round:?}: flush timed out after {:?} (chain step hung)",
+                        limits.chain_step_timeout
+                    ),
+                    Err(_) => println!(
+                        "canary: round {round:?}: flush timed out after {:?} (Opens will be \
+                         re-requested)",
+                        limits.chain_step_timeout
+                    ),
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        // `flush`'s own `wait_for_landing` only ever watches the one hash it
+                        // itself submitted -- it can't notice a *different* tx (an earlier
+                        // retry the client wrongly treated as rejected, or a genuinely
+                        // competing step) consuming the same channel input and landing the
+                        // intended effect anyway. Re-check directly: if every input this
+                        // round targeted is already gone, the step's effect already happened
+                        // on-chain under some other tx -- resolved, not a failure. Mirrors
+                        // `subbit-claim`'s `Mule` dead-input detection.
+                        self.chain.refresh().await.context(
+                            "refreshing to check for contention after a lifecycle-step error",
+                        )?;
+                        let live_channels = self.chain.channels();
+                        let contended = targeted_inputs
+                            .iter()
+                            .filter(|i| !live_channels.contains_key(i))
+                            .count();
+                        if contended == 0 && opens == 0 {
+                            return Err(e).context("batched lifecycle step");
+                        }
+                        println!(
+                            "canary: round {round:?}: batched lifecycle step didn't confirm \
+                             landing under its own tx ({contended}/{} targeted input(s) already \
+                             spent by something else, {opens} Open(s) to re-request): {e:#}",
+                            targeted_inputs.len(),
+                        );
+                    }
                 }
             }
             let chain_elapsed = chain_start.elapsed();
 
-            // Each seat's L2 agent runs entirely on its own, independent of this round's
-            // chain step -- queried fresh here purely to report it, never to decide
-            // anything (the sleep below gates on chain activity alone, not this).
-            let total_ious: u64 = self
-                .consumers
-                .iter()
-                .filter_map(Consumer::status)
-                .map(|s| s.ious_total)
-                .sum();
+            // Each seat's L2 agent runs on its own, independent of this round's chain step
+            // -- queried here only to report it and for the per-agent stall backstop
+            // (see `AgentWatch`).
+            let mut total_ious = 0u64;
+            for (consumer, watch) in self.consumers.iter().zip(self.watch.iter_mut()) {
+                let Some(status) = consumer.status() else {
+                    continue;
+                };
+                total_ious += status.ious_total;
+                watch.observe(
+                    consumer.settings().index,
+                    &status,
+                    consumer,
+                    limits.agent_stall_timeout,
+                );
+            }
 
             report_round(round, total_ious, submitted, chain_elapsed);
 
-            // Phase 4 (next): unconditionally, for every consumer -- cheap/safe on one
-            // that wasn't actually parked (`Agent::init`'s `restarts: u32::MAX` means an
-            // extra `next()` just arms an unused restart budget). Only ever fires right
-            // after this round's own drain, never on an independent cadence.
+            // Only during an active run, never mid-`Tidying` -- that path already gets its
+            // own unconditional reclaim at the very end (`tidy`'s own call). A failed sweep
+            // is logged, not propagated: a transient chain hiccup shouldn't abort an
+            // otherwise-healthy endurance run.
+            if matches!(round, Round::Active(_))
+                && last_refund.elapsed() >= limits.claim_refund_interval
+            {
+                last_refund = StdInstant::now();
+                if let Err(e) = self.reclaim_claim_wallet().await {
+                    println!(
+                        "canary: periodic claim-wallet refund failed (will retry next \
+                         interval): {e:#}"
+                    );
+                }
+            }
+
+            // Unconditionally, for every consumer -- cheap/safe on one that wasn't actually
+            // parked. Only ever fires right after this round's own drain.
             for consumer in &self.consumers {
                 consumer.next();
             }
 
+            self.reap();
+
             round = match round {
                 Round::Active(r) => match r.checked_add(1) {
-                    Some(next_round) if next_round <= self.max_rounds => Round::Active(next_round),
+                    Some(next_round) if next_round <= limits.max_rounds => {
+                        Round::Active(next_round)
+                    }
                     _ => {
-                        println!(
-                            "canary: round budget ({}) exhausted -- killing every agent and tidying",
-                            self.max_rounds
-                        );
-                        for consumer in &self.consumers {
-                            consumer.kill_agent();
-                        }
-                        Round::Tidying
+                        self.force_tidy(&format!("round budget ({}) exhausted", limits.max_rounds))
                     }
                 },
                 Round::Tidying => Round::Tidying,
@@ -450,41 +637,39 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Kills every agent and switches to `Round::Tidying` for good, once the round budget
+    /// runs out.
+    fn force_tidy(&self, reason: &str) -> Round {
+        println!("canary: {reason} -- killing every agent and tidying");
+        for consumer in &self.consumers {
+            consumer.kill_agent();
+        }
+        Round::Tidying
+    }
+
     /// Off-chain L2 totals, by dialect.
     fn print_l2_summary(&self) {
-        let mut by_dialect = [
-            (Dialect::Vanilla, 0usize, 0u64, 0u64),
-            (Dialect::X402, 0, 0, 0),
-        ];
-        let agents: Vec<_> = self
-            .consumers
-            .iter()
-            .filter_map(|c| Some((c.settings().dialect?, c.status()?)))
-            .collect();
-        for (dialect, status) in &agents {
-            let slot = by_dialect
-                .iter_mut()
-                .find(|(d, ..)| d == dialect)
-                .expect("both dialects pre-seeded above");
-            slot.1 += 1;
-            slot.2 += status.spent;
-            slot.3 += status.committed.unwrap_or(0);
+        let mut tally = self.retired.clone();
+        for consumer in &self.consumers {
+            tally.add(consumer);
         }
-        let total_spent: u64 = by_dialect.iter().map(|(.., spent, _)| spent).sum();
-        let total_committed: u64 = by_dialect.iter().map(|(.., committed)| committed).sum();
+        let rows = [("Vanilla", tally.vanilla), ("X402", tally.x402)];
+        let count: usize = rows.iter().map(|(_, t)| t.consumers).sum();
+        let spent: u64 = rows.iter().map(|(_, t)| t.spent).sum();
+        let committed: u64 = rows.iter().map(|(_, t)| t.committed).sum();
         println!(
-            "canary: L2 summary -- {} consumer(s), total spent={total_spent} total committed={total_committed}",
-            agents.len()
+            "canary: L2 summary -- {count} consumer(s), total spent={spent} total committed={committed}"
         );
-        for (dialect, count, spent, committed) in by_dialect {
+        for (name, t) in rows {
             println!(
-                "canary: L2 summary -- {dialect:?}: {count} consumer(s), spent={spent} committed={committed}"
+                "canary: L2 summary -- {name}: {} consumer(s), spent={} committed={}",
+                t.consumers, t.spent, t.committed
             );
         }
     }
 }
 
-/// The one stage `check`/`open_pending` know how to resume.
+/// The one stage `check` knows how to resume.
 fn is_resumable(can: &[Can]) -> bool {
     can.iter()
         .any(|c| matches!(c, Can::Add | Can::Sub { .. } | Can::Close))
@@ -505,15 +690,4 @@ fn report_round(round: Round, total_ious: u64, submitted: usize, chain_elapsed: 
     println!(
         "canary: round {round}: {total_ious} total spend(s) observed, {submitted} chain step(s) submitted in {chain_elapsed:?}"
     );
-}
-
-// 180s margin (was 600s, briefly 120s before that -- raised from 120s after
-// live-reproduced silent Close failures under heavy load: accepted by submit, never
-// landed, no rejection surfaced, at a 40-consumer batch). Still a guess; the fix
-// is deriving it from observed chain inclusion lag. Side effect: a bigger margin
-// delays Elapse becoming available for a straggler channel by the same amount,
-// unrecoverably -- watch for that same silent-failure pattern resurfacing at scale
-// before trusting 180s there too.
-pub(crate) fn close_upper() -> SubbitInstant {
-    crate::time::now() + Duration::from_secs(180)
 }

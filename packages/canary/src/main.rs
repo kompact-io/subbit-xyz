@@ -3,6 +3,7 @@ mod chain;
 mod config;
 mod consumer;
 mod identity;
+mod metrics_poll;
 mod orchestrator;
 mod process;
 mod provider;
@@ -14,10 +15,8 @@ use std::path::Path;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
-use consumer::{AgentConfig, Consumer};
+use consumer::{Consumer, Roster, Terms};
 use orchestrator::Orchestrator;
-
-const CLAIM_FEE_LOVELACE: u64 = 5_000_000;
 
 #[derive(Parser)]
 struct Cli {
@@ -76,8 +75,21 @@ async fn main() -> anyhow::Result<()> {
     let signing_key = config.wallet_skey()?;
 
     println!("canary: building preprod chain session (Floe, wallet)");
-    let chain = chain::Chain::build_preprod(config.floe_endpoint.clone(), signing_key).await?;
-    dispatch(config, command, l2_seed, chain).await
+    let chain = chain::Chain::build_preprod(
+        config.floe_endpoint.clone(),
+        signing_key,
+        config.chain_settings(),
+    )
+    .await?;
+    // Ctrl-C just abandons the run: dropping `dispatch`'s future drops the `Provider`, whose
+    // spawned gate/index/claim processes are `kill_on_drop`. Nothing is tidied -- run `tidy`.
+    tokio::select! {
+        r = dispatch(config, command, l2_seed, chain) => r,
+        _ = tokio::signal::ctrl_c() => {
+            println!("canary: interrupted -- spawned processes torn down, nothing tidied");
+            Ok(())
+        }
+    }
 }
 
 /// Picks `tidy`/`status`/the default `orchestrator::run`.
@@ -91,13 +103,15 @@ async fn dispatch(
         return status::run(l2_seed, config.scan_consumers, chain).await;
     }
 
-    let elapse_margin = subbit_core::Duration::from_secs(config.elapse_margin_secs);
-    let close_period = subbit_core::Duration::from_secs(config.close_period_secs);
-
     let provider_identity = identity::Identity::from_seed(identity::provider_seed(&l2_seed));
     chain.register("provider", provider_identity.seed(), chain::Role::Provider)?;
     let claim_wallet = identity::Identity::from_seed(identity::claim_wallet_seed(&l2_seed));
     chain.register("claim-wallet", claim_wallet.seed(), chain::Role::Consumer)?;
+    let terms = Terms {
+        provider: provider_identity.hash28,
+        close_period: subbit_core::Duration::from_secs(config.close_period_secs),
+        elapse_margin: subbit_core::Duration::from_secs(config.elapse_margin_secs),
+    };
 
     if matches!(command, Command::Tidy) {
         let mut consumers = Vec::with_capacity(config.scan_consumers);
@@ -108,22 +122,24 @@ async fn dispatch(
                 identity.seed(),
                 chain::Role::Consumer,
             )?;
-            consumers.push(Consumer::init(seed, tag, None, elapse_margin).await?);
+            consumers.push(Consumer::init(i, seed, tag, 0, None, terms).await?);
         }
         let mut orchestrator = Orchestrator::new_tidy(
             chain,
-            provider_identity,
             consumers,
+            config.limits(),
             config.floe_endpoint,
             claim_wallet,
-            close_period,
         );
         return orchestrator.tidy().await;
     }
 
     // subbit-claim pays its own fees/collateral, so its wallet is funded before it's spawned.
     chain
-        .fund_address(claim_wallet.address(chain.network_id()), CLAIM_FEE_LOVELACE)
+        .fund_address(
+            claim_wallet.address(chain.network_id()),
+            config.claim_fee_lovelace,
+        )
         .await
         .context("funding the spawned subbit-claim's own wallet")?;
 
@@ -133,39 +149,47 @@ async fn dispatch(
         chain.change_address_shelley(),
     );
     let provider = provider::Provider::spawn(provider_config).await?;
-    let roster = consumer::plan_roster(&l2_seed, &config.personas, config.burst_target_lovelace)?;
-    let mut consumers = Vec::with_capacity(roster.len());
-    for (i, consumer) in roster.into_iter().enumerate() {
+    if let Some(path) = &config.metrics_log {
+        metrics_poll::spawn(
+            provider.metrics_url(),
+            std::time::Duration::from_secs(config.metrics_interval_secs),
+            path.into(),
+        );
+    }
+    let mut roster = Roster::new(
+        &l2_seed,
+        &config.personas,
+        config.burst_target_lovelace,
+        config.start_window_rounds,
+        provider.base_url(),
+        config.agent_tuning(),
+        terms,
+    )?;
+    let mut consumers = Vec::with_capacity(roster.initial());
+    for _ in 0..roster.initial() {
+        let (consumer, identity) = roster.next(config.resume).await?;
         chain.register(
-            format!("consumer-{i}"),
-            consumer.identity.seed(),
+            format!("consumer-{}", consumer.settings().index),
+            identity.seed(),
             chain::Role::Consumer,
         )?;
-        let consumer = Consumer::init(
-            consumer.seed,
-            consumer.tag,
-            Some(AgentConfig {
-                provider_base_url: provider.base_url(),
-                behavior: consumer.behavior,
-            }),
-            elapse_margin,
-        )
-        .await?;
         consumers.push(consumer);
     }
+    let spawner = (config.spawn_threshold > 0).then(|| orchestrator::Spawner {
+        roster,
+        threshold: config.spawn_threshold,
+    });
 
     let mut orchestrator = Orchestrator::new(
         chain,
         provider,
-        provider_identity,
         consumers,
+        spawner,
         config.resume,
-        config.max_rounds,
-        config.round_poll_upper_bound_secs,
+        config.limits(),
         config.floe_endpoint,
         claim_wallet,
         config.require_claim_win,
-        close_period,
     );
     if let Err(e) = orchestrator.check() {
         println!("canary: {e:#} -- tidying this run's own consumers before continuing");

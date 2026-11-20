@@ -1,0 +1,8 @@
+# Dev only: a store (keys included!) to prefill the page while testing.
+dev-store.json
+# wasm-pack output (build-wasm.sh) and Vite output
+pkg/
+dist/
+node_modules/
+# old UI kept for reference until the rewrite lands
+old/

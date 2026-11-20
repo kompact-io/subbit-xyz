@@ -9,7 +9,7 @@
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use subbit_l2_dto::{
     ChannelStatus, Error, MacTtl, Status,
-    dialect::vanilla::{Request, Response},
+    dialect::vanilla::{Request, Response, http_status},
 };
 
 use crate::{
@@ -24,6 +24,10 @@ const RESPONSE_HEADER_NAME: &str = "subbit";
 pub struct Vanilla;
 
 impl Dialect for Vanilla {
+    fn name(&self) -> &'static str {
+        "vanilla"
+    }
+
     fn recognizes(&self, headers: &http::HeaderMap) -> bool {
         wire::has_header(headers, REQUEST_HEADER_NAME)
     }
@@ -96,10 +100,13 @@ impl Dialect for Vanilla {
 /// as a request's did going in. On failure nothing else needs the
 /// body: the envelope goes there instead, as plain CBOR.
 fn encode(response: Response) -> Wire {
+    // A failure's status names its cause (`http_status`); the CBOR body still
+    // carries the full typed envelope. A failure with no error is gate's own bug.
     let status_code = if response.success {
         StatusCode::OK
     } else {
-        StatusCode::PAYMENT_REQUIRED
+        let err = response.error.unwrap_or(Error::Other);
+        StatusCode::from_u16(http_status(err)).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     };
     if response.success {
         match HeaderValue::from_str(&subbit_core::base64::to_base64(&response)) {
@@ -300,7 +307,7 @@ mod tests {
         };
 
         let wire = ctx.handle_spend(&headers_for(&payload), "/resource");
-        assert_eq!(wire.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(wire.status, StatusCode::CONFLICT);
         let response = decode_wire(&wire);
         assert_eq!(response.error, Some(subbit_l2_dto::Error::OldIou));
         let status = response
@@ -308,6 +315,34 @@ mod tests {
             .channel
             .expect("a backed channel's rejection should still carry its real current status");
         assert_eq!(status.iou.amount(), 100);
+    }
+
+    #[test]
+    fn every_failure_status_matches_its_error() {
+        let failed = |err| {
+            encode(Response {
+                success: false,
+                error: Some(err),
+                status: Status {
+                    channel: None,
+                    mac: None,
+                },
+            })
+        };
+        for err in [
+            Error::RateLimited,
+            Error::NoChannel,
+            Error::OldAuth,
+            Error::Other,
+        ] {
+            let wire = failed(err);
+            assert_eq!(wire.status.as_u16(), http_status(err), "{err:?}");
+            assert_eq!(decode_wire(&wire).error, Some(err));
+        }
+        assert_eq!(
+            failed(Error::RateLimited).status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[test]

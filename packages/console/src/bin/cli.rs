@@ -1,8 +1,8 @@
 //! Subbit console via default native UI.
 //!
+//! `run` has already reported any error (human or `--json`).
 fn main() {
-    if let Err(e) = subbit_console::ui::cli::run() {
-        eprintln!("error: {e}");
+    if subbit_console::ui::cli::run().is_err() {
         std::process::exit(1);
     }
 }

@@ -1,0 +1,30 @@
+[package]
+name = "subbit-floe"
+description = "Helpers for using Floe from subbit crates: DTO conversion, searching, submit-error classification, pending/retry tracking. Downstream uses floe-client's Backend and Floe's own DTOs directly."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Getting a tx on chain: Floe DTO -> `cardano_sdk` types, submit, landed and
+# spent-input observation, and the `Pending` retry tracker.
+submit = ["dep:cardano-sdk", "dep:minicbor_old", "dep:hex"]
+# Floe DTO -> subbit channel data (needs only `subbit-l1-dto`; no `cardano-sdk`,
+# no `subbit-tx`).
+subbit = ["dep:subbit-l1-dto", "dep:amaru-kernel", "dep:minicbor"]
+
+[dependencies]
+floe-client = { workspace = true, default-features = false }
+floe-dto-http.workspace = true
+thiserror.workspace = true
+hex = { workspace = true, optional = true }
+
+amaru-kernel = { workspace = true, optional = true }
+cardano-sdk = { workspace = true, optional = true }
+minicbor = { workspace = true, features = ["alloc", "derive"], optional = true }
+minicbor_old = { workspace = true, optional = true }
+subbit-l1-dto = { workspace = true, optional = true }

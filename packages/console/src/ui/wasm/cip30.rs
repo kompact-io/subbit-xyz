@@ -202,3 +202,11 @@ impl Wallet for Cip30 {
         Hash::<32>::from_str(&hash_hex).map_err(Error::Js)
     }
 }
+
+impl subbit_wallet::Classify for Error {
+    /// A CIP-30 wallet reports a node's rejection in its own error text; read it
+    /// the same way Floe's is read.
+    fn rejection(&self) -> subbit_floe::Rejection {
+        subbit_floe::classify_message(&self.to_string())
+    }
+}

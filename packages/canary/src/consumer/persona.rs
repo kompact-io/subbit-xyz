@@ -252,6 +252,18 @@ fn parse_one(spec: &str) -> anyhow::Result<RosterEntry> {
             "burst" => persona.burst(),
             "chunk" => persona.chunk(),
             "steady" => persona.steady(),
+            other if other.starts_with("adds") => {
+                let (lo, hi) = other["adds".len()..]
+                    .split_once('-')
+                    .and_then(|(lo, hi)| Some((lo.parse::<u32>().ok()?, hi.parse::<u32>().ok()?)))
+                    .filter(|(lo, hi)| lo <= hi)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "persona spec {spec:?}: expected adds<lo>-<hi>, e.g. adds0-6"
+                        )
+                    })?;
+                persona.adds(lo..=hi)
+            }
             other => {
                 let mut chars = other.chars();
                 match (chars.next(), chars.next()) {
@@ -260,7 +272,7 @@ fn parse_one(spec: &str) -> anyhow::Result<RosterEntry> {
                     }
                     _ => anyhow::bail!(
                         "persona spec {spec:?} has an unknown modifier {other:?} -- expected \
-                         one of x402, vanilla, burst, chunk, steady, or a single catalog level \
+                         one of x402, vanilla, burst, chunk, steady, adds<lo>-<hi>, or a single catalog level \
                          ({:?})",
                         crate::catalog::LEVELS
                     ),

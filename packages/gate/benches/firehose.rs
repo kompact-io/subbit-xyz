@@ -295,10 +295,10 @@ async fn run_level(n: usize, always_by_id: bool) {
                     stamper.liveness_header()
                 };
                 let start = Instant::now();
-                if let Ok(resp) = client.get(&url).header(SUBBIT_HEADER, header).send().await {
-                    if !always_by_id {
-                        stamper.learn_mac(resp.headers().get(SUBBIT_HEADER));
-                    }
+                if let Ok(resp) = client.get(&url).header(SUBBIT_HEADER, header).send().await
+                    && !always_by_id
+                {
+                    stamper.learn_mac(resp.headers().get(SUBBIT_HEADER));
                 }
                 local.push(start.elapsed());
                 ops += 1;

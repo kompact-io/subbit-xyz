@@ -2,7 +2,7 @@ use minicbor::{Decode, Encode};
 use subbit_core::{Hash28, Instant, Iou};
 use subbit_l1_dto::{Constants, Cont, Eol, Step};
 
-use crate::{Bounds, channel::Channel, iou, variables};
+use crate::{channel::Channel, iou, variables};
 
 // ---------------------------------------------------------------------------
 // Can: advisory, derived from channel state, shown to user
@@ -54,10 +54,7 @@ pub enum Want {
         iou: Iou,
     },
     #[n(2)]
-    Close {
-        #[n(0)]
-        upper: Instant,
-    },
+    Close,
     #[n(3)]
     Settle {
         #[n(0)]
@@ -66,10 +63,7 @@ pub enum Want {
     #[n(4)]
     End,
     #[n(5)]
-    Elapse {
-        #[n(0)]
-        lower: Instant,
-    },
+    Elapse,
 }
 
 impl Want {
@@ -77,10 +71,10 @@ impl Want {
         match self {
             Want::Add { .. } => "Add",
             Want::Sub { .. } => "Sub",
-            Want::Close { .. } => "Close",
+            Want::Close => "Close",
             Want::Settle { .. } => "Settle",
             Want::End => "End",
-            Want::Elapse { .. } => "Elapse",
+            Want::Elapse => "Elapse",
         }
     }
 }
@@ -118,23 +112,29 @@ impl Will {
         Self::Eol { step }
     }
 
-    pub fn bounds(&self) -> Bounds {
-        match self {
+    /// Whether this `Will` needs the tx it lands in to carry an `upper`
+    /// bound on-chain -- only a `Close`'s own `expect Finite(upper_bound)`
+    /// cares. An `Elapse` is checked against `lower`, not `upper`.
+    pub fn needs_upper(&self) -> bool {
+        matches!(
+            self,
             Will::Cont {
-                step: WillCont::Close { upper },
+                step: WillCont::Close,
                 ..
-            } => Bounds {
-                upper: Some(*upper),
-                lower: None,
-            },
+            }
+        )
+    }
+
+    /// Whether this `Will` needs the tx it lands in to carry a `lower`
+    /// bound on-chain -- only an `Elapse`'s own lower-bound check against
+    /// `elapse_at` cares. A `Close` is checked against `upper`, not `lower`.
+    pub fn needs_lower(&self) -> bool {
+        matches!(
+            self,
             Will::Eol {
-                step: WillEol::Elapse { lower },
-            } => Bounds {
-                lower: Some(*lower),
-                upper: None,
-            },
-            _ => Bounds::default(),
-        }
+                step: WillEol::Elapse
+            }
+        )
     }
 
     pub fn to_step(&self) -> Step {
@@ -284,6 +284,76 @@ mod tests {
         Channel::new(constants(), Variables::new(5_000_000, stage))
     }
 
+    /// How many `Sub`s fit in one tx: lovelace vs native asset, below/above the
+    /// 2^32 5-vs-9-byte CBOR int boundary.
+    #[test]
+    fn sub_capacity_per_tx_lovelace_vs_native_asset() {
+        fn lovelace_channel(amount: u64, subbed: u64) -> Channel {
+            Channel::new(
+                constants(),
+                Variables::new(amount, Stage::Opened { subbed }),
+            )
+        }
+        fn native_constants() -> L1Constants {
+            L1Constants::new(
+                Tag::from(b"t".to_vec()),
+                Asset::Native {
+                    hash: Hash28::from([7u8; 28]),
+                    name: b"TOKEN".to_vec(),
+                },
+                VerifyingKey::from([1u8; 32]),
+                Hash28::from([2u8; 28]),
+                Hash28::from([3u8; 28]),
+                Duration::from_secs(900),
+            )
+        }
+        fn native_channel(amount: u64, subbed: u64) -> Channel {
+            Channel::new(
+                native_constants(),
+                Variables::new(amount, Stage::Opened { subbed }),
+            )
+        }
+        fn sub_will(channel: Channel, iou_amount: u64, gain: u64) -> Will {
+            Will::cont(
+                channel,
+                WillCont::sub(
+                    subbit_core::Iou::new(iou_amount, Signature::new([0u8; 64])),
+                    gain,
+                ),
+            )
+        }
+        let budget = crate::queue::default_max_tx_size() - (signer_bytes() + vkey_witness_bytes());
+        let overhead = redeemer_witness_overhead();
+        let fits = |will: Will| budget / (will.size_estimate() + overhead);
+
+        let lovelace_small = fits(sub_will(
+            lovelace_channel(5_000_000, 1_000_000),
+            1_000_000,
+            100,
+        ));
+        let lovelace_large = fits(sub_will(
+            lovelace_channel(10_000_000_000, 6_000_000_000),
+            6_000_000_000,
+            100,
+        ));
+        let native_small = fits(sub_will(
+            native_channel(5_000_000, 1_000_000),
+            1_000_000,
+            100,
+        ));
+        let native_large = fits(sub_will(
+            native_channel(10_000_000_000, 6_000_000_000),
+            6_000_000_000,
+            100,
+        ));
+        println!(
+            "Subs per tx -- lovelace: {lovelace_small} (<2^32) / {lovelace_large} (>=2^32); \
+             native asset: {native_small} (<2^32) / {native_large} (>=2^32)"
+        );
+        assert_eq!((lovelace_small, lovelace_large), (48, 47));
+        assert_eq!((native_small, native_large), (39, 38));
+    }
+
     /// An `Iou`-carrying `Settle`/`Sub` must measurably outweigh a
     /// plain `End` -- confirmed against real preprod tx CBOR
     /// (~37+7=44B for `End`, ~37+79B+output for `Settle`), not just
@@ -351,10 +421,7 @@ pub enum WillCont {
         gain: u64,
     },
     #[n(2)]
-    Close {
-        #[n(0)]
-        upper: Instant,
-    },
+    Close,
     #[n(3)]
     Settle {
         #[n(0)]
@@ -371,8 +438,8 @@ impl WillCont {
     pub fn sub(iou: Iou, gain: u64) -> Self {
         Self::Sub { iou, gain }
     }
-    pub fn close(upper: Instant) -> Self {
-        Self::Close { upper }
+    pub fn close() -> Self {
+        Self::Close
     }
     pub fn settle(iou: Iou, gain: u64) -> Self {
         Self::Settle { iou, gain }
@@ -385,7 +452,7 @@ impl WillCont {
                 n: iou.amount(),
                 sig: *iou.signature(),
             },
-            WillCont::Close { .. } => Cont::Close,
+            WillCont::Close => Cont::Close,
             WillCont::Settle { iou, .. } => Cont::Settle {
                 n: iou.amount(),
                 sig: *iou.signature(),
@@ -404,24 +471,21 @@ pub enum WillEol {
     #[n(0)]
     End,
     #[n(1)]
-    Elapse {
-        #[n(0)]
-        lower: Instant,
-    },
+    Elapse,
 }
 
 impl WillEol {
     pub fn end() -> Self {
         Self::End
     }
-    pub fn elapse(lower: Instant) -> Self {
-        Self::Elapse { lower }
+    pub fn elapse() -> Self {
+        Self::Elapse
     }
 
     pub fn to_step(&self) -> Eol {
         match self {
             WillEol::End => Eol::End,
-            WillEol::Elapse { .. } => Eol::Elapse,
+            WillEol::Elapse => Eol::Elapse,
         }
     }
 }

@@ -1,4 +1,4 @@
-//! `packages/console/www`'s wasm-bindgen bundle: one `JsConsole`
+//! `packages/app`'s wasm-bindgen bundle: one `JsConsole`
 //! wrapping a `Ctx`. Part of `ui` (alongside `ui::cli`) -- this is *a*
 //! UI-layer adapter
 //! over `Ctx`, not the only one, and `Ctx` itself has no idea this one
@@ -39,14 +39,20 @@ use wasm_bindgen::prelude::*;
 
 use cardano_sdk::{
     Address, Credential, Hash, Input, Network, NetworkId, Output, Signature, Transaction, Value,
-    VerificationKey, address::kind, cbor::ToCbor, transaction::state,
+    VerificationKey, address::kind, transaction::state,
 };
-use floe_dto_http::query::Utxo;
 use subbit_core::{Hash28, VerifyingKey};
-use subbit_l2_dto::Terms;
-use subbit_wallet::Wallet;
+use subbit_wallet::{Mule, Policy, Wallet};
 
 use crate::{Ctx, Logs, ProviderEntry, SigningKeyHex};
+
+/// Entropy comes from the host (JS `crypto.getRandomValues`); the engine
+/// takes fixed-size arrays and never draws its own.
+fn entropy<const N: usize>(bytes: &[u8]) -> Result<[u8; N], JsError> {
+    bytes
+        .try_into()
+        .map_err(|_| js_err(format!("need {N} bytes of entropy, got {}", bytes.len())))
+}
 
 fn js_err<E: std::fmt::Display>(e: E) -> JsError {
     JsError::new(&e.to_string())
@@ -58,48 +64,6 @@ fn local_storage() -> Result<web_sys::Storage, JsError> {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
         .ok_or_else(|| js_err("localStorage unavailable"))
-}
-
-/// This build's own validator hash (included in the whitelist by
-/// default, on first run).
-#[wasm_bindgen(js_name = defaultValidatorHash)]
-pub fn default_validator_hash() -> String {
-    subbit_tx::VALIDATOR.hash.to_string()
-}
-
-/// Every txo (live or spent) at any of `validator_hexes` (hex-encoded
-/// 28-byte script hashes) over `floe_base_url`, as a JSON
-/// `floe_dto_http::query::SearchUtxosResponse` -- feed straight into
-/// `channelsLineageJson`. Every live-only need (`basketRefreshTxosJson`,
-/// `findReferenceScriptJson`) is a client-side filter over this same
-/// response's `items` (`spent_by == null`), not a second fetch -- see
-/// `settings::floe`'s own doc.
-#[wasm_bindgen(js_name = fetchHistory)]
-pub async fn fetch_history(
-    floe_base_url: String,
-    validator_hexes: Vec<String>,
-) -> Result<String, JsError> {
-    let validators = parse_validators(&validator_hexes)?;
-    let mut client = floe_client::http::json::Client::connect(&floe_base_url)
-        .await
-        .map_err(js_err)?;
-    let (items, ledger_tip) = crate::discover_history(&mut client, &validators)
-        .await
-        .map_err(js_err)?;
-    let response = floe_dto_http::query::SearchUtxosResponse {
-        items,
-        ledger_tip,
-        next_token: None,
-    };
-    serde_json::to_string(&response).map_err(js_err)
-}
-
-fn parse_validators(hexes: &[String]) -> Result<std::collections::BTreeSet<Hash<28>>, JsError> {
-    hexes
-        .iter()
-        .map(|h| Hash::<28>::from_str(h))
-        .collect::<Result<_, _>>()
-        .map_err(js_err)
 }
 
 /// Accepts either bech32 text or raw hex bytes (CIP-30's own
@@ -128,42 +92,6 @@ pub fn decode_address_vkh(address: &str) -> Result<String, JsError> {
     Ok(vkh.to_string())
 }
 
-/// Finds the validator's reference-script UTxO among `utxos_json`
-/// (Floe wire JSON, `fetchLiveTxos`'s own shape) -- feed the result
-/// straight into `basketBuild`'s `reference_utxo_json`. `None` if none
-/// of the given utxos carries it.
-#[wasm_bindgen(js_name = findReferenceScriptJson)]
-pub fn find_reference_script_json(utxos_json: &str) -> Result<Option<String>, JsError> {
-    let utxos: Vec<floe_dto_http::query::Utxo> =
-        serde_json::from_str(utxos_json).map_err(js_err)?;
-    let typed: BTreeMap<Input, Output> = utxos
-        .iter()
-        .filter_map(|u| crate::floe::to_input_output(u).ok())
-        .collect();
-    let Some((input, _)) = subbit_tx::validator::find_reference_script(&typed) else {
-        return Ok(None);
-    };
-    let matching = utxos.iter().find(|u| {
-        Hash::<32>::from(u.txo_ref.hash) == input.transaction_id()
-            && u.txo_ref.index as u64 == input.output_index()
-    });
-    matching
-        .map(|u| serde_json::to_string(u).map_err(js_err))
-        .transpose()
-}
-
-/// Decodes one of CIP-30 `getUtxos()`'s own hex-CBOR entries -- a bare
-/// `TransactionUnspentOutput = [transaction_input, transaction_output]`
-/// array.
-fn decode_unspent_output(hex_cbor: &str) -> Result<(Input, Output), JsError> {
-    let bytes = hex::decode(hex_cbor).map_err(js_err)?;
-    let mut decoder = cardano_sdk::cbor::Decoder::new(&bytes);
-    decoder.array().map_err(js_err)?;
-    let input: Input = decoder.decode().map_err(js_err)?;
-    let output: Output = decoder.decode().map_err(js_err)?;
-    Ok((input, output))
-}
-
 /// This session's submit wallet, whichever backend is currently
 /// connected -- `WalletHandleError` wraps `Cip30::Error` and
 /// `subbit_wallet::wallet::embedded::Error`, two unrelated types;
@@ -177,12 +105,25 @@ enum WalletHandle {
     Embedded(subbit_wallet::Embedded<floe_client::http::json::Client>),
 }
 
+/// What the session holds: the connected wallet, wrapped so every submission is
+/// tracked and followed to resolution.
+type ConsoleMule = Mule<WalletHandle, floe_client::http::json::Client>;
+
 #[derive(Debug, thiserror::Error)]
 enum WalletHandleError {
     #[error(transparent)]
     Cip30(#[from] cip30::Error),
     #[error(transparent)]
     Embedded(#[from] subbit_wallet::wallet::embedded::Error),
+}
+
+impl subbit_wallet::Classify for WalletHandleError {
+    fn rejection(&self) -> subbit_floe::Rejection {
+        match self {
+            WalletHandleError::Cip30(e) => e.rejection(),
+            WalletHandleError::Embedded(e) => e.rejection(),
+        }
+    }
 }
 
 impl Wallet for WalletHandle {
@@ -233,6 +174,18 @@ impl Wallet for WalletHandle {
     }
 }
 
+/// `fmt::short`: `abcd1234…ef5678` for a long hash.
+#[wasm_bindgen(js_name = fmtShort)]
+pub fn fmt_short(s: &str) -> String {
+    crate::fmt_short(s)
+}
+
+/// `fmt::duration`: `15m`, `2h 5m` from milliseconds.
+#[wasm_bindgen(js_name = fmtDuration)]
+pub fn fmt_duration(ms: u64) -> String {
+    crate::fmt_duration(ms)
+}
+
 #[wasm_bindgen]
 pub struct JsConsole {
     ctx: Ctx,
@@ -244,7 +197,7 @@ pub struct JsConsole {
     /// This session's submit wallet -- `None` until `connectCip30`/
     /// `connectEmbedded` is called. See `WalletHandle`'s own doc on why
     /// it's never persisted.
-    wallet: Option<WalletHandle>,
+    wallet: Option<ConsoleMule>,
     /// `connectCip30`'s own externally-discovered vkh. CIP-30 never
     /// hands its signing key to this console, only the live `api`
     /// object `wallet` already wraps -- so unlike the embedded
@@ -301,6 +254,37 @@ impl JsConsole {
             wallet: None,
             cip30_vkh: None,
         })
+    }
+
+    /// Is there a persisted store at all? `load` treats a missing key as a
+    /// fresh default; this lets the host tell a first run (offer setup,
+    /// or an import) from a returning user. No store is created by asking.
+    #[wasm_bindgen(js_name = exists)]
+    pub fn exists() -> bool {
+        local_storage()
+            .ok()
+            .and_then(|s| s.get_item(STORAGE_KEY).ok().flatten())
+            .is_some()
+    }
+
+    /// The persisted store's raw text, exactly as stored -- for when `load`
+    /// cannot parse it: the host offers it as a download so nothing is lost
+    /// before the user decides what to do.
+    #[wasm_bindgen(js_name = rawStored)]
+    pub fn raw_stored() -> Option<String> {
+        local_storage()
+            .ok()
+            .and_then(|s| s.get_item(STORAGE_KEY).ok().flatten())
+    }
+
+    /// Forget the persisted store entirely: afterwards `exists` is false and
+    /// the next `load` is a first run. The in-memory console is untouched;
+    /// the host replaces it and must not `save` it back until setup is done.
+    #[wasm_bindgen(js_name = erase)]
+    pub fn erase() -> Result<(), JsError> {
+        local_storage()?
+            .remove_item(STORAGE_KEY)
+            .map_err(|_| js_err("localStorage.removeItem failed"))
     }
 
     /// Routine persistence: writes directly to `localStorage` -- call
@@ -360,10 +344,17 @@ impl JsConsole {
         is_consumer: bool,
         is_iou: bool,
         is_provider: bool,
+        seed: &[u8],
     ) -> Result<String, JsError> {
         let key = self
             .ctx
-            .keyring_generate(label.to_string(), is_consumer, is_iou, is_provider)
+            .keyring_generate(
+                label.to_string(),
+                is_consumer,
+                is_iou,
+                is_provider,
+                entropy(seed)?,
+            )
             .map_err(js_err)?;
         self.logs.info(format!("generated key under label {label}"));
         Ok(hex::encode(key.to_bytes()))
@@ -420,74 +411,15 @@ impl JsConsole {
 
     // --- Providers ---------------------------------------------------
 
-    #[wasm_bindgen(js_name = providersSet)]
-    pub fn providers_set(
-        &mut self,
-        label: &str,
-        base_url: &str,
-        terms_json: Option<String>,
-        fetched_at: Option<u64>,
-    ) -> Result<(), JsError> {
-        let terms: Option<Terms> = terms_json
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(js_err)?;
-        let fetched = terms.is_some();
-        self.ctx.providers_set(
-            label.to_string(),
-            ProviderEntry {
-                base_url: base_url.to_string(),
-                terms,
-                fetched_at,
-            },
-        );
-        if fetched {
-            self.logs.info(format!("fetched + saved provider {label}"));
-        } else {
-            self.logs.info(format!("saved provider {label} (no terms)"));
-        }
-        Ok(())
-    }
-
-    /// Pulls this provider's own `Terms` from its well-known discovery
-    /// path (`subbit_l2_dto::WELL_KNOWN_PATH`) and saves it, stamping
-    /// `fetched_at` itself -- the fetch (and the path it fetches from)
-    /// lives here, a wasm-boundary I/O concern same as `fetchHistory`'s
-    /// own Floe fetch, rather than `app.js` doing its own `fetch()`
-    /// against a literal it'd have to keep in sync with the server's
-    /// own route by hand.
-    #[wasm_bindgen(js_name = providersFetch)]
-    pub async fn providers_fetch(&mut self, label: &str, base_url: &str) -> Result<(), JsError> {
-        let url = format!(
-            "{}{}",
-            base_url.trim_end_matches('/'),
-            subbit_l2_dto::WELL_KNOWN_PATH
-        );
-        let response = gloo_net::http::Request::get(&url)
-            .send()
-            .await
-            .map_err(js_err)?;
-        if !response.ok() {
-            return Err(js_err(format!("http {}", response.status())));
-        }
-        let text = response.text().await.map_err(js_err)?;
-        let terms: Terms = serde_json::from_str(&text).map_err(js_err)?;
-        let fetched_at = (js_sys::Date::now() / 1000.0) as u64;
-        self.ctx.providers_set(
-            label.to_string(),
-            ProviderEntry {
-                base_url: base_url.to_string(),
-                terms: Some(terms),
-                fetched_at: Some(fetched_at),
-            },
-        );
-        self.logs.info(format!("fetched + saved provider {label}"));
-        Ok(())
-    }
-
     #[wasm_bindgen(js_name = providersRemove)]
     pub fn providers_remove(&mut self, label: &str) -> bool {
         self.ctx.providers_remove(label)
+    }
+
+    /// Provider book rows for display (`label, base_url, has_terms, fetched_text`).
+    #[wasm_bindgen(js_name = providersRowsJson)]
+    pub fn providers_rows_json(&self) -> String {
+        serde_json::to_string(&self.ctx.providers_rows()).expect("serialization is infallible")
     }
 
     #[wasm_bindgen(js_name = providersJson)]
@@ -529,194 +461,44 @@ impl JsConsole {
         serde_json::to_string(self.ctx.whitelist()).expect("String serialization is infallible")
     }
 
-    // --- Basket --------------------------------------------------------
+    // --- Queue --------------------------------------------------------
 
-    #[wasm_bindgen(js_name = basketRefreshTxosJson)]
-    pub fn basket_refresh_txos_json(
-        &mut self,
-        network: &str,
-        utxos_json: &str,
-    ) -> Result<(), JsError> {
-        let utxos: Vec<floe_dto_http::query::Utxo> =
-            serde_json::from_str(utxos_json).map_err(js_err)?;
-        self.ctx.basket_refresh_txos(network, utxos);
-        Ok(())
+    #[wasm_bindgen(js_name = queueOpensJson)]
+    pub fn queue_opens_json(&self) -> String {
+        serde_json::to_string(self.ctx.queue_opens()).expect("Open serialization is infallible")
     }
 
-    #[wasm_bindgen(js_name = basketTxosJson)]
-    pub fn basket_txos_json(&self) -> String {
-        let pairs: Vec<_> = self.ctx.basket_txos().iter().collect();
-        serde_json::to_string(&pairs).expect("Channel serialization is infallible")
-    }
-
-    #[wasm_bindgen(js_name = dashboardJson)]
-    pub fn dashboard_json(&self) -> String {
-        serde_json::to_string(&self.ctx.dashboard()).expect("Status serialization is infallible")
-    }
-
-    /// The full-history view: `search_utxos_response_json` is
-    /// `fetchHistory`'s own output. Grouped by Constants/line
-    /// (index-dto's own organization), each line carrying `current`/
-    /// `finalized` directly rather than a flat item list + boundary
-    /// index -- see `Ctx::channels_lineage`'s own doc.
-    #[wasm_bindgen(js_name = channelsLineageJson)]
-    pub fn channels_lineage_json(
-        &self,
-        search_utxos_response_json: &str,
-        default_confirmation_depth: u32,
-    ) -> Result<String, JsError> {
-        let response: floe_dto_http::query::SearchUtxosResponse =
-            serde_json::from_str(search_utxos_response_json).map_err(js_err)?;
-        let view = self.ctx.channels_lineage(
-            response.items,
-            response.ledger_tip,
-            default_confirmation_depth,
-            self.active_signer_vkh(),
-        );
-        serde_json::to_string(&view).map_err(js_err)
-    }
-
-    #[wasm_bindgen(js_name = basketOpensJson)]
-    pub fn basket_opens_json(&self) -> String {
-        serde_json::to_string(self.ctx.basket_opens()).expect("Open serialization is infallible")
-    }
-
-    #[wasm_bindgen(js_name = basketWillsJson)]
-    pub fn basket_wills_json(&self) -> String {
-        let pairs: Vec<_> = self.ctx.basket_wills().into_iter().collect();
+    #[wasm_bindgen(js_name = queueWillsJson)]
+    pub fn queue_wills_json(&self) -> String {
+        let pairs: Vec<_> = self.ctx.queue_wills().into_iter().collect();
         serde_json::to_string(&pairs).expect("Will serialization is infallible")
     }
 
-    #[wasm_bindgen(js_name = basketPropose)]
-    pub fn basket_propose(
-        &mut self,
-        tx_hash_hex: &str,
-        index: u64,
-        want_json: &str,
-    ) -> Result<(), JsError> {
+    #[wasm_bindgen(js_name = queueDropIntent)]
+    pub fn queue_drop_intent(&mut self, tx_hash_hex: &str, index: u64) -> Result<bool, JsError> {
         let hash = Hash::<32>::from_str(tx_hash_hex).map_err(js_err)?;
-        let want = serde_json::from_str(want_json).map_err(js_err)?;
-        self.ctx
-            .basket_propose(Input::new(hash, index), want)
-            .map_err(js_err)
+        Ok(self.ctx.queue_drop_intent(&Input::new(hash, index)))
     }
 
-    #[wasm_bindgen(js_name = basketDropIntent)]
-    pub fn basket_drop_intent(&mut self, tx_hash_hex: &str, index: u64) -> Result<bool, JsError> {
-        let hash = Hash::<32>::from_str(tx_hash_hex).map_err(js_err)?;
-        Ok(self.ctx.basket_drop_intent(&Input::new(hash, index)))
+    /// Drops the queued action(s) on `channel` (an actions row's `channel`).
+    #[wasm_bindgen(js_name = queueDropAction)]
+    pub fn queue_drop_action(&mut self, channel: &str) -> u32 {
+        self.ctx.queue_drop_action(channel) as u32
     }
 
-    #[wasm_bindgen(js_name = basketDropAllIntents)]
-    pub fn basket_drop_all_intents(&mut self) {
-        self.ctx.basket_drop_all_intents();
+    #[wasm_bindgen(js_name = queueDropAllIntents)]
+    pub fn queue_drop_all_intents(&mut self) {
+        self.ctx.queue_drop_all_intents();
     }
 
-    #[wasm_bindgen(js_name = basketAddOpen)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn basket_add_open(
-        &mut self,
-        tag_hex: &str,
-        asset_json: &str,
-        iou_key_hex: &str,
-        consumer_hex: &str,
-        provider_hex: &str,
-        close_period_secs: u64,
-        delegation_bech32: Option<String>,
-        amount: u64,
-    ) -> Result<(), JsError> {
-        let tag = subbit_core::Tag::from_str(tag_hex).map_err(js_err)?;
-        let asset = serde_json::from_str(asset_json).map_err(js_err)?;
-        let iou_key = VerifyingKey::from_str(iou_key_hex).map_err(js_err)?;
-        let consumer = Hash28::from_str(consumer_hex).map_err(js_err)?;
-        let provider = Hash28::from_str(provider_hex).map_err(js_err)?;
-        let close_period = subbit_core::Duration::from_secs(close_period_secs);
-        let delegation = delegation_bech32
-            .map(|s| Credential::from_str(&s))
-            .transpose()
-            .map_err(js_err)?;
-
-        self.ctx.basket_add_open(
-            tag,
-            asset,
-            iou_key,
-            consumer,
-            provider,
-            close_period,
-            delegation,
-            amount,
-        );
-        self.logs.info(format!("staged open, tag={tag_hex}"));
-        Ok(())
+    #[wasm_bindgen(js_name = queueDropOpen)]
+    pub fn queue_drop_open(&mut self, keytag: &str) -> bool {
+        self.ctx.queue_drop_open(keytag)
     }
 
-    #[wasm_bindgen(js_name = basketDropOpen)]
-    pub fn basket_drop_open(&mut self, keytag: &str) -> bool {
-        self.ctx.basket_drop_open(keytag)
-    }
-
-    #[wasm_bindgen(js_name = basketDropAllOpens)]
-    pub fn basket_drop_all_opens(&mut self) {
-        self.ctx.basket_drop_all_opens();
-    }
-
-    /// Sets the basket's reference script (verified once, here --
-    /// see `Ctx::basket_set_reference_utxo`'s own doc) -- `basketBuild`/
-    /// `submit` refuse to run at all until this has been called.
-    /// `utxo_json` is `findReferenceScriptJson`'s own output when
-    /// self-hosting, or a provider's published `Terms.reference_script`
-    /// resolved to a live utxo -- consumers should be invited to the
-    /// latter over uploading their own, though either works.
-    #[wasm_bindgen(js_name = basketSetReferenceUtxo)]
-    pub fn basket_set_reference_utxo(&mut self, utxo_json: &str) -> Result<(), JsError> {
-        let utxo = serde_json::from_str(utxo_json).map_err(js_err)?;
-        self.ctx.basket_set_reference_utxo(utxo).map_err(js_err)
-    }
-
-    #[wasm_bindgen(js_name = basketClearReferenceUtxo)]
-    pub fn basket_clear_reference_utxo(&mut self) {
-        self.ctx.basket_clear_reference_utxo();
-    }
-
-    /// Resolves a provider's own published `Terms.reference_script`
-    /// against already-fetched `items_json` (`fetchHistory`'s own
-    /// output, same as `findReferenceScriptJson` filters -- no
-    /// separate Floe round trip) and sets it as the basket's
-    /// reference script. `terms_json` is one `providersJson()` entry's
-    /// own `terms` field -- the preferred path over
-    /// `basketSetReferenceUtxo`'s self-hosted one, per `Ctx::
-    /// basket_set_reference_utxo_from_terms`'s own doc.
-    #[wasm_bindgen(js_name = basketSetReferenceUtxoFromTerms)]
-    pub fn basket_set_reference_utxo_from_terms(
-        &mut self,
-        terms_json: &str,
-        items_json: &str,
-    ) -> Result<(), JsError> {
-        let terms = serde_json::from_str(terms_json).map_err(js_err)?;
-        let items: Vec<Utxo> = serde_json::from_str(items_json).map_err(js_err)?;
-        self.ctx
-            .basket_set_reference_utxo_from_terms(&terms, &items)
-            .map_err(js_err)
-    }
-
-    #[wasm_bindgen(js_name = basketBuild)]
-    pub fn basket_build(
-        &mut self,
-        change_address: &str,
-        fuel_cbor_hex: Vec<String>,
-    ) -> Result<String, JsError> {
-        let change_address = parse_address(change_address)?;
-        let fuel: BTreeMap<Input, Output> = fuel_cbor_hex
-            .iter()
-            .map(|hex| decode_unspent_output(hex))
-            .collect::<Result<_, _>>()?;
-        self.ctx.basket_set_change_address(change_address);
-
-        let tx = self
-            .ctx
-            .basket_pick_and_build(subbit_tx::Bounds::default(), &fuel)
-            .map_err(js_err)?;
-        Ok(hex::encode(tx.to_cbor()))
+    #[wasm_bindgen(js_name = queueDropAllOpens)]
+    pub fn queue_drop_all_opens(&mut self) {
+        self.ctx.queue_drop_all_opens();
     }
 
     // --- Submit wallet (Tx tab) ---------------------------------------------
@@ -737,11 +519,14 @@ impl JsConsole {
     /// network-bearing form). See `cip30_vkh`'s own doc on why this is
     /// the one piece of signer identity `app.js` has to hand over.
     #[wasm_bindgen(js_name = connectCip30)]
-    pub fn connect_cip30(&mut self, api: JsValue, vkh_hex: &str) -> Result<(), JsError> {
+    pub async fn connect_cip30(&mut self, api: JsValue, vkh_hex: &str) -> Result<(), JsError> {
         let vkh = Hash28::from(<[u8; 28]>::from(
             Hash::<28>::from_str(vkh_hex).map_err(js_err)?,
         ));
-        self.wallet = Some(WalletHandle::Cip30(cip30::Cip30::new(api)));
+        self.wallet = Some(
+            self.submitter(WalletHandle::Cip30(cip30::Cip30::new(api)))
+                .await?,
+        );
         self.cip30_vkh = Some(vkh);
         Ok(())
     }
@@ -753,33 +538,46 @@ impl JsConsole {
     /// CIP-30's is `cip30_vkh`, the one fact `app.js` had to hand in at
     /// `connectCip30` time.
     fn active_signer_vkh(&self) -> Option<Hash28> {
-        match self.wallet.as_ref()? {
+        match self.wallet.as_ref()?.wallet() {
             WalletHandle::Cip30(_) => self.cip30_vkh,
             WalletHandle::Embedded(_) => self.ctx.wallet_vkh(),
         }
     }
 
-    /// Connects this session's own embedded key (`Ctx::wallet_*`) as
-    /// the submit wallet -- fails if no key is configured yet
-    /// (`Embedded::from_store`'s own contract). Reconnects a fresh
-    /// `floe_client::http::json::Client` every call, same as
-    /// `fetchHistory`'s own, pre-existing "no shared client yet" note;
-    /// not fixed here, out of scope for this change.
-    #[wasm_bindgen(js_name = connectEmbedded)]
-    pub async fn connect_embedded(
-        &mut self,
-        floe_base_url: &str,
-        network: &str,
-    ) -> Result<(), JsError> {
-        let network = NetworkId::from(Network::try_from(network).map_err(js_err)?);
-        let client = floe_client::http::json::Client::connect(floe_base_url)
+    /// What the connected wallet holds, for display: its address, lovelace,
+    /// utxo count and number of distinct native assets. `None` when no
+    /// wallet is connected. Same for both backends, so the UI never has to
+    /// know which one it is talking to.
+    #[wasm_bindgen(js_name = walletInfoJson)]
+    pub async fn wallet_info_json(&mut self) -> Result<Option<String>, JsError> {
+        let Some(wallet) = self.wallet.as_mut() else {
+            return Ok(None);
+        };
+        let backend = match wallet.wallet() {
+            WalletHandle::Cip30(_) => "cip30",
+            WalletHandle::Embedded(_) => "embedded",
+        };
+        let address = wallet.change_address().await.map_err(js_err)?.to_string();
+        let utxos = wallet
+            .utxos(None)
             .await
-            .map_err(js_err)?;
-        let store = self.ctx.wallet_export();
-        let embedded =
-            subbit_wallet::Embedded::from_store(&store, client, network).map_err(js_err)?;
-        self.wallet = Some(WalletHandle::Embedded(embedded));
-        Ok(())
+            .map_err(js_err)?
+            .unwrap_or_default();
+        let lovelace: u64 = utxos.values().map(|o| o.value().lovelace()).sum();
+        let assets: usize = utxos
+            .values()
+            .flat_map(|o| o.value().assets().values().map(|m| m.len()))
+            .sum();
+        Ok(Some(
+            serde_json::json!({
+                "backend": backend,
+                "address": address,
+                "lovelace": lovelace,
+                "utxos": utxos.len(),
+                "assets": assets,
+            })
+            .to_string(),
+        ))
     }
 
     #[wasm_bindgen(js_name = disconnectWallet)]
@@ -788,57 +586,383 @@ impl JsConsole {
         self.cip30_vkh = None;
     }
 
-    /// Uploads the subbit validator as a reference script, at
-    /// `address` if given (else the connected wallet's own change
-    /// address -- the common case). See `upload_reference_script`'s
-    /// own doc; doesn't set it as the basket's reference script
-    /// itself -- `basketSetReferenceUtxo`/`FromTerms` is still a
-    /// separate, explicit step after this lands.
+    // --- Config ---------------------------------------------------------------
+
+    #[wasm_bindgen(js_name = configJson)]
+    pub fn config_json(&self) -> String {
+        serde_json::to_string(self.ctx.config()).expect("Config serialization is infallible")
+    }
+
+    #[wasm_bindgen(js_name = configSetFloe)]
+    pub fn config_set_floe(&mut self, url: &str, network: &str) -> Result<(), JsError> {
+        self.ctx
+            .config_set_floe(url.to_string(), network.to_string())
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = configSetProviderMode)]
+    pub fn config_set_provider_mode(&mut self, on: bool) {
+        self.ctx.config_set_provider_mode(on);
+    }
+
+    /// CIP-30 `getNetworkId()` against the configured network.
+    #[wasm_bindgen(js_name = walletNetworkOk)]
+    pub fn wallet_network_ok(&self, cip30_network_id: u8) -> bool {
+        self.ctx.config().matches_wallet_network(cip30_network_id)
+    }
+
+    // --- Floe snapshot ----------------------------------------------------------
+
+    /// Wraps a connected wallet so what it submits is tracked and followed to landing.
+    async fn submitter(&self, handle: WalletHandle) -> Result<ConsoleMule, JsError> {
+        Ok(Mule::new(
+            handle,
+            self.floe().await?,
+            Policy::QUICK,
+            crate::sleep::clock(),
+        ))
+    }
+
+    async fn floe(&self) -> Result<floe_client::http::json::Client, JsError> {
+        floe_client::http::json::Client::connect(&self.ctx.config().floe_url)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Fetches a fresh snapshot (`Ctx::refresh`); returns the live txo count.
+    #[wasm_bindgen(js_name = refresh)]
+    pub async fn refresh(&mut self) -> Result<u32, JsError> {
+        let mut client = self.floe().await?;
+        let n = self.ctx.refresh(&mut client).await.map_err(js_err)?;
+        Ok(n as u32)
+    }
+
+    /// `lineageJson`, flattened to table rows (`LineageView::rows`).
+    #[wasm_bindgen(js_name = channelRowsJson)]
+    pub fn channel_rows_json(&self, default_confirmation_depth: u32) -> Result<String, JsError> {
+        let view = self
+            .ctx
+            .lineage(default_confirmation_depth, self.active_signer_vkh())
+            .map_err(js_err)?;
+        serde_json::to_string(&view.rows()).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = lineageJson)]
+    pub fn lineage_json(&self, default_confirmation_depth: u32) -> Result<String, JsError> {
+        let view = self
+            .ctx
+            .lineage(default_confirmation_depth, self.active_signer_vkh())
+            .map_err(js_err)?;
+        serde_json::to_string(&view).map_err(js_err)
+    }
+
+    // --- Providers ----------------------------------------------------------------
+
+    /// Plain GET of the provider's well-known terms; parsing and saving
+    /// is `Ctx::providers_ingest`.
+    #[wasm_bindgen(js_name = providersFetch)]
+    pub async fn providers_fetch(&mut self, label: &str, base_url: &str) -> Result<(), JsError> {
+        let response = gloo_net::http::Request::get(&Ctx::providers_terms_url(base_url))
+            .send()
+            .await
+            .map_err(js_err)?;
+        if !response.ok() {
+            return Err(js_err(format!("http {}", response.status())));
+        }
+        let body = response.text().await.map_err(js_err)?;
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        self.ctx
+            .providers_ingest(label.to_string(), base_url.to_string(), &body, now)
+            .map_err(js_err)?;
+        self.logs.info(format!("fetched + saved provider {label}"));
+        Ok(())
+    }
+
+    /// `manual_json`: `ManualTerms` -- `{provider, asset?, close_period_secs, confirmation_depth}`.
+    #[wasm_bindgen(js_name = providersSetManual)]
+    pub fn providers_set_manual(
+        &mut self,
+        label: &str,
+        base_url: &str,
+        manual_json: &str,
+    ) -> Result<(), JsError> {
+        let terms = serde_json::from_str(manual_json).map_err(js_err)?;
+        self.ctx
+            .providers_set_manual(label.to_string(), base_url.to_string(), terms);
+        self.logs
+            .info(format!("saved provider {label} (manual terms)"));
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = providersSetUrl)]
+    pub fn providers_set_url(&mut self, label: &str, base_url: &str) {
+        self.ctx.providers_set(
+            label.to_string(),
+            ProviderEntry {
+                base_url: base_url.to_string(),
+                terms: None,
+                fetched_at: None,
+            },
+        );
+    }
+
+    // --- Asset classes ----------------------------------------------------------------
+
+    #[wasm_bindgen(js_name = assetsJson)]
+    pub fn assets_json(&self) -> String {
+        serde_json::to_string(self.ctx.assets_saved()).expect("serialization is infallible")
+    }
+
+    /// `asset_json`: `"Lovelace"` or `{"Native":{"hash":..,"name":..}}`.
+    #[wasm_bindgen(js_name = assetsSet)]
+    pub fn assets_set(
+        &mut self,
+        asset_json: &str,
+        symbol: &str,
+        decimals: u8,
+    ) -> Result<(), JsError> {
+        let asset = serde_json::from_str(asset_json).map_err(js_err)?;
+        self.ctx
+            .assets_set(asset, symbol.to_string(), decimals)
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = assetsRemove)]
+    pub fn assets_remove(&mut self, asset_json: &str) -> Result<bool, JsError> {
+        let asset = serde_json::from_str(asset_json).map_err(js_err)?;
+        Ok(self.ctx.assets_remove(&asset))
+    }
+
+    /// `n` of `asset_json` as a person reads it (`10.5 usd`).
+    #[wasm_bindgen(js_name = amountText)]
+    pub fn amount_text(&self, asset_json: &str, n: u64) -> Result<String, JsError> {
+        let asset = serde_json::from_str(asset_json).map_err(js_err)?;
+        Ok(self.ctx.amount_text(&asset, n))
+    }
+
+    // --- Staging ----------------------------------------------------------------------
+
+    /// Queues an Open by labels (`Ctx::stage_open`); returns its keytag.
+    /// `consumer_hex`: the CIP-30 wallet's vkh or a known consumer; absent means the embedded wallet.
+    #[wasm_bindgen(js_name = queueOpen)]
+    pub fn queue_open(
+        &mut self,
+        tag: &str,
+        is_tag_unicode: bool,
+        provider_label: &str,
+        iou_label: &str,
+        consumer_hex: Option<String>,
+        amount: u64,
+    ) -> Result<String, JsError> {
+        let consumer = match consumer_hex {
+            Some(hex) => Hash28::from_str(&hex).map_err(js_err)?,
+            None => self.ctx.resolve_consumer(None).map_err(js_err)?,
+        };
+        let (tag, is_tag_unicode) = crate::parse_tag(tag, Some(is_tag_unicode)).map_err(js_err)?;
+        let keytag = self
+            .ctx
+            .queue_open(crate::OpenRequest {
+                tag,
+                is_tag_unicode,
+                provider: provider_label.to_string(),
+                iou: iou_label.to_string(),
+                consumer,
+                amount,
+            })
+            .map_err(js_err)?;
+        self.logs.info(format!("queued open {keytag}"));
+        Ok(keytag)
+    }
+
+    /// `want_json`: a `subbit_tx::step::Want` -- `"Close"`, `"Elapse"`,
+    /// `"End"` or `{"Add":{"amount":n}}`. Queued by keytag, so it
+    /// survives a refresh. Returns the name of the action it replaced, if any.
+    #[wasm_bindgen(js_name = queueWant)]
+    pub fn queue_want(&mut self, keytag: &str, want_json: &str) -> Result<Option<String>, JsError> {
+        let want = serde_json::from_str(want_json).map_err(js_err)?;
+        let replaced = self.ctx.queue_want(keytag, want).map_err(js_err)?;
+        Ok(replaced.map(String::from))
+    }
+
+    /// A tag from 8 bytes of host entropy (`crypto.getRandomValues`).
+    #[wasm_bindgen(js_name = newTag)]
+    pub fn new_tag(entropy_bytes: &[u8]) -> Result<String, JsError> {
+        Ok(Ctx::new_tag(entropy(entropy_bytes)?).to_string())
+    }
+
+    /// A typed amount as base units, in `asset_json`'s class (`5 ₳`, `5000000`).
+    #[wasm_bindgen(js_name = parseAmount)]
+    pub fn parse_amount(&self, asset_json: &str, input: &str) -> Result<u64, JsError> {
+        let asset = serde_json::from_str(asset_json).map_err(js_err)?;
+        self.ctx.parse_amount(&asset, input).map_err(js_err)
+    }
+
+    /// `parseAmount` in the asset a provider's terms ask for.
+    #[wasm_bindgen(js_name = parseOpenAmount)]
+    pub fn parse_open_amount(&self, provider_label: &str, input: &str) -> Result<u64, JsError> {
+        self.ctx
+            .parse_open_amount(provider_label, input)
+            .map_err(js_err)
+    }
+
+    /// `parseAmount` in a known channel's asset.
+    #[wasm_bindgen(js_name = parseChannelAmount)]
+    pub fn parse_channel_amount(&self, keytag: &str, input: &str) -> Result<u64, JsError> {
+        self.ctx.parse_channel_amount(keytag, input).map_err(js_err)
+    }
+
+    /// Show a channel's tag as text (`true`) or hex.
+    #[wasm_bindgen(js_name = channelSetTagUnicode)]
+    pub fn channel_set_tag_unicode(&mut self, keytag: &str, on: bool) {
+        self.ctx.channel_set_tag_unicode(keytag, on);
+    }
+
+    #[wasm_bindgen(js_name = queueJson)]
+    pub fn queue_json(&self) -> String {
+        serde_json::to_string(&self.ctx.queue_view())
+            .expect("QueueView serialization is infallible")
+    }
+
+    // --- Provider mode (Settings toggle) -----------------------------------------------
+
+    /// `Ctx::claim_rows` as JSON: `[{keytag, tx_oref, queued, error}]`.
+    #[wasm_bindgen(js_name = claim)]
+    pub fn claim(
+        &mut self,
+        keytag: &str,
+        amount: u64,
+        signature_hex: &str,
+    ) -> Result<String, JsError> {
+        let signature = subbit_core::Signature::from_str(signature_hex).map_err(js_err)?;
+        let rows = self
+            .ctx
+            .claim_rows(keytag, None, amount, signature)
+            .map_err(js_err)?;
+        serde_json::to_string(&rows).map_err(js_err)
+    }
+
+    /// `Ctx::claim_lines`: a batch, one `keytag,tx_oref,amount,signature` per line.
+    #[wasm_bindgen(js_name = claimMany)]
+    pub fn claim_many(&mut self, text: &str) -> Result<String, JsError> {
+        let rows = self.ctx.claim_lines(text).map_err(js_err)?;
+        serde_json::to_string(&rows).map_err(js_err)
+    }
+
+    /// Queues a `Sub` (`settle = false`) or `Settle` on one channel; JSON `ClaimOutcome`.
+    #[wasm_bindgen(js_name = queueIou)]
+    pub fn queue_iou(
+        &mut self,
+        settle: bool,
+        keytag: &str,
+        amount: u64,
+        signature_hex: &str,
+    ) -> Result<String, JsError> {
+        let signature = subbit_core::Signature::from_str(signature_hex).map_err(js_err)?;
+        let outcome = if settle {
+            self.ctx.settle(keytag, None, amount, signature)
+        } else {
+            self.ctx.sub(keytag, None, amount, signature)
+        };
+        serde_json::to_string(&outcome.map_err(js_err)?).map_err(js_err)
+    }
+
+    // --- Submit wallet (Tx tab) ---------------------------------------------------------
+
+    /// Connects this session's own embedded key as the submit wallet --
+    /// fails if no key is configured.
+    #[wasm_bindgen(js_name = connectEmbedded)]
+    pub async fn connect_embedded(&mut self) -> Result<(), JsError> {
+        let network = self.ctx.config().network_id().map_err(js_err)?;
+        let client = self.floe().await?;
+        let store = self.ctx.wallet_export();
+        let embedded =
+            subbit_wallet::Embedded::from_store(&store, client, network).map_err(js_err)?;
+        self.wallet = Some(self.submitter(WalletHandle::Embedded(embedded)).await?);
+        Ok(())
+    }
+
+    /// `Ctx::upload_reference_script`: at `address`, else the wallet's own.
     #[wasm_bindgen(js_name = uploadReferenceScript)]
     pub async fn upload_reference_script(
         &mut self,
-        network: &str,
         address: Option<String>,
     ) -> Result<String, JsError> {
+        let network = self.ctx.config().network.clone();
         let address = address.map(|a| parse_address(&a)).transpose()?;
         let wallet = self
             .wallet
             .as_mut()
             .ok_or_else(|| js_err("no wallet connected"))?;
-        let hash = crate::upload_reference_script(wallet, network, address)
+        let hash = crate::upload_reference_script(wallet, &network, address)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
     }
 
-    /// Reclaims the connected wallet's own held reference-script utxo
-    /// back into an ordinary output at its own change address. See
-    /// `teardown_reference_script`'s own doc -- only ever reclaims a
-    /// utxo this wallet already has spending authority over.
     #[wasm_bindgen(js_name = teardownReferenceScript)]
-    pub async fn teardown_reference_script(&mut self, network: &str) -> Result<String, JsError> {
+    pub async fn teardown_reference_script(&mut self) -> Result<String, JsError> {
+        let network = self.ctx.config().network.clone();
         let wallet = self
             .wallet
             .as_mut()
             .ok_or_else(|| js_err("no wallet connected"))?;
-        let hash = crate::teardown_reference_script(wallet, network)
+        let hash = crate::teardown_reference_script(wallet, &network)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
     }
 
-    /// Allocates (`Ctx::basket_build`), signs + aggregates every
-    /// required witness, and submits -- against whichever wallet
-    /// `connectCip30`/`connectEmbedded` last connected. See `submit`'s
-    /// own module doc for the three stages. Fails immediately if
-    /// `basketSetReferenceUtxo` hasn't been called yet.
+    /// A plain payment from the connected wallet; `amount` as typed (`5 ₳`).
+    #[wasm_bindgen(js_name = sendPayment)]
+    pub async fn send_payment(&mut self, address: &str, amount: &str) -> Result<String, JsError> {
+        let network = self.ctx.config().network.clone();
+        let lovelace = self
+            .ctx
+            .parse_amount(&subbit_core::Asset::Lovelace, amount)
+            .map_err(js_err)?;
+        let to = parse_address(address)?;
+        let wallet = self
+            .wallet
+            .as_mut()
+            .ok_or_else(|| js_err("no wallet connected"))?;
+        let hash = crate::send_payment(wallet, &network, to, lovelace)
+            .await
+            .map_err(js_err)?;
+        Ok(hash.to_string())
+    }
+
+    /// Moves everything but `margin` to `address`, in as many txs as it takes;
+    /// returns how many.
+    #[wasm_bindgen(js_name = sweep)]
+    pub async fn sweep(&mut self, address: &str, margin: &str) -> Result<u32, JsError> {
+        let network = self.ctx.config().network.clone();
+        let margin = self
+            .ctx
+            .parse_amount(&subbit_core::Asset::Lovelace, margin)
+            .map_err(js_err)?;
+        let to = parse_address(address)?;
+        let wallet = self
+            .wallet
+            .as_mut()
+            .ok_or_else(|| js_err("no wallet connected"))?;
+        let txs = crate::sweep(wallet, &network, to, 30, margin)
+            .await
+            .map_err(js_err)?;
+        Ok(txs as u32)
+    }
+
+    /// Refresh, resolve the reference script, build, sign, submit and wait
+    /// for landing (`submit::sync_and_submit`).
     #[wasm_bindgen(js_name = submit)]
     pub async fn submit(&mut self) -> Result<String, JsError> {
+        let mut client = self.floe().await?;
         let wallet = self
             .wallet
             .as_mut()
             .ok_or_else(|| js_err("no wallet connected"))?;
-        let hash = crate::submit(wallet, &mut self.ctx).await.map_err(js_err)?;
+        let hash = crate::sync_and_submit(wallet, &mut client, &mut self.ctx)
+            .await
+            .map_err(js_err)?;
         Ok(hash.to_string())
     }
 
@@ -851,8 +975,10 @@ impl JsConsole {
     }
 
     #[wasm_bindgen(js_name = walletGenerate)]
-    pub fn wallet_generate(&mut self) -> String {
-        subbit_wallet::reveal_hex(&self.ctx.wallet_generate())
+    pub fn wallet_generate(&mut self, seed: &[u8]) -> Result<String, JsError> {
+        Ok(subbit_wallet::reveal_hex(
+            &self.ctx.wallet_generate(entropy(seed)?),
+        ))
     }
 
     #[wasm_bindgen(js_name = walletImport)]

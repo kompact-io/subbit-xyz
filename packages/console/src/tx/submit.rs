@@ -1,58 +1,127 @@
 //! Build -> sign -> aggregate witnesses -> submit, with retry/backoff
-//! on known chain rejections, draining the basket across as many
+//! on known chain rejections, draining the queue across as many
 //! transactions as it takes.
 
 use std::time::Duration;
 
 use cardano_sdk::{Hash, Signature, VerificationKey};
-use subbit_tx::Bounds;
-use subbit_wallet::{Wallet, wait_for_landing};
+use subbit_floe::missing_input as parse_missing_input;
+use subbit_wallet::{Mule, Resolution, Wallet};
 
 use crate::{Ctx, Error};
 
 /// Bound on how many "missing input" rejections a single `submit()` call will
-/// absorb by dropping the stale intent and retrying, before giving up with a
-/// hard error. Without this, a systemic lag between a wallet's view of a
-/// just-landed batch and the node's own validation-context (observed live:
-/// every candidate in a 200-channel `Close` batch hit the same
-/// not-yet-recognized-input rejection) turns this into a non-terminating
-/// loop -- it looks like progress (each attempt drops one more input) but
-/// never actually succeeds, and neither the consumer nor the orchestrator's
-/// own `MAX_LOOP_TIME` check ever gets a chance to fire, since they're
-/// blocked awaiting this call the whole time.
+/// absorb (either by dropping a genuinely stale intent, or by waiting out a
+/// validation-context lag -- see below) before giving up with a hard error.
 const MAX_STALE_INTENT_RETRIES: u32 = 20;
 /// Short pause before re-picking after dropping a stale intent, giving the
 /// node's validation context a chance to catch up with the wallet's view --
 /// mirrors `too_early_wait`'s existing "wait, don't just hammer" treatment
 /// for slot-validity rejections in this same loop.
 const STALE_INTENT_BACKOFF: Duration = Duration::from_secs(3);
+/// Separate, more patient bound for a validation-context-lag retry (see
+/// `missing_input`'s own branch below) -- distinct from
+/// `MAX_STALE_INTENT_RETRIES` because a real stale-intent race is a one-off
+/// that either drops cleanly or isn't the right diagnosis, whereas a lag is
+/// systemic (every candidate in a large batch can hit it at once, observed
+/// live on a 200-channel `Close`) and was seen to resolve itself only after
+/// several minutes, not several seconds -- see
+/// `docs/design/canary-200-close-stall.md`. Gated on elapsed wait time, not a
+/// retry count: what this is actually waiting out is a block landing, so the
+/// budget should be expressed the same way -- a count only ever meant
+/// "however long the backoff curve below happens to add up to for N
+/// iterations," which doesn't reason about the thing actually being waited
+/// on. Live-observed lag has run past 7 minutes; must clear that with headroom (an
+/// earlier 5-minute value didn't, and could trip on a normal lag episode).
+const VALIDATION_LAG_GIVE_UP_AFTER: Duration = Duration::from_secs(10 * 60);
+const VALIDATION_LAG_BACKOFF_CAP: Duration = Duration::from_secs(20);
+
+/// Backoff for the `retries`-th validation-context-lag retry: doubles from
+/// `STALE_INTENT_BACKOFF`, capped at `VALIDATION_LAG_BACKOFF_CAP` so a long
+/// lag is waited out patiently without ever fully flatlining into a busy
+/// loop. Still a guess at the right cadence, not a measured one -- flagged,
+/// not derived, same as this crate's other unmeasured chain-timing
+/// constants.
+fn validation_lag_backoff(retries: u32) -> Duration {
+    STALE_INTENT_BACKOFF
+        .saturating_mul(1 << retries.min(4))
+        .min(VALIDATION_LAG_BACKOFF_CAP)
+}
+
+/// Whether a `missing_input` rejection still has retry budget left, given which of the
+/// two independent budgets its own branch would draw down. Each path must be checked
+/// against its own budget -- checking the other one (which that path never draws down)
+/// would let it through forever once that other budget happens to sit under its cap.
+fn missing_input_budget_ok(
+    is_lag: bool,
+    stale_intent_retries: u32,
+    validation_lag_elapsed: Duration,
+) -> bool {
+    if is_lag {
+        validation_lag_elapsed < VALIDATION_LAG_GIVE_UP_AFTER
+    } else {
+        stale_intent_retries < MAX_STALE_INTENT_RETRIES
+    }
+}
+
+/// The whole consumer submit flow: fresh Floe snapshot, reference script,
+/// then `submit`. A UI needs only this one call.
+pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
+    wallet: &mut Mule<W, B>,
+    backend: &mut impl floe_client::Backend,
+    ctx: &mut Ctx,
+) -> Result<Hash<32>, Error> {
+    ctx.refresh(backend).await?;
+    ctx.resolve_reference()?;
+    submit(wallet, ctx).await
+}
 
 #[tracing::instrument(skip(wallet, ctx), ret(Debug), err(Debug))]
-pub async fn submit<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Error> {
+pub async fn submit<W: Wallet, B: floe_client::Backend>(
+    wallet: &mut Mule<W, B>,
+    ctx: &mut Ctx,
+) -> Result<Hash<32>, Error> {
     let change_address = wallet
         .change_address()
         .await
         .map_err(|e| Error::Wallet(e.to_string()))?;
-    ctx.basket_set_change_address(change_address);
+    ctx.queue_set_change_address(change_address);
 
-    if ctx.basket_opens().is_empty() && ctx.basket_wills().is_empty() {
+    if !ctx.queue_has_staged() {
         return Err(Error::NothingStaged);
     }
 
     // The drain loop shrinks `max_tx_size` to back off a size rejection; that budget is
     // this call's own and must not leak into the next one, whichever way this exits.
-    let original_max_tx_size = ctx.basket_build_config().max_tx_size;
+    let original_max_tx_size = ctx.queue_build_config().max_tx_size;
     let result = drain(wallet, ctx).await;
-    let mut config = ctx.basket_build_config().clone();
+    let mut config = ctx.queue_build_config().clone();
     config.max_tx_size = original_max_tx_size;
-    ctx.basket_set_build_config(config);
+    ctx.queue_set_build_config(config);
     result
 }
 
-async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Error> {
-    let original_max_tx_size = ctx.basket_build_config().max_tx_size;
+async fn drain<W: Wallet, B: floe_client::Backend>(
+    wallet: &mut Mule<W, B>,
+    ctx: &mut Ctx,
+) -> Result<Hash<32>, Error> {
+    let original_max_tx_size = ctx.queue_build_config().max_tx_size;
     let mut too_early_retries = 0u32;
     let mut stale_intent_retries = 0u32;
+    let mut validation_lag_retries = 0u32;
+    let mut validation_lag_elapsed = Duration::ZERO;
+    // Every tx this call has fired off, not yet waited on -- `build()` already moves a
+    // picked batch into the queue's own `in_flight` the moment it succeeds (see its own
+    // doc), so the next `pick`/`build`/`submit` can go out immediately rather than
+    // waiting for this one to land first. Mirrors `subbit-claim`'s own rebroadcast loop
+    // (`packages/claim/src/main.rs`), which never waits between ticks either -- letting
+    // several saturated txs queue up back-to-back is what lets them land in the same or
+    // adjacent blocks, instead of one tx per block purely from self-imposed serialization.
+    // `submit`'s own contract (block until every staged want is confirmed, return one
+    // hash) doesn't change -- only *when* the waiting happens: batched at the end below,
+    // not interleaved between every single pick. The `Mule` keeps the signed tx, so
+    // only the ids are held here.
+    let mut in_flight: Vec<Hash<32>> = Vec::new();
 
     let hash = loop {
         let fuel = wallet
@@ -61,13 +130,18 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
             .map_err(|e| Error::Wallet(e.to_string()))?
             .ok_or_else(|| Error::Wallet("wallet reported no coverable utxos".to_string()))?;
 
-        ctx.basket_pick(Bounds::default())?;
-        let attempted_opens = ctx.basket_picked_opens().len();
-        let attempted_wills = ctx.basket_picked_wills().len();
-        let mut tx = match ctx.basket_build(&fuel) {
+        tracing::info!(
+            fuel_utxos = fuel.len(),
+            fuel_lovelace = fuel.values().map(|o| o.value().lovelace()).sum::<u64>(),
+            "wallet fuel for next batch"
+        );
+        ctx.queue_pick(crate::time::pick_bounds())?;
+        let attempted_opens = ctx.queue_picked_opens().len();
+        let attempted_wills = ctx.queue_picked_wills().len();
+        let mut tx = match ctx.queue_build(&fuel) {
             Ok(tx) => tx,
             Err(e) => {
-                ctx.basket_unpick();
+                ctx.queue_unpick();
                 return Err(e);
             }
         };
@@ -87,7 +161,7 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
                 wallet_witness = Some(match wallet.sign_tx(&tx).await {
                     Ok(witness) => witness,
                     Err(e) => {
-                        ctx.basket_rollback(id);
+                        ctx.queue_rollback(id);
                         return Err(Error::Wallet(e.to_string()));
                     }
                 });
@@ -103,7 +177,7 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
             tx.add_witness(vkey, sig);
         }
         if let Some(e) = sign_failure {
-            ctx.basket_rollback(id);
+            ctx.queue_rollback(id);
             return Err(e);
         }
 
@@ -112,7 +186,7 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
             None => match wallet.sign_tx(&tx).await {
                 Ok(witness) => witness,
                 Err(e) => {
-                    ctx.basket_rollback(id);
+                    ctx.queue_rollback(id);
                     return Err(Error::Wallet(e.to_string()));
                 }
             },
@@ -128,43 +202,69 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
                     wills = attempted_wills,
                     "batch landed"
                 );
-                let mut config = ctx.basket_build_config().clone();
+                let mut config = ctx.queue_build_config().clone();
                 config.max_tx_size = original_max_tx_size;
-                ctx.basket_set_build_config(config);
+                ctx.queue_set_build_config(config);
                 too_early_retries = 0;
-                // Wait for confirmation before a caller re-reads chain
-                // state against this still-unconfirmed tx. Deliberately
-                // no finalize/rollback on a wait_for_landing failure:
-                // the tx was genuinely submitted, so landing is unknown,
-                // not false -- left in flight either way.
-                wait_for_landing(wallet, hash, crate::sleep::sleep)
-                    .await
-                    .map_err(|e| Error::Wallet(e.to_string()))?;
-                ctx.basket_finalize(id);
-                if ctx.basket_opens().is_empty() {
+                in_flight.push(hash);
+                if ctx.queue_opens().is_empty() {
                     break hash;
                 }
             }
             Err(submit_err) => {
-                ctx.basket_rollback(id);
                 let message = submit_err.to_string();
 
-                if let Some(stale) = missing_input(&message)
-                    .filter(|input| ctx.basket_wills().contains_key(input))
-                    .filter(|_| stale_intent_retries < MAX_STALE_INTENT_RETRIES)
+                // (A rejection that amaru already has this exact tx never reaches here: the
+                // `Mule` treats it as in flight and tracks it.)
+                ctx.queue_rollback(id);
+
+                if let Some((stale, is_lag)) = missing_input(&message)
+                    .filter(|input| ctx.queue_wills().contains_key(input))
+                    .map(|input| {
+                        let is_lag = ctx.queue_txos().contains_key(&input);
+                        (input, is_lag)
+                    })
+                    .filter(|(_, is_lag)| {
+                        missing_input_budget_ok(
+                            *is_lag,
+                            stale_intent_retries,
+                            validation_lag_elapsed,
+                        )
+                    })
                 {
-                    stale_intent_retries += 1;
-                    tracing::warn!(
-                        %message, %stale, stale_intent_retries,
-                        "submit rejected, dropping stale intent and retrying"
-                    );
-                    ctx.basket_drop_intent(&stale);
-                    if ctx.basket_opens().is_empty() && ctx.basket_wills().is_empty() {
-                        // The dropped intent was the only thing staged -- the race that
-                        // staled it already resolved everything this call meant to do.
-                        return Err(Error::NothingStaged);
+                    if is_lag {
+                        // Our own last-refreshed chain view still carries this input as a
+                        // live channel -- amaru rejecting it as missing means its own
+                        // validation-context hasn't caught up to a just-landed utxo yet,
+                        // not that something else actually spent it. Dropping it here
+                        // would accomplish nothing (it'd just restage on the next
+                        // refresh): retry the exact same, unmodified queue instead, the
+                        // same "wait, don't drop" treatment `too_early_wait` already gets
+                        // for a slot-validity rejection. See
+                        // `docs/design/canary-200-close-stall.md`.
+                        validation_lag_retries += 1;
+                        tracing::warn!(
+                            %message, %stale, validation_lag_retries,
+                            "submit rejected as missing, but still live in our own tracked \
+                             view -- treating as a validation-context lag, retrying unchanged"
+                        );
+                        let backoff = validation_lag_backoff(validation_lag_retries);
+                        crate::sleep::sleep(backoff).await;
+                        validation_lag_elapsed += backoff;
+                    } else {
+                        stale_intent_retries += 1;
+                        tracing::warn!(
+                            %message, %stale, stale_intent_retries,
+                            "submit rejected, dropping stale intent and retrying"
+                        );
+                        ctx.queue_drop_intent(&stale);
+                        if !ctx.queue_has_staged() {
+                            // The dropped intent was the only thing staged -- the race that
+                            // staled it already resolved everything this call meant to do.
+                            return Err(Error::NothingStaged);
+                        }
+                        crate::sleep::sleep(STALE_INTENT_BACKOFF).await;
                     }
-                    crate::sleep::sleep(STALE_INTENT_BACKOFF).await;
                 } else if too_early_retries < 10
                     && let Some(wait) = too_early_wait(&message)
                 {
@@ -172,15 +272,15 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
                     tracing::warn!(%message, ?wait, too_early_retries, "submit rejected, waiting and retrying");
                     crate::sleep::sleep(wait).await;
                 } else if is_size_rejection(&message)
-                    && ctx.basket_build_config().max_tx_size > 1
-                    && (!ctx.basket_opens().is_empty() || !ctx.basket_wills().is_empty())
+                    && ctx.queue_build_config().max_tx_size > 1
+                    && ctx.queue_has_staged()
                 {
                     // Shrinking the budget and re-picking (next loop iteration) drops
                     // whichever candidate is least urgent -- an Open, or (absent any) the
                     // lowest-priority Will -- per `Queue::pick`'s own shared ranking
                     // (`will_priority`/`OPEN_PRIORITY`). Gating this on Opens alone would
                     // leave a Wills-only batch with no recovery from a real chain rejection.
-                    let mut config = ctx.basket_build_config().clone();
+                    let mut config = ctx.queue_build_config().clone();
                     let next_max = back_off(config.max_tx_size, &message);
                     tracing::warn!(
                         %message,
@@ -189,13 +289,28 @@ async fn drain<W: Wallet>(wallet: &mut W, ctx: &mut Ctx) -> Result<Hash<32>, Err
                         "submit rejected, backing off and retrying"
                     );
                     config.max_tx_size = next_max;
-                    ctx.basket_set_build_config(config);
+                    ctx.queue_set_build_config(config);
                 } else {
                     return Err(Error::Wallet(message));
                 }
             }
         }
     };
+
+    // Everything above fired without waiting; now follow them all to resolution (the
+    // `Mule` resubmits, observes and applies its `Policy`). Deliberately no
+    // finalize/rollback unless a tx positively landed: otherwise landing is unknown, not
+    // false -- left in flight.
+    for (id, resolution) in wallet.await_resolved(&in_flight).await {
+        match resolution {
+            Resolution::Landed => {
+                ctx.queue_finalize(id);
+            }
+            other => {
+                return Err(Error::Wallet(format!("tx {id} did not land: {other:?}")));
+            }
+        }
+    }
     Ok(hash)
 }
 
@@ -215,14 +330,11 @@ fn back_off(attempt: usize, message: &str) -> usize {
     (attempt / 2).max(1)
 }
 
-fn parse_u64_after(message: &str, needle: &str) -> Option<u64> {
-    let start = message.find(needle)? + needle.len();
-    message[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()
+use subbit_floe::parse_u64_after;
+
+/// A rejection's missing input, as a `cardano_sdk::Input`.
+fn missing_input(message: &str) -> Option<cardano_sdk::Input> {
+    parse_missing_input(message).map(|r| subbit_floe::out_ref_to_input(&r))
 }
 
 /// Two known rejection wordings for the same `MaxTxSizeUTxO` mismatch --
@@ -240,16 +352,6 @@ fn parse_max_tx_size_mismatch(message: &str) -> Option<(u64, u64)> {
         parse_u64_after(message, "provided ")?,
         parse_u64_after(message, "maximum ")?,
     ))
-}
-
-fn missing_input(message: &str) -> Option<cardano_sdk::Input> {
-    let needle = "transaction input or reference input: ";
-    let start = message.find(needle)? + needle.len();
-    let rest = message.get(start..)?;
-    let hash_hex = rest.get(..64)?;
-    let hash: [u8; 32] = hex::decode(hash_hex).ok()?.try_into().ok()?;
-    let index = parse_u64_after(rest, "#")?;
-    Some(cardano_sdk::Input::new(Hash::<32>::from(hash), index))
 }
 
 /// A rejection that shrinking the batch can actually cure: the tx itself was too
@@ -305,6 +407,46 @@ mod tests {
     fn back_off_halves_on_an_unrecognized_rejection() {
         let message = "some other ledger rejection";
         assert_eq!(back_off(40, message), 20);
+    }
+
+    #[test]
+    fn validation_lag_backoff_doubles_then_caps() {
+        assert_eq!(validation_lag_backoff(0), Duration::from_secs(3));
+        assert_eq!(validation_lag_backoff(1), Duration::from_secs(6));
+        assert_eq!(validation_lag_backoff(2), Duration::from_secs(12));
+        assert_eq!(validation_lag_backoff(3), VALIDATION_LAG_BACKOFF_CAP);
+        assert_eq!(validation_lag_backoff(10), VALIDATION_LAG_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn missing_input_budget_tracks_only_its_own_budget() {
+        // A lag retry stays open past MAX_STALE_INTENT_RETRIES as long as its own
+        // elapsed-time budget has headroom -- the unrelated stale-intent counter
+        // (never incremented on this path) must not gate it either way.
+        assert!(missing_input_budget_ok(
+            true,
+            MAX_STALE_INTENT_RETRIES,
+            VALIDATION_LAG_GIVE_UP_AFTER - Duration::from_secs(1)
+        ));
+        // ...but it must stop once its own budget is exhausted, even though the
+        // stale-intent counter sits at zero -- this is exactly the bug an `||` of
+        // the two unrelated budgets would miss.
+        assert!(!missing_input_budget_ok(
+            true,
+            0,
+            VALIDATION_LAG_GIVE_UP_AFTER
+        ));
+        // Symmetric for the stale-intent path against the lag budget.
+        assert!(missing_input_budget_ok(
+            false,
+            MAX_STALE_INTENT_RETRIES - 1,
+            VALIDATION_LAG_GIVE_UP_AFTER
+        ));
+        assert!(!missing_input_budget_ok(
+            false,
+            MAX_STALE_INTENT_RETRIES,
+            Duration::ZERO
+        ));
     }
 
     #[test]

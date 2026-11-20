@@ -9,7 +9,7 @@ use subbit_index_dto::{
 };
 use subbit_l1_dto::{Constants, Stage};
 
-use crate::cardano;
+use subbit_floe::{ChannelSpec, parse_channel};
 
 /// A single TxO's lineage-relevant fields, plus whatever spent it (if
 /// anything).
@@ -36,8 +36,8 @@ fn chain_point_to_point(p: &ChainPoint) -> Point {
 /// here, same as the README's "violating item... dropped from the
 /// line": it never enters any partition, so it can't start or extend
 /// one.
-fn parse(utxo: &Utxo) -> Option<Parsed> {
-    let parsed = cardano::parse_channel_utxo(utxo).ok()?;
+fn parse(utxo: &Utxo, spec: &ChannelSpec) -> Option<Parsed> {
+    let parsed = parse_channel(utxo, spec).ok()?;
     Some(Parsed {
         txo_ref: OutputReference {
             tx_hash: utxo.txo_ref.hash.into(),
@@ -148,7 +148,7 @@ fn build_lines(items: Vec<Parsed>) -> Vec<Line> {
 }
 
 /// Reconstructs every channel's lineage from an already-fetched batch
-/// of `Utxo`s (live or spent -- see `cardano::search_history`'s own
+/// of `Utxo`s (live or spent -- see `subbit_floe::search_history`'s own
 /// doc) plus the ledger tip observed alongside them. Pure and
 /// synchronous: no I/O, no `floe_client::Backend`, nothing wasm-unsafe
 /// -- this is deliberately the reusable half of `build_channels` below,
@@ -159,11 +159,11 @@ fn build_lines(items: Vec<Parsed>) -> Vec<Line> {
 /// dependency edge from in here) gets the exact same reconstruction
 /// `build_channels` uses natively, without needing a live `Backend` at
 /// all.
-pub fn reconstruct(utxos: Vec<Utxo>, ledger_tip: ChainPoint) -> Channels {
+pub fn reconstruct(utxos: Vec<Utxo>, ledger_tip: ChainPoint, spec: &ChannelSpec) -> Channels {
     let mut by_key: BTreeMap<(Constants, Option<Hash28>), Vec<Parsed>> = BTreeMap::new();
 
     let tip = chain_point_to_point(&ledger_tip);
-    for parsed in utxos.iter().filter_map(parse) {
+    for parsed in utxos.iter().filter_map(|u| parse(u, spec)) {
         by_key
             .entry((parsed.constants.clone(), parsed.stake_hash))
             .or_default()
@@ -191,16 +191,16 @@ pub fn reconstruct(utxos: Vec<Utxo>, ledger_tip: ChainPoint) -> Channels {
 /// than one provider's server can consume the same lineage report.
 ///
 /// Generic over `impl floe_client::Backend`, not tied to `grpc::Client`
-/// -- see `cardano::search`'s own doc on why this crate's read path is
-/// reusable against any transport. (Not reusable from `subbit-console`'s
+/// -- reusable against any transport. (Not reusable from `subbit-console`'s
 /// wasm build specifically, though -- see `reconstruct`'s own doc for
 /// why, and use that instead there.)
 pub async fn build_channels(
     client: &mut impl floe_client::Backend,
+    spec: &ChannelSpec,
 ) -> floe_client::Result<Channels> {
-    let pay_hash = <[u8; 28]>::from(subbit_tx::VALIDATOR.hash);
-    let (utxos, ledger_tip) = cardano::search_history(client, pay_hash, None).await?;
-    Ok(reconstruct(utxos, ledger_tip))
+    let (utxos, ledger_tip) =
+        subbit_floe::search_history(client, spec.validator_hash, None).await?;
+    Ok(reconstruct(utxos, ledger_tip, spec))
 }
 
 #[cfg(test)]

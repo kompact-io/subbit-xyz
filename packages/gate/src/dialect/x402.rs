@@ -9,8 +9,8 @@ use http::StatusCode;
 use subbit_l2_dto::{
     ChannelStatus, Error, MacTtl, Terms,
     dialect::x402::{
-        Payload, Request, Require, SCHEME, SubbitAccept, SubbitExtension, settlement,
-        spec::ResourceInfo,
+        Payload, Request, Require, SCHEME, SubbitAccept, SubbitExtension, error_reason,
+        spec::ResourceInfo, to_settlement_response,
     },
 };
 
@@ -29,6 +29,10 @@ const PAYMENT_RESPONSE_HEADER: &str = "PAYMENT-RESPONSE";
 pub struct X402;
 
 impl Dialect for X402 {
+    fn name(&self) -> &'static str {
+        "x402"
+    }
+
     fn recognizes(&self, headers: &http::HeaderMap) -> bool {
         wire::has_header(headers, PAYMENT_SIGNATURE_HEADER)
     }
@@ -49,12 +53,19 @@ impl Dialect for X402 {
 
         match envelope {
             Some(envelope) if accepted_matches(&envelope.accepted, &quote) => Ok(envelope.payload),
-            _ => Err(wire::invalid_header_wire(PAYMENT_SIGNATURE_HEADER)),
+            // x402 answers every payment failure with a 402: a malformed or stale
+            // envelope gets a fresh challenge (current terms in `accepts`) saying why,
+            // which is also exactly what a client with stale terms needs.
+            _ => Err(required(
+                quote,
+                None,
+                Some(format!("invalid {PAYMENT_SIGNATURE_HEADER} header")),
+            )),
         }
     }
 
     fn challenge(&self, quote: Quote) -> Wire {
-        required(quote, None)
+        required(quote, None, None)
     }
 
     fn spend_ok(
@@ -102,7 +113,11 @@ impl Dialect for X402 {
     /// commitment identifier (nothing was committed).
     fn error(&self, err: Error, quote: Quote, current: Option<ChannelStatus>) -> Wire {
         match (err, current) {
-            (Error::InsufficientFunds, Some(status)) => required(quote, Some(status)),
+            (Error::InsufficientFunds, Some(status)) => required(
+                quote,
+                Some(status),
+                Some(error_reason(&Error::InsufficientFunds)),
+            ),
             (err, current) => settlement_wire(
                 StatusCode::PAYMENT_REQUIRED,
                 String::new(),
@@ -134,7 +149,7 @@ fn accepted_matches(accepted: &SubbitAccept, quote: &Quote) -> bool {
 /// The 402 signal itself: a fresh challenge (`channel_status: None`,
 /// nothing to report on yet), or resent corrective, when a `voucher`/
 /// `deposit`'s cumulative amount didn't match the provider's record.
-fn required(quote: Quote, channel_status: Option<ChannelStatus>) -> Wire {
+fn required(quote: Quote, channel_status: Option<ChannelStatus>, error: Option<String>) -> Wire {
     let accept = SubbitAccept::new(
         quote.terms,
         quote.cost.to_string(),
@@ -151,7 +166,7 @@ fn required(quote: Quote, channel_status: Option<ChannelStatus>) -> Wire {
     };
     let required = Require {
         x402_version: 2,
-        error: None,
+        error,
         resource,
         accepts: vec![accept],
         extensions: None,
@@ -173,7 +188,8 @@ fn settlement_wire(
     terms: &Terms,
     response: subbit_l2_dto::Response,
 ) -> Wire {
-    let settlement_response = settlement(response, transaction, terms.network.to_caip2());
+    let settlement_response =
+        to_settlement_response(response, transaction, terms.network.to_caip2());
     header_wire(status_code, PAYMENT_RESPONSE_HEADER, &settlement_response)
 }
 
@@ -365,7 +381,7 @@ mod tests {
         let body = decode_settlement(&wire);
         assert!(body.success);
         assert!(!body.transaction.is_empty());
-        let extension = subbit_l2_dto::dialect::x402::extension(&body).unwrap();
+        let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(110));
         assert!(extension.mac.is_none());
     }
@@ -381,7 +397,7 @@ mod tests {
         let payload = pop_auth(key, &sk, tag);
         let wire = ctx.handle_spend(&headers_for(&payload), "/resource");
         let body = decode_settlement(&wire);
-        let extension = subbit_l2_dto::dialect::x402::extension(&body).unwrap();
+        let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(90));
         assert!(extension.mac.is_some());
     }
@@ -398,7 +414,13 @@ mod tests {
         mismatched.network = "cardano:mainnet".to_string();
         let payload = pop_auth(key, &sk, tag);
         let wire = ctx.handle_spend(&headers_for_accepted(&payload, mismatched), "/resource");
-        assert_eq!(wire.status, StatusCode::BAD_REQUEST);
+        assert_eq!(wire.status, StatusCode::PAYMENT_REQUIRED);
+        let required = decode_required(&wire);
+        assert_eq!(
+            required.error.as_deref(),
+            Some("invalid PAYMENT-SIGNATURE header")
+        );
+        assert_eq!(required.accepts[0].network, "cardano:preprod");
     }
 
     #[test]
@@ -441,6 +463,10 @@ mod tests {
         assert_eq!(wire.status, StatusCode::PAYMENT_REQUIRED);
         let required = decode_required(&wire);
         assert_eq!(required.accepts[0].amount, "10");
+        assert_eq!(
+            required.error.as_deref(),
+            Some("invalid_batch_settlement_cardano_subbit_insufficient_funds")
+        );
     }
 
     #[test]
@@ -457,7 +483,7 @@ mod tests {
         let payload = pop_auth(key, &sk, tag);
         let wire = ctx.handle_refund(&headers_for(&payload), "/resource");
         let body = decode_settlement(&wire);
-        let extension = subbit_l2_dto::dialect::x402::extension(&body).unwrap();
+        let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(100));
     }
 
@@ -487,7 +513,7 @@ mod tests {
         headers.insert(http::header::CONTENT_LENGTH, "1024".parse().unwrap());
         let wire = ctx.handle_refund(&headers, "/resource");
         let body = decode_settlement(&wire);
-        let extension = subbit_l2_dto::dialect::x402::extension(&body).unwrap();
+        let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(100 - 6));
     }
 
@@ -509,7 +535,7 @@ mod tests {
         headers.insert(subbit_l2_dto::CLAIM_COST_HEADER, "7".parse().unwrap());
         let wire = ctx.handle_refund(&headers, "/resource");
         let body = decode_settlement(&wire);
-        let extension = subbit_l2_dto::dialect::x402::extension(&body).unwrap();
+        let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(100 - 7));
     }
 }

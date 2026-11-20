@@ -28,6 +28,15 @@ pub enum Error {
     Floe(#[from] floe_client::Error),
 }
 
+impl crate::wallet::Classify for Error {
+    fn rejection(&self) -> subbit_floe::Rejection {
+        match self {
+            Error::Floe(e) => subbit_floe::classify(e),
+            Error::NoSigningKey => subbit_floe::Rejection::Other,
+        }
+    }
+}
+
 /// Pure address derivation -- no `Backend`, no key material beyond a
 /// payment credential, so callers that only need "what address does
 /// this key have" (e.g. `subbit-console`'s own wallet tab, previewing
@@ -130,7 +139,7 @@ impl<B: Backend> Wallet for Embedded<B> {
         value: Option<Value<u64>>,
     ) -> Result<Option<BTreeMap<Input, Output>>, Self::Error> {
         let pay_hash = self.pay_hash();
-        let utxos = crate::floe::search_live(&mut self.backend, pay_hash).await?;
+        let utxos = subbit_floe::live_map(&mut self.backend, pay_hash, None).await?;
         let Some(target) = value else {
             return Ok(Some(utxos));
         };

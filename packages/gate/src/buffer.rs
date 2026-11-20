@@ -1,53 +1,35 @@
-//! In-memory write buffer sitting in front of `Db`'s `redb` table.
+//! In-memory write buffer in front of `Db`'s `redb` table.
 //!
-//! `Channel` only ever stores a running total, so only the latest
-//! state per key is ever worth writing. This collapses many requests
-//! for the same `Keytag` into one pending entry; `Db` drains it into a
-//! single `redb` write transaction per flush instead of one per
-//! request.
+//! `Channel` is a running total, so only the latest state per key is
+//! worth writing: many requests for one `Keytag` collapse into one
+//! pending entry, and `Db` drains a whole generation in a single
+//! `redb` transaction.
 //!
-//! `map` is an `RwLock<Arc<DashMap<..>>>`, not a bare `ArcSwap`: a
-//! flush needs to swap in a fresh generation and know, by the time it
-//! starts draining the old one, that no `merge` call is still
-//! concurrently inserting into it -- otherwise that insert can land
-//! after the drain already read the table and vanish when the old
-//! generation is dropped. A plain `ArcSwap` can't give that guarantee
-//! (a `merge` can load the old `Arc` just before the swap and insert
-//! into it just after), so `take` swaps under the *write* lock, which
-//! can't proceed while any `merge`'s read-locked critical section is
-//! still in flight. Readers (`merge`/`get`/`keys`) never contend with
-//! each other, only with the rare flush.
+//! Three pieces of state make that drain safe against concurrent
+//! `merge`s:
 //!
-//! That still isn't the whole story: `take` only hands the drained
-//! generation to `Db`, which then has to actually write it to `redb`
-//! and commit -- real I/O, not instantaneous. Between `take` returning
-//! and that commit landing, a key that was only ever written in the
-//! drained batch is invisible to both `map` (already swapped away)
-//! and `redb` (not committed yet). A concurrent `merge` for that same
-//! key, falling back to `redb` in that window, would read `NotFound`
-//! or a stale pre-update value and silently lose whatever the drained
-//! batch was about to commit. `draining` exists to close exactly that
-//! window: `Db::flush_with` parks the detached generation there for
-//! as long as its commit is in flight (or, on a failed commit,
-//! indefinitely -- see its own doc), and `merge`/`get` check it as a
-//! fallback between `map` and `redb`.
+//! - `map`, the live generation, behind an `RwLock`. `merge` holds the
+//!   read lock across its whole read-modify-insert; `take` swaps in an
+//!   empty generation under the write lock, so it never catches an
+//!   insert mid-flight and the detached generation is final.
+//! - `draining`, the detached generation, served by `merge`/`get` as a
+//!   fallback between `map` and `redb` until its commit lands. Without
+//!   it, a key written only in that generation would be invisible
+//!   everywhere for the duration of the commit.
+//! - `flush`, a mutex held by the `Drained` handle `take` returns. One
+//!   generation is in flight at a time, so `Drained::commit` can only
+//!   ever retire the generation it holds.
 //!
-//! A second `take` arriving before the first flush's commit has landed
-//! -- whether still in flight, or stuck there because that commit
-//! failed outright -- does not get to simply discard it: `take` itself
-//! carries anything still sitting in `draining` forward into the
-//! generation it just took (for any key the newer one doesn't already
-//! have a fresher copy of), before replacing `draining` with that
-//! merged result. A failed commit's data is retried by the very next
-//! flush instead of being silently lost. The only data this buffer
-//! ever truly loses is whatever was still unflushed if the whole
-//! process exits -- the volatile-memory risk buffering something
-//! before committing it always accepts, never a correctness bug on
-//! top of that risk.
+//! A `Drained` dropped without `commit` (a failed write) leaves its
+//! generation in `draining` and restores its `pending` amount; the next
+//! `take` carries those entries into the generation it takes, so the
+//! data is retried, not lost. The only loss this buffer accepts is
+//! unflushed data on process exit.
 
 use std::{
+    ops::Deref,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -57,15 +39,56 @@ use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{Channel, Keytag};
 
+type Generation = Arc<DashMap<Keytag, Channel>>;
+
 pub struct Buffer {
-    map: RwLock<Arc<DashMap<Keytag, Channel>>>,
-    /// The generation `take` most recently detached, for as long as
-    /// its commit to `redb` is still in flight. `None` once `Db` calls
-    /// `mark_drained` after that commit succeeds.
-    draining: RwLock<Option<Arc<DashMap<Keytag, Channel>>>>,
+    map: RwLock<Generation>,
+    /// The generation `take` most recently detached, until its
+    /// `Drained::commit`.
+    draining: RwLock<Option<Generation>>,
+    /// Held by the live `Drained`: one generation in flight at a time.
+    flush: Mutex<()>,
     pending: AtomicU64,
     start: Instant,
     last_flush_millis: AtomicU64,
+}
+
+/// A detached generation, to be written to `redb` and then `commit`ted.
+/// Derefs to the entries. Dropping it without `commit` means the write
+/// failed: the entries stay in `draining` and their `pending` amount is
+/// restored, so the next flush retries them.
+pub struct Drained<'a> {
+    buffer: &'a Buffer,
+    generation: Generation,
+    pending: u64,
+    committed: bool,
+    _flush: MutexGuard<'a, ()>,
+}
+
+impl Deref for Drained<'_> {
+    type Target = DashMap<Keytag, Channel>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.generation
+    }
+}
+
+impl Drained<'_> {
+    /// The generation is in `redb`; stop serving it from `draining`.
+    pub fn commit(mut self) {
+        *self.buffer.draining.write().unwrap() = None;
+        self.committed = true;
+    }
+}
+
+impl Drop for Drained<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.buffer
+                .pending
+                .fetch_add(self.pending, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Buffer {
@@ -73,6 +96,7 @@ impl Buffer {
         Self {
             map: RwLock::new(Arc::new(DashMap::new())),
             draining: RwLock::new(None),
+            flush: Mutex::new(()),
             pending: AtomicU64::new(0),
             start: Instant::now(),
             last_flush_millis: AtomicU64::new(0),
@@ -93,7 +117,7 @@ impl Buffer {
             .and_then(|draining| draining.get(key).map(|g| g.value().clone()))
     }
 
-    /// Every key currently buffered, unflushed, live or mid-commit.
+    /// Every key currently buffered, live or mid-commit.
     pub fn keys(&self) -> Vec<Keytag> {
         let mut keys: Vec<Keytag> = self
             .map
@@ -112,19 +136,13 @@ impl Buffer {
         keys
     }
 
-    /// Read whatever's currently buffered for `key` (`None` if
-    /// nothing has touched it since the last flush and nothing for it
-    /// is still mid-commit, see `get`), hand it to `f`, and store the
-    /// result back into the live generation -- all as one atomic step
-    /// per key. `f` typically falls back to the last committed `redb`
-    /// value when handed `None`; doing that read while still holding
-    /// this lock is what stops two concurrent requests for the *same*
-    /// key from both reading the same stale baseline and losing one of
-    /// their updates, exactly the hazard `DashMap`'s own per-shard
-    /// locking (reached via `entry`) exists to close. The outer
-    /// `RwLock` read-guard is a separate, orthogonal guarantee: it
-    /// only keeps a concurrent flush from swapping this generation out
-    /// from under us mid-insert (see this module's doc comment).
+    /// Hand `f` whatever's buffered for `key` (see `get`) and store its
+    /// result in the live generation, atomically per key. `f` typically
+    /// falls back to `redb` when handed `None`; doing that read while
+    /// the key's `DashMap` shard is still locked (via `entry`) is what
+    /// stops two concurrent requests for the same key from both reading
+    /// the same stale baseline. The outer read guard is orthogonal: it
+    /// keeps `take` from swapping the generation out mid-insert.
     pub fn merge<F, E>(&self, key: &Keytag, f: F) -> Result<(Channel, u64), E>
     where
         F: FnOnce(Option<Channel>) -> Result<(Channel, u64), E>,
@@ -149,15 +167,44 @@ impl Buffer {
                 vacant.insert(channel.clone());
             }
         }
-        // `guard` (the read lock) is released when it drops at the end
-        // of this function, after the insert above -- not explicitly
-        // here, since the entry-level borrows above are tied to its
-        // lifetime and an early `drop` would fight the borrow checker
-        // over exactly when that borrow actually ends.
         if amount > 0 {
             self.pending.fetch_add(amount, Ordering::Relaxed);
         }
         Ok((channel, amount))
+    }
+
+    /// Every buffered `(key, state)`, live over draining. For the
+    /// channel scan only: clones everything.
+    pub fn entries(&self) -> Vec<(Keytag, Channel)> {
+        let mut entries: Vec<(Keytag, Channel)> = self
+            .map
+            .read()
+            .unwrap()
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        if let Some(draining) = self.draining.read().unwrap().as_ref() {
+            for entry in draining.iter() {
+                if !entries.iter().any(|(k, _)| k == entry.key()) {
+                    entries.push((entry.key().clone(), entry.value().clone()));
+                }
+            }
+        }
+        entries
+    }
+
+    // Gauges, read on a metrics scrape.
+
+    pub fn pending(&self) -> u64 {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    pub fn live_len(&self) -> usize {
+        self.map.read().unwrap().len()
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.read().unwrap().is_some()
     }
 
     /// Whether a size- or time-based flush trigger has fired.
@@ -172,66 +219,41 @@ impl Buffer {
         Duration::from_millis(now_millis.saturating_sub(last))
     }
 
-    /// Swap in a fresh, empty generation under the write lock and park
-    /// the detached old one in `draining` so `merge`/`get` keep seeing
-    /// it until `mark_drained` is called. The write lock can't be
-    /// taken while any `merge`/`get`/`keys` call is still holding the
-    /// read lock, so nothing concurrently inserted into the old
-    /// generation can be caught mid-write by the swap -- by the time
-    /// this returns, the old generation is final and safe to iterate.
-    ///
-    /// If a previous generation is still parked in `draining` (an
-    /// earlier flush whose commit never landed -- see `Db::flush_with`'s
-    /// own doc on why a failure leaves it there deliberately), this
-    /// carries its entries forward into the newly-taken generation
-    /// first, for any key the newer generation doesn't already have a
-    /// fresher copy of. Without that, a second `take` would simply
-    /// discard the first flush's still-uncommitted data outright --
-    /// not the volatile-memory-on-a-crash risk this buffer is upfront
-    /// about accepting, but silent data loss during otherwise-normal
-    /// operation, which is never an acceptable trade for the throughput
-    /// this buffer exists to buy. A key present in both always keeps
-    /// the newer generation's value: every live `merge` already reads
-    /// `draining` as its own fallback baseline whenever `map` is
-    /// vacant for that key (see `merge`'s own doc), so anything in the
-    /// newly-taken generation is guaranteed at least as fresh as
-    /// whatever the old one had for the same key. A failed commit's
-    /// data is retried by the very next flush's own write instead of
-    /// being lost -- it only ever stops being carried forward once some
-    /// flush actually commits it and calls `mark_drained`.
-    pub fn take(&self) -> Arc<DashMap<Keytag, Channel>> {
-        // `draining` must be populated *before* the write guard drops:
-        // once it drops, a `merge` can immediately see the fresh empty
-        // live generation. If `draining` weren't set yet at that exact
-        // point, such a `merge` would find a key vacant in both and
-        // wrongly fall through to `redb`, which doesn't have this
-        // generation's data yet either -- the very bug this module's
-        // own doc comment describes `draining` as closing.
-        let mut guard = self.map.write().unwrap();
-        let drained = std::mem::replace(&mut *guard, Arc::new(DashMap::new()));
+    /// Detach the live generation for writing. Blocks while a previous
+    /// `Drained` is alive. Entries an uncommitted predecessor left in
+    /// `draining` are carried into the result wherever it has no copy
+    /// of the key; `merge` already used `draining` as its baseline, so
+    /// anything in the live generation is at least as fresh.
+    pub fn take(&self) -> Drained<'_> {
+        let flush = self.flush.lock().unwrap();
+        let mut map = self.map.write().unwrap();
+        let generation = std::mem::replace(&mut *map, Arc::new(DashMap::new()));
+        // `draining` must be set before `map`'s write guard drops: a
+        // `merge` that sees the empty live generation but no `draining`
+        // would fall through to `redb`, which doesn't have this
+        // generation yet.
         {
-            let mut draining_guard = self.draining.write().unwrap();
-            if let Some(previous) = draining_guard.as_ref() {
+            let mut draining = self.draining.write().unwrap();
+            if let Some(previous) = draining.as_ref() {
                 for entry in previous.iter() {
-                    if !drained.contains_key(entry.key()) {
-                        drained.insert(entry.key().clone(), entry.value().clone());
+                    if !generation.contains_key(entry.key()) {
+                        generation.insert(entry.key().clone(), entry.value().clone());
                     }
                 }
             }
-            *draining_guard = Some(Arc::clone(&drained));
+            *draining = Some(Arc::clone(&generation));
         }
-        drop(guard);
-        self.pending.store(0, Ordering::Relaxed);
+        drop(map);
+        let pending = self.pending.swap(0, Ordering::Relaxed);
         let now_millis = self.start.elapsed().as_millis() as u64;
         self.last_flush_millis.store(now_millis, Ordering::Relaxed);
-        drained
-    }
-
-    /// Call once the generation `take` most recently handed out has
-    /// been durably written to `redb` -- never on failure, since
-    /// `draining` is the only place that data still exists otherwise.
-    pub fn mark_drained(&self) {
-        *self.draining.write().unwrap() = None;
+        Drained {
+            buffer: self,
+            generation,
+            pending,
+            committed: false,
+            _flush: flush,
+        }
     }
 }
 
@@ -261,6 +283,10 @@ mod tests {
         buffer
             .merge::<_, std::convert::Infallible>(key, |_existing| Ok((channel, amount)))
             .unwrap();
+    }
+
+    fn value(generation: &DashMap<Keytag, Channel>, key: &Keytag) -> Option<Channel> {
+        generation.get(key).map(|g| g.clone())
     }
 
     #[test]
@@ -309,63 +335,52 @@ mod tests {
     }
 
     #[test]
-    fn take_drains_and_resets() {
+    fn take_drains_and_commit_retires() {
         let buffer = Buffer::new();
         merge_set(&buffer, &key(1), 50, channel(50));
 
         let drained = buffer.take();
-        assert_eq!(drained.get(&key(1)).map(|g| g.clone()), Some(channel(50)));
-
-        // Still visible via `draining` until the (simulated) commit
-        // finishes -- that's the whole point of that fallback.
+        assert_eq!(value(&drained, &key(1)), Some(channel(50)));
+        // Still visible via `draining` until the commit lands.
         assert_eq!(buffer.get(&key(1)), Some(channel(50)));
         assert!(!buffer.should_flush(0, Duration::from_secs(3600)));
 
-        buffer.mark_drained();
+        drained.commit();
         assert_eq!(buffer.get(&key(1)), None);
     }
 
     #[test]
-    fn a_second_take_carries_forward_a_key_untouched_since_the_first() {
-        // Regression test for the data-loss bug this module's own doc
-        // comment now describes fixing: a failed flush leaves `draining`
-        // populated (never calling `mark_drained`); if a *second* `take`
-        // simply overwrote `draining`, the untouched key from the first
-        // generation would vanish from everywhere -- not in `map` (swapped
-        // away twice), not in the new `draining` (overwritten), and never
-        // committed to `redb` (the first commit failed). `take` must carry
-        // it forward into the new generation instead.
+    fn a_dropped_take_restores_pending() {
         let buffer = Buffer::new();
         merge_set(&buffer, &key(1), 50, channel(50));
-        let first = buffer.take();
-        assert_eq!(first.get(&key(1)).map(|g| g.clone()), Some(channel(50)));
-        // Simulate the first flush's commit failing: never call
-        // `mark_drained`, so `draining` is left holding `first` -- then a
-        // second flush's own write activity (a different key) triggers
-        // another `take` before the first one ever got retried/committed.
+        drop(buffer.take());
+        assert!(buffer.should_flush(49, Duration::from_secs(3600)));
+        assert!(!buffer.should_flush(50, Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_second_take_carries_forward_a_key_untouched_since_the_first() {
+        let buffer = Buffer::new();
+        merge_set(&buffer, &key(1), 50, channel(50));
+        // Dropped without `commit`: the write failed, `draining` keeps it.
+        drop(buffer.take());
         merge_set(&buffer, &key(2), 10, channel(10));
         let second = buffer.take();
 
-        // Key 1 was never touched again -- it must still be present in
-        // the newly-taken generation, carried forward from `draining`.
-        assert_eq!(second.get(&key(1)).map(|g| g.clone()), Some(channel(50)));
-        assert_eq!(second.get(&key(2)).map(|g| g.clone()), Some(channel(10)));
-        // And it must still be visible to readers via the new `draining`.
+        assert_eq!(value(&second, &key(1)), Some(channel(50)));
+        assert_eq!(value(&second, &key(2)), Some(channel(10)));
         assert_eq!(buffer.get(&key(1)), Some(channel(50)));
     }
 
     #[test]
     fn a_second_take_prefers_the_newer_generations_value_on_overlap() {
-        // The flip side of the above: a key touched *again* before the
-        // second `take` must keep its newer value, not the stale one
-        // still sitting in `draining` from the first.
         let buffer = Buffer::new();
         merge_set(&buffer, &key(1), 50, channel(50));
-        let _first = buffer.take(); // commit "fails": draining stays populated.
+        drop(buffer.take());
         merge_set(&buffer, &key(1), 10, channel(60));
         let second = buffer.take();
 
-        assert_eq!(second.get(&key(1)).map(|g| g.clone()), Some(channel(60)));
+        assert_eq!(value(&second, &key(1)), Some(channel(60)));
     }
 
     #[test]
@@ -375,7 +390,7 @@ mod tests {
         let drained = buffer.take();
         merge_set(&buffer, &key(2), 1, channel(1));
 
-        assert!(drained.get(&key(2)).is_none());
+        assert!(value(&drained, &key(2)).is_none());
         assert_eq!(buffer.get(&key(2)), Some(channel(1)));
     }
 
@@ -409,11 +424,6 @@ mod tests {
         );
     }
 
-    // Concurrent merge-vs-flush correctness (a flushed generation must
-    // never silently lose an insert that landed in it) is exercised at
-    // the `Db` level instead, in `db::tests` -- `Buffer` alone has no
-    // persistent fallback to reconcile a post-flush read against, so a
-    // flush legitimately "forgets" a key's prior baseline here, same
-    // as it would for any `Db::get` caller that only ever reads the
-    // buffer and never falls back to `redb`.
+    // Merge-vs-flush against a persistent fallback is covered in
+    // `db::tests`; `Buffer` alone has no `redb` to reconcile against.
 }

@@ -1,11 +1,11 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use http::HeaderMap;
 use subbit_core::Iou;
 use subbit_l2_dto::{ChannelStatus, Commit, Error, KeyTagTtl, MacTtl, PopMacTtl, Request, Terms};
 
 use crate::{
-    Backing, Channel, ChannelSummary, Config, Db, Keytag,
+    Backing, Channel, ChannelSummary, Config, Db, Keytag, Metrics,
     catalog::{self, ResourceInfo},
     channel,
     channel_ops::{apply_backing, apply_index_decision, apply_iou, apply_refund, apply_spend},
@@ -13,6 +13,7 @@ use crate::{
     db,
     dialect::{Dialect, Quote},
     index_output,
+    metrics::{Kind, Verb},
     mutual::{self, MutualError, MutualService},
     now,
     wire::Wire,
@@ -31,12 +32,53 @@ impl From<channel::Error> for Error {
     }
 }
 
+/// The one place a backend failure becomes the wire's opaque `Other`,
+/// so the one place its text is logged.
 impl From<db::Error> for Error {
     fn from(value: db::Error) -> Self {
         match value {
-            db::Error::Backend(_) => Self::Other,
+            db::Error::Backend(e) => {
+                tracing::error!(error = %e, "db backend error");
+                Self::Other
+            }
             db::Error::NotFound => Self::NoChannel,
             db::Error::Channel(error) => error.into(),
+        }
+    }
+}
+
+/// How one spend/refund ended. Drives the span fields, the metrics
+/// slot (`metrics::Kind`), and the response, from one classification.
+pub(crate) enum Outcome {
+    Ok(Wire),
+    /// No configured dialect recognised the headers.
+    Challenge(Wire),
+    /// A dialect recognised its header but could not parse it.
+    Decode(Wire),
+    /// Business-logic refusal: the client's fault.
+    Rejected(Error, Wire),
+    /// `Error::Other`: a backend failure, our fault.
+    Failed(Wire),
+}
+
+impl Outcome {
+    fn wire(&self) -> &Wire {
+        match self {
+            Outcome::Ok(w)
+            | Outcome::Challenge(w)
+            | Outcome::Decode(w)
+            | Outcome::Rejected(_, w)
+            | Outcome::Failed(w) => w,
+        }
+    }
+
+    fn into_wire(self) -> Wire {
+        match self {
+            Outcome::Ok(w)
+            | Outcome::Challenge(w)
+            | Outcome::Decode(w)
+            | Outcome::Rejected(_, w)
+            | Outcome::Failed(w) => w,
         }
     }
 }
@@ -78,6 +120,7 @@ pub struct Ctx {
     public_base_url: Option<String>,
     /// See `Config::finality_depth`'s own doc.
     finality_depth: u64,
+    metrics: Arc<Metrics>,
 }
 
 impl Ctx {
@@ -128,6 +171,25 @@ impl Ctx {
         &self.terms
     }
 
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    /// `GET /metrics` body. See `Metrics::render` for what is cheap and
+    /// what scans.
+    pub fn render_metrics(&self, channel_scan_interval: Duration) -> String {
+        let dialects: Vec<&str> = self.dialects.iter().map(|d| d.name()).collect();
+        self.metrics
+            .render(&self.db, &dialects, channel_scan_interval)
+    }
+
+    /// `GET /health/ready`: O(1), no db access.
+    pub fn ready(&self, max_index_staleness: Duration) -> Result<(), String> {
+        self.metrics
+            .index_applied
+            .check("index applied", max_index_staleness)
+    }
+
     // A plain field-for-field constructor (`from_config` is the real
     // entry point; this exists for tests/benches that need to swap in
     // a custom catalog/terms/dialects) -- no behavior to split out of,
@@ -152,6 +214,7 @@ impl Ctx {
             dialects,
             public_base_url,
             finality_depth,
+            metrics: Arc::new(Metrics::default()),
         }
     }
 
@@ -160,36 +223,52 @@ impl Ctx {
     /// one's "payment required" when none recognize it), decode its
     /// payload, resolve `url`'s cost off the catalog, and apply it.
     /// Everything past header-selection is dialect-agnostic business
-    /// logic; `main.rs` does nothing but call this and translate the
+    /// logic; `app.rs` does nothing but call this and translate the
     /// `Wire` it returns into a real HTTP response.
+    ///
+    /// The span is `debug`: under the default `info` filter it costs
+    /// one atomic load per call. At `debug`, one line per request with
+    /// url, status, outcome and reason.
+    #[tracing::instrument(
+        level = "debug",
+        skip_all,
+        fields(method = "spend", url, status, outcome, reason)
+    )]
     pub fn handle_spend(&self, headers: &HeaderMap, url: &str) -> Wire {
-        // FIXME :: Use instrument??
-        tracing::info!(method = "spend", url = %url, "request in");
-        let wire = self.spend_wire(headers, url);
-        self.log_response("spend", url, &wire);
-        wire
+        let outcome = self.spend_outcome(headers, url);
+        self.finish(Verb::Spend, url, outcome)
     }
 
-    fn spend_wire(&self, headers: &HeaderMap, url: &str) -> Wire {
+    fn spend_outcome(&self, headers: &HeaderMap, url: &str) -> Outcome {
         let Some(dialect) = self.dialect_for(headers) else {
-            tracing::debug!("spend_wire: no dialect recognized headers");
-            return self.fallback_challenge(url);
+            return Outcome::Challenge(self.fallback_challenge(url));
         };
         let quote = self.quote(url);
         let payload = match dialect.decode(headers, quote.clone()) {
             Ok(payload) => payload,
-            Err(wire) => {
-                tracing::debug!(status = wire.status.as_u16(), "spend_wire: decode failed");
-                return wire;
-            }
+            Err(wire) => return Outcome::Decode(wire),
         };
         match self.handle_payload(&payload, quote.cost) {
             Ok((status, mac)) => {
                 let keytag = Self::keytag_of(&payload);
-                dialect.spend_ok(quote, &keytag, status, mac)
+                Outcome::Ok(dialect.spend_ok(quote, &keytag, status, mac))
             }
             Err(err) => self.dialect_error(dialect, err, quote, &payload),
         }
+    }
+
+    /// Record `outcome` on the current span and the metrics, then hand
+    /// back its wire. Shared tail of `handle_spend`/`handle_refund`.
+    fn finish(&self, verb: Verb, url: &str, outcome: Outcome) -> Wire {
+        let kind = Kind::of(&outcome);
+        self.metrics.request(verb, kind);
+        let span = tracing::Span::current();
+        span.record("url", url);
+        span.record("status", outcome.wire().status.as_u16());
+        span.record("outcome", kind.outcome());
+        span.record("reason", kind.reason());
+        tracing::debug!("handled");
+        outcome.into_wire()
     }
 
     /// The HTTP boundary's one entry point for a refund: same dialect
@@ -203,33 +282,41 @@ impl Ctx {
     /// own claim header) is read straight off them, by `Catalog`
     /// itself (`Catalog::actual_cost`), so a future cost model needing
     /// yet another header never has to change this signature.
+    #[tracing::instrument(
+        level = "debug",
+        skip_all,
+        fields(method = "refund", url, status, outcome, reason)
+    )]
     pub fn handle_refund(&self, headers: &HeaderMap, url: &str) -> Wire {
-        // FIXME :: Use instrument??
-        tracing::info!(method = "refund", url = %url, "request in");
-        let wire = self.refund_wire(headers, url);
-        self.log_response("refund", url, &wire);
-        wire
+        let outcome = self.refund_outcome(headers, url);
+        self.finish(Verb::Refund, url, outcome)
     }
 
-    fn refund_wire(&self, headers: &HeaderMap, url: &str) -> Wire {
+    fn refund_outcome(&self, headers: &HeaderMap, url: &str) -> Outcome {
         let Some(dialect) = self.dialect_for(headers) else {
-            return self.fallback_challenge(url);
+            return Outcome::Challenge(self.fallback_challenge(url));
         };
         let quote = self.quote(url);
         let payload = match dialect.decode(headers, quote.clone()) {
             Ok(payload) => payload,
-            Err(wire) => return wire,
+            Err(wire) => return Outcome::Decode(wire),
         };
         let amount = self.refund_amount(url, headers);
         let keytag = Self::keytag_of(&payload);
         match self.refund(&keytag, amount) {
-            Ok(status) => dialect.refund_ok(quote, &keytag, status),
+            Ok(status) => Outcome::Ok(dialect.refund_ok(quote, &keytag, status)),
             Err(err) => self.dialect_error(dialect, err, quote, &payload),
         }
     }
 
     fn dialect_for(&self, headers: &HeaderMap) -> Option<&Arc<dyn Dialect>> {
-        self.dialects.iter().find(|d| d.recognizes(headers))
+        let (i, dialect) = self
+            .dialects
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.recognizes(headers))?;
+        self.metrics.dialect(i);
+        Some(dialect)
     }
 
     fn fallback_challenge(&self, url: &str) -> Wire {
@@ -254,12 +341,21 @@ impl Ctx {
         err: Error,
         quote: Quote<'_>,
         payload: &Request,
-    ) -> Wire {
+    ) -> Outcome {
         let current = (!matches!(err, Error::NoChannel | Error::Inactive | Error::Other))
             .then(|| self.status(&Self::keytag_of(payload)).ok())
             .flatten();
-        tracing::debug!(?err, current_amount = ?current.as_ref().map(|s| s.iou.amount()), "dialect error");
-        dialect.error(err, quote, current)
+        if let Some(current) = &current {
+            tracing::debug!(
+                current_amount = current.iou.amount(),
+                "corrective status attached"
+            );
+        }
+        let wire = dialect.error(err, quote, current);
+        match err {
+            Error::Other => Outcome::Failed(wire),
+            err => Outcome::Rejected(err, wire),
+        }
     }
 
     /// `url`'s catalog/terms data, bundled once for a `Dialect` to
@@ -282,14 +378,6 @@ impl Ctx {
         match &self.public_base_url {
             Some(base) => format!("{}{url}", base.trim_end_matches('/')),
             None => url.to_string(),
-        }
-    }
-
-    fn log_response(&self, method: &str, url: &str, wire: &Wire) {
-        if wire.status.is_success() {
-            tracing::info!(method, url, status = wire.status.as_u16(), "response given");
-        } else {
-            tracing::warn!(method, url, status = wire.status.as_u16(), "response given");
         }
     }
 
@@ -464,7 +552,7 @@ impl Ctx {
             tip_height = output.tip.height,
             channels_in_output = output.channels.len(),
             finality_depth = self.finality_depth,
-            "apply_output: lineage report received"
+            "lineage report received"
         );
         let filter = index_output::ProviderFilter {
             provider: self.terms.provider,
@@ -480,24 +568,25 @@ impl Ctx {
         }
         let decisions =
             index_output::choose_backings(&output, &filter, self.finality_depth, &cumulative_owed);
-        // Diagnostic only (see `plan-canary-l2-oldiou-backoff.md`'s `NoChannel`-flapping
-        // investigation): log every backing *transition*, keyed by whether it changed and
-        // which direction, so a live run's trace shows exactly when/why a channel drops out.
-        for (keytag, decision) in &decisions {
-            let previous = self
-                .db
-                .get(keytag)
-                .ok()
-                .flatten()
-                .and_then(|c| c.backing().cloned());
-            if previous.as_ref() != decision.backing.as_ref() {
-                tracing::debug!(
-                    ?keytag,
-                    tip_height = output.tip.height,
-                    previous_backing = ?previous,
-                    new_backing = ?decision.backing,
-                    "apply_output: backing changed"
-                );
+        // Diagnostic: log every backing transition. Costs a db read per
+        // decision, so only when someone is listening.
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            for (keytag, decision) in &decisions {
+                let previous = self
+                    .db
+                    .get(keytag)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.backing().cloned());
+                if previous.as_ref() != decision.backing.as_ref() {
+                    tracing::debug!(
+                        ?keytag,
+                        tip_height = output.tip.height,
+                        previous_backing = ?previous,
+                        new_backing = ?decision.backing,
+                        "backing changed"
+                    );
+                }
             }
         }
         self.db.upsert_batch(
@@ -506,6 +595,7 @@ impl Ctx {
                 .into_iter()
                 .map(|(k, d)| (k, apply_index_decision(d.backing, d.safe_to_settle))),
         )?;
+        self.metrics.index_applied();
         Ok(())
     }
 
@@ -539,15 +629,18 @@ impl Ctx {
             if !subbit_core::crypto::verify_iou(&key, &tag, &iou) {
                 return Err(Error::InvalidIou);
             }
-            self.db
+            let (_, delta) = self
+                .db
                 .update_exposed(keytag, apply_iou(iou))
                 .map_err(Error::from)?;
+            self.metrics.iou(delta);
         }
 
-        let channel = self
+        let (channel, _) = self
             .db
             .update_exposed(keytag, apply_spend(cost))
             .map_err(Error::from)?;
+        self.metrics.spent(cost);
         Self::channel_status(&channel)
     }
 
@@ -560,6 +653,7 @@ impl Ctx {
             self.db
                 .update(keytag, apply_refund(cost))
                 .map_err(Error::from)?;
+            self.metrics.refunded(cost);
         }
         Self::channel_status(&self.get(keytag)?)
     }

@@ -11,9 +11,18 @@ use std::collections::BTreeSet;
 
 use cardano_sdk::Hash;
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Whitelist {
     hashes: BTreeSet<Hash<28>>,
+}
+
+/// Seeded with this build's own validator.
+impl Default for Whitelist {
+    fn default() -> Self {
+        Self {
+            hashes: BTreeSet::from([subbit_tx::VALIDATOR.hash]),
+        }
+    }
 }
 
 impl Whitelist {
@@ -36,7 +45,9 @@ mod tests {
 
     #[test]
     fn add_remove_roundtrip() {
-        let mut whitelist = Whitelist::default();
+        let mut whitelist = Whitelist {
+            hashes: BTreeSet::new(),
+        };
         let hash = Hash::<28>::from([7u8; 28]);
         assert!(whitelist.hashes().is_empty());
 

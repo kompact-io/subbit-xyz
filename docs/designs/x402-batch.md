@@ -172,27 +172,26 @@ this `(iou_key, tag)`:
 - the channel itself currently backs at least `confirmation_depth` blocks of finality
   (`CoreError::NoChannel`/`Inactive` otherwise).
 
-### 6.1 Error code mapping
+### 6.1 Error codes and statuses
 
-`CoreError` is Subbit's own vocabulary. Mapped onto x402's §9 `errorReason` codes, reusing a
-generic code wherever one genuinely fits and following the EVM batch-settlement binding's own
-precedent (`invalid_batch_settlement_evm_cumulative_amount_mismatch`) of a scheme-specific code
-where none does:
+`CoreError` is Subbit's own vocabulary and each variant has its own scheme-specific code,
+`invalid_batch_settlement_cardano_subbit_<variant>`, the variant name in snake case
+(`old_iou`, `rate_limited`, ...), nothing else, so a code is predictable. Mapping several variants onto
+x402's generic codes (`invalid_payload`, `insufficient_funds`, `unexpected_verify_error`) would
+lose exactly the distinctions our client acts on, and a generic x402 client acts on none of
+them differently, so nothing is gained. The mapping is lossless and round-trips
+(`X402Error`).
 
-| `CoreError`                                                  | `errorReason`                                                              |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------- |
-| `Unspendable`                                                | `insufficient_funds`                                                       |
-| `OldIou`                                                     | `invalid_batch_settlement_cardano_cumulative_amount_mismatch`              |
-| `NoChannel`, `NoIou`, `OldAuth`, `InvalidAuth`, `InvalidIou` | `invalid_payload`                                                          |
-| `Inactive`                                                   | `invalid_batch_settlement_cardano_channel_inactive`                        |
-| `MutualNotSupported`                                         | `invalid_batch_settlement_cardano_mutual_unsupported`                      |
-| `RateLimited`                                                | not an x402 error at all — surface as plain HTTP 429, outside the envelope |
-| `Other`                                                      | `unexpected_verify_error`                                                  |
+Every payment failure is a **402**, never a 429/4xx/5xx, including `RateLimited`:
 
-`NoChannel`/`NoIou`/`OldAuth`/`InvalidAuth`/`InvalidIou` collapse to one generic code because the
-distinctions between them (no backing UTxO vs. no IOU yet vs. a bad signature) aren't ones a
-generic x402 client acts on differently; a human-readable `invalidMessage` carries the detail
-instead, per §9's own guidance not to key behavior off message text.
+- A rejection of a recognized payment is a 402 with `PAYMENT-RESPONSE` (`success: false`,
+  `errorReason`), or, for `InsufficientFunds`, a corrective 402 `PAYMENT-REQUIRED` whose `error`
+  carries the same code and whose `accepts[].extra` carries the channel status.
+- A malformed or stale `PAYMENT-SIGNATURE` is a fresh 402 challenge (current terms in `accepts`)
+  with a human-readable `error`.
+
+Vanilla differs deliberately: its failure status names the cause (`subbit_l2_dto::dialect::vanilla::http_status`,
+e.g. `RateLimited` is 429, `OldIou` 409), and its CBOR body stays the source of truth.
 
 ## 7. Storage behavior
 

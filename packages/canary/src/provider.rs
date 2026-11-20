@@ -50,12 +50,17 @@ impl Config {
     /// The `lineage-index` config for a running gate at `base_url`.
     pub fn index(&self, base_url: &str) -> anyhow::Result<subbit_index::Config> {
         Ok(subbit_index::Config {
-            cardano: subbit_index::cardano::Config {
+            cardano: subbit_index::Cardano {
                 endpoint: self.floe_endpoint.clone(),
+                validator_hash: subbit_core::Hash28::from(<[u8; 28]>::from(
+                    subbit_tx::VALIDATOR.hash,
+                )),
+                min_ada_buffer: subbit_tx::MIN_ADA_BUFFER,
             },
             gate: format!("{base_url}/v1/a/index").parse()?,
             // Short poll so the scenario doesn't sit idle waiting on it.
             poll_interval_secs: 5,
+            telemetry: None,
         })
     }
 
@@ -83,6 +88,7 @@ impl Config {
             panic_settle_ms: 3_600_000,
             build_config: Default::default(),
             wait_interval_secs: 10,
+            telemetry: None,
         })
     }
 }
@@ -122,5 +128,12 @@ impl Provider {
 
     pub fn base_url(&self) -> String {
         self.gate.base_url()
+    }
+
+    /// `subbit-gate`'s own private `/metrics` endpoint (Prometheus-style request
+    /// outcome/reason counters -- `packages/gate/src/metrics.rs`), not the
+    /// request-serving `base_url`.
+    pub fn metrics_url(&self) -> String {
+        self.gate.metrics_url()
     }
 }

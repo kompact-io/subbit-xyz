@@ -12,12 +12,21 @@ pub(crate) struct Process {
     _child: Child,
     _dir: tempfile::TempDir,
     addr: SocketAddr,
+    metrics_addr: SocketAddr,
 }
 
 impl Process {
     pub(crate) async fn spawn(mut config: subbit_gate::Config) -> anyhow::Result<Self> {
         let addr = free_local_addr()?;
         let addr_arg = addr.to_string();
+        // Reserved the same way as `addr` -- bind to find a free port, then let
+        // the spawned gate rebind it (per `MetricsConfig::listen`'s own doc:
+        // private, not meant to be reached publicly, loopback here is correct).
+        let metrics_addr = free_local_addr()?;
+        config.metrics = Some(subbit_gate::config::MetricsConfig {
+            listen: metrics_addr.to_string(),
+            channel_scan_interval: Duration::from_secs(30),
+        });
         // Created ahead of spawn_with_config so db_path can point inside it too.
         let dir = tempfile::tempdir()?;
         config.db.db_path = dir.path().join("db.redb").to_string_lossy().into_owned();
@@ -34,11 +43,16 @@ impl Process {
             _child: child,
             _dir: dir,
             addr,
+            metrics_addr,
         })
     }
 
     pub(crate) fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub(crate) fn metrics_url(&self) -> String {
+        format!("http://{}/metrics", self.metrics_addr)
     }
 }
 

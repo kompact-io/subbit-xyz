@@ -20,11 +20,11 @@ use subbit_l2_dto::ChannelStatus;
 use subbit_l2_dto::Error as CoreError;
 use subbit_l2_dto::dialect::x402::{
     KnownExtra, Payload, Request, Require, Response, SCHEME, SubbitAccept, SubbitExtra, core_error,
-    extension,
+    from_settlement_response,
 };
 
 use crate::Stamp;
-use crate::stamp::ResponseError;
+use crate::stamp::{ReplyError, ResponseError};
 
 /// What to do about a `PAYMENT-REQUIRED` challenge naming terms to
 /// pay under next -- same shape as `catalog::MissPolicy`: a plain
@@ -137,34 +137,20 @@ fn decode<T: serde::de::DeserializeOwned>(base64_json: &[u8]) -> Result<T, Error
     serde_json::from_slice(&bytes).map_err(|_| Error::Decode)
 }
 
+/// A `PAYMENT-RESPONSE` body is a settlement response: read it back into
+/// Subbit's neutral `Response` and apply it exactly as vanilla does.
 fn apply_settlement(stamp: &mut Stamp, resp: Response) -> Result<(), Error> {
-    let success = resp.success;
-    let error_reason = resp.error_reason.clone();
-    let ext = extension(&resp);
-    if success {
-        let status = ext.clone().and_then(|e| e.channel).ok_or(Error::Decode)?;
-        let mac = ext.and_then(|e| e.mac);
-        return Ok(stamp.apply_status(status, mac)?);
+    Ok(stamp.apply_reply(from_settlement_response(&resp))?)
+}
+
+impl From<ReplyError> for Error {
+    fn from(e: ReplyError) -> Self {
+        match e {
+            ReplyError::Decode => Error::Decode,
+            ReplyError::Protocol(err) => Error::Protocol(err),
+            ReplyError::Core(e) => Error::Core(e),
+        }
     }
-    // A failure can still carry a real status (e.g. exceeded
-    // capacity): commit it before surfacing the error, so the next
-    // request can size a correct top-up off it.
-    if let Some(status) = ext.and_then(|e| e.channel) {
-        stamp.apply_status(status, None)?;
-    }
-    // `error_reason` rides the wire as this binding's own x402
-    // vocabulary (`subbit_l2_dto::dialect::x402::error`); `core_error`
-    // translates it back to `CoreError` so this matches exactly the
-    // same way `vanilla::apply` does, on the real typed value rather
-    // than a dialect-specific string.
-    let err = error_reason
-        .as_deref()
-        .map(core_error)
-        .unwrap_or(CoreError::Other);
-    if err == CoreError::InvalidAuth {
-        stamp.clear_mac();
-    }
-    Err(Error::Protocol(err))
 }
 
 fn apply_required(
@@ -186,11 +172,11 @@ fn apply_required(
     if let Some(status) = accept.as_ref().and_then(channel_status) {
         stamp.apply_status(status, None)?;
     }
-    // `required.error` is free text today (gate always leaves it
-    // unset -- see its own doc), not necessarily this binding's
-    // vocabulary; `core_error` still gives a best-effort classification
-    // (falling back to `Other`) rather than this module keeping its
-    // own separate "payment required" string.
+    // `required.error` is the same x402 `errorReason` vocabulary a
+    // `PAYMENT-RESPONSE` carries (gate sets it on a corrective challenge,
+    // e.g. `invalid_batch_settlement_cardano_subbit_insufficient_funds`), so it decodes through `core_error` exactly
+    // as `apply_settlement` does. Absent (a first-contact challenge) or
+    // unrecognized falls back to `Other`.
     let err = required
         .error
         .as_deref()
@@ -211,7 +197,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use subbit_core::{Duration, Hash28, Instant, Tag};
     use subbit_l2_dto::ChannelStatus;
-    use subbit_l2_dto::dialect::x402::{SubbitAccept, settlement};
+    use subbit_l2_dto::dialect::x402::{SubbitAccept, to_settlement_response};
 
     use super::*;
     use crate::Id;
@@ -290,7 +276,7 @@ mod tests {
     fn response_applies_a_successful_status_and_mac() {
         let mut stamp = stamp();
         let mut accepted = None;
-        let body = encode(&settlement(
+        let body = encode(&to_settlement_response(
             subbit_l2_dto::Response {
                 success: true,
                 error: None,
@@ -322,7 +308,7 @@ mod tests {
             },
             sig: subbit_core::MacSig::from([0u8; 20]),
         };
-        let ok_body = encode(&settlement(
+        let ok_body = encode(&to_settlement_response(
             subbit_l2_dto::Response {
                 success: true,
                 error: None,
@@ -344,7 +330,7 @@ mod tests {
         .unwrap();
         assert!(matches!(stamp.auth(), subbit_l2_dto::PopMacTtl::Mac(_)));
 
-        let failure_body = encode(&settlement(
+        let failure_body = encode(&to_settlement_response(
             subbit_l2_dto::Response {
                 success: false,
                 error: Some(subbit_l2_dto::Error::InvalidAuth),
@@ -370,7 +356,7 @@ mod tests {
     fn response_surfaces_a_failure_with_no_status_as_protocol_error() {
         let mut stamp = stamp();
         let mut accepted = None;
-        let body = encode(&settlement(
+        let body = encode(&to_settlement_response(
             subbit_l2_dto::Response {
                 success: false,
                 error: Some(subbit_l2_dto::Error::InvalidIou),
@@ -394,7 +380,7 @@ mod tests {
     fn response_still_commits_the_status_carried_by_a_capacity_failure() {
         let mut stamp = stamp();
         let mut accepted = None;
-        let body = encode(&settlement(
+        let body = encode(&to_settlement_response(
             subbit_l2_dto::Response {
                 success: false,
                 error: Some(subbit_l2_dto::Error::InsufficientFunds),
@@ -433,13 +419,38 @@ mod tests {
         let body = encode(&required);
         let err =
             response(&mut stamp, &mut accepted, &accept_always, None, Some(&body)).unwrap_err();
-        // "cumulative mismatch" isn't this binding's own wire
-        // vocabulary (gate never actually sets `Require.error` today
-        // -- see `core_error`'s own doc), so it falls back to `Other`
-        // rather than misclassifying as something specific.
+        // "cumulative mismatch" isn't this binding's own wire vocabulary,
+        // so it falls back to `Other` rather than misclassifying.
         assert!(matches!(err, Error::Protocol(CoreError::Other)));
         assert_eq!(stamp.committed(), Some(7_000));
         assert!(accepted.is_some());
+    }
+
+    #[test]
+    fn response_decodes_a_typed_error_off_a_required_header() {
+        let mut stamp = stamp();
+        let mut accepted = None;
+        let required = Require {
+            x402_version: 2,
+            error: Some(subbit_l2_dto::dialect::x402::error_reason(
+                &CoreError::InsufficientFunds,
+            )),
+            resource: subbit_l2_dto::dialect::x402::spec::ResourceInfo {
+                url: "https://example.com/resource".to_string(),
+                description: None,
+                mime_type: None,
+                service_name: None,
+                tags: None,
+                icon_url: None,
+            },
+            accepts: vec![subbit_accept(Some(status_for(&stamp, 7_000, Some(3_000))))],
+            extensions: None,
+        };
+        let body = encode(&required);
+        let err =
+            response(&mut stamp, &mut accepted, &accept_always, None, Some(&body)).unwrap_err();
+        assert!(matches!(err, Error::Protocol(CoreError::InsufficientFunds)));
+        assert_eq!(stamp.committed(), Some(7_000));
     }
 
     #[test]

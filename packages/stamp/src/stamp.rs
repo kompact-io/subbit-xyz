@@ -12,6 +12,24 @@ pub enum ResponseError {
     BadSignature,
 }
 
+/// Why a [`Stamp::apply_reply`] did not succeed. Each dialect's own `Error`
+/// converts from it.
+#[derive(Debug)]
+pub enum ReplyError {
+    /// A success that carried no channel status.
+    Decode,
+    /// The server rejected the request with this cause.
+    Protocol(subbit_l2_dto::Error),
+    /// A status in the reply failed verification.
+    Core(ResponseError),
+}
+
+impl From<ResponseError> for ReplyError {
+    fn from(e: ResponseError) -> Self {
+        Self::Core(e)
+    }
+}
+
 /// Behaviour of stamp output
 #[derive(Default)]
 enum Mode {
@@ -190,6 +208,32 @@ impl Stamp {
             Mode::ById => self.by_id_request(cost),
             Mode::Standard => self.standard_request(cost),
         }
+    }
+
+    /// The one place a server's reply changes this stamp, whichever dialect
+    /// carried it: dialects only decode their wire into a neutral
+    /// `Response`, then call this.
+    ///
+    /// A success must carry the channel's status. A failure may too (gate
+    /// attaches one whenever there is a real, backed channel behind the
+    /// error): it is adopted the same way, so the next attempt is sized off
+    /// the server's truth instead of repeating a stale amount.
+    /// `apply_status` verifies the iou's signature and only ever moves
+    /// `committed` forward. `InvalidAuth` also drops the cached mac.
+    pub(crate) fn apply_reply(&mut self, reply: subbit_l2_dto::Response) -> Result<(), ReplyError> {
+        let subbit_l2_dto::Status { channel, mac } = reply.status;
+        if reply.success {
+            let status = channel.ok_or(ReplyError::Decode)?;
+            return Ok(self.apply_status(status, mac)?);
+        }
+        let err = reply.error.unwrap_or(subbit_l2_dto::Error::Other);
+        if err == subbit_l2_dto::Error::InvalidAuth {
+            self.clear_mac();
+        }
+        if let Some(status) = channel {
+            self.apply_status(status, mac)?;
+        }
+        Err(ReplyError::Protocol(err))
     }
 
     pub(crate) fn apply_status(

@@ -32,6 +32,11 @@ use crate::{Consumers, Error, IouKeys};
 pub struct SigningKeyHex(#[serde(with = "hex::serde")] [u8; 32]);
 
 impl SigningKeyHex {
+    /// From entropy the host supplied -- the engine never draws its own.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self(seed)
+    }
+
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
     }
@@ -170,16 +175,9 @@ impl Keyring {
         Ok(())
     }
 
-    /// Mints a fresh ed25519 keypair from OS randomness (`rand::rng()`,
-    /// wasm32-backed by `getrandom`'s `wasm_js` feature -- see
-    /// plan-subbit-console.md's open item on this needing a real
-    /// build+run smoke test, not just `cargo check`), flagged for the
-    /// `consumer`/`iou_key` roles given, and stores it under `label`.
-    /// Returns the new key so callers can offer it for Stamp export
-    /// immediately. Same cross-container checks as `insert` -- a fresh
-    /// key can't collide with another *signing* key by construction,
-    /// but its derived identity can still collide with an independently
-    /// added `consumers`/`iou_keys` entry.
+    /// Test-only: a distinct deterministic key per call. Production keys
+    /// come from host entropy via `Ctx::keyring_generate`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -190,26 +188,20 @@ impl Keyring {
         consumers: &Consumers,
         iou_keys: &IouKeys,
     ) -> Result<SigningKeyHex, Error> {
-        if self.entries.contains_key(&label) {
-            return Err(Error::LabelTaken(label));
-        }
-        let sk = SigningKey::generate(&mut rand::rng());
-        let key = SigningKeyHex(sk.to_bytes());
-        if is_consumer && consumers.contains(&key.consumer_hash()) {
-            return Err(Error::KeyTaken(label));
-        }
-        if is_iou && iou_keys.contains(&key.verifying_key()) {
-            return Err(Error::KeyTaken(label));
-        }
-        self.entries.insert(
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static N: AtomicU8 = AtomicU8::new(1);
+        let mut seed = [0u8; 32];
+        seed[0] = N.fetch_add(1, Ordering::Relaxed);
+        let key = SigningKeyHex::from_seed(seed);
+        self.insert(
             label,
-            Entry {
-                key: key.clone(),
-                is_consumer,
-                is_iou,
-                is_provider,
-            },
-        );
+            key.clone(),
+            is_consumer,
+            is_iou,
+            is_provider,
+            consumers,
+            iou_keys,
+        )?;
         Ok(key)
     }
 

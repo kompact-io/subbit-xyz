@@ -5,6 +5,8 @@
 //! Pulled out once both benches had copy-pasted the same `Server`
 //! verbatim and started drifting out of sync with each other.
 
+#![allow(dead_code)] // each bench includes this module and uses a different subset
+
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},

@@ -6,7 +6,7 @@
 //! Just `discover_history`, reusing `subbit_index::cardano::
 //! search_history` per whitelisted validator (plan section K), not a
 //! port. No separate live-only fetch: every live-only need (the
-//! basket's own live-txo cache, `basketBuild`'s reference-script
+//! queue's own live-txo cache, `queueBuild`'s reference-script
 //! lookup) is a strict subset of what `discover_history` already
 //! returns -- `Utxo::spent_by == None` picks out exactly the live ones
 //! (see `subbit_index::cardano::search_history`'s own doc: "unlike
@@ -22,13 +22,22 @@ use cardano_sdk::Hash;
 use floe_client::Backend;
 use floe_dto_http::query::{ChainPoint, Utxo};
 
+/// Where the queue's reference script came from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum ReferenceSource {
+    /// A provider's published one (preferred), by label.
+    Provider(String),
+    /// One a wallet of ours holds on-chain.
+    SelfHosted,
+}
+
 /// Every TxO (live or spent) at any whitelisted validator's payment
 /// credential (any stake credential), far back as Floe's retention
 /// goes -- feeds the lineage view (`subbit_index::lineage::
 /// reconstruct`'s own input) directly, and (filtered to `spent_by ==
 /// None`) every live-only need too. Ledger tip is merged by taking the
 /// tallest height across validators. A Floe-side error for one
-/// validator doesn't abort the rest, matching `Basket::
+/// validator doesn't abort the rest, matching `Queue::
 /// from_floe_utxos`'s own permissive construction.
 pub async fn discover_history(
     backend: &mut impl Backend,
@@ -39,7 +48,7 @@ pub async fn discover_history(
     for validator in validators {
         let pay_hash: [u8; 28] = (*validator).into();
         let (validator_items, validator_tip) =
-            subbit_index::cardano::search_history(backend, pay_hash, None).await?;
+            subbit_floe::search_history(backend, pay_hash, None).await?;
         items.extend(validator_items);
         if validator_tip.height > tip.height {
             tip = validator_tip;

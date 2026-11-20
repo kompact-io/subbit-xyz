@@ -104,7 +104,7 @@ impl<P: MissPolicy + 'static> Middleware for Stamp<P> {
             .map_err(|e| MwError::Middleware(e.into()))?;
         {
             let mut stamp = self.stamp.lock().unwrap();
-            if let Err(e) = vanilla::response_bytes(&mut stamp, &bytes) {
+            if let Err(e) = vanilla::response_failure(&mut stamp, status.as_u16(), &bytes) {
                 return Err(MwError::Middleware(e.into()));
             }
         }

@@ -47,6 +47,53 @@ pub struct Config {
     /// top-up. At providers' discretion.
     #[n(6)]
     pub finality_depth: u64,
+
+    /// Private `/metrics` listener. Absent, nothing is served and no
+    /// channel scan ever runs. Bind it to loopback or a cluster-
+    /// internal interface; it is not meant to be reachable publicly.
+    #[n(7)]
+    #[serde(default)]
+    pub metrics: Option<MetricsConfig>,
+
+    /// Public `/health/*` thresholds.
+    #[n(8)]
+    #[serde(default)]
+    pub health: HealthConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+pub struct MetricsConfig {
+    /// Address for the metrics listener, e.g. `127.0.0.1:9822`.
+    #[n(0)]
+    pub listen: String,
+    /// Minimum time between full channel scans (the one expensive
+    /// gauge). A scrape inside the interval reuses the last result.
+    #[n(1)]
+    #[serde(default = "MetricsConfig::default_channel_scan_interval")]
+    pub channel_scan_interval: std::time::Duration,
+}
+
+impl MetricsConfig {
+    fn default_channel_scan_interval() -> std::time::Duration {
+        std::time::Duration::from_secs(30)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Encode, Decode)]
+pub struct HealthConfig {
+    /// `/health/ready` fails once the last applied lineage report is
+    /// older than this. A gate that has not heard from its index cannot
+    /// back new channels.
+    #[n(0)]
+    pub max_index_staleness: std::time::Duration,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            max_index_staleness: std::time::Duration::from_secs(300),
+        }
+    }
 }
 
 /// Which wire dialects this server answers. Both on by default; either
@@ -106,6 +153,8 @@ impl Default for Config {
             },
             public_base_url: None,
             finality_depth: 10,
+            metrics: None,
+            health: HealthConfig::default(),
         }
     }
 }

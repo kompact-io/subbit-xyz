@@ -48,7 +48,8 @@ pub fn provider_seed(l2_seed: &[u8; 32]) -> [u8; 32] {
     derive_seed(l2_seed, "provider")
 }
 
-/// Consumer `i`'s identity, derived from `l2_seed`.
+/// Consumer `i`'s identity. `i` is a run-wide index that is never reused, so every
+/// channel gets a fresh seed (and so a fresh `iou_key`).
 pub fn consumer_seed(l2_seed: &[u8; 32], i: usize) -> [u8; 32] {
     derive_seed(l2_seed, &format!("consumer-{i}"))
 }

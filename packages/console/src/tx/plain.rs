@@ -9,9 +9,15 @@ use cardano_sdk::{
     transaction::state::ReadyForSigning,
 };
 use subbit_tx::{NetworkParameters, VALIDATOR};
-use subbit_wallet::{LandingPolicy, Wallet, wait_for_spent_with};
+#[cfg(test)]
+use subbit_wallet::Policy;
+use subbit_wallet::{Mule, Resolution, Wallet};
 
 use crate::Error;
+
+/// Lovelace kept on top of a plain tx's outputs when choosing inputs: its fee plus a change
+/// output above minUTxO.
+const PLAIN_FEE_MARGIN: u64 = 5_000_000;
 
 /// Reference-script outputs can't be spent as ordinary fuel -- same
 /// filter `cardano-wallet`'s own `txs::scriptless` applied.
@@ -52,7 +58,7 @@ async fn build_sign_submit_with<W: Wallet>(
                 .ok()
         },
     )
-    .map_err(|e| Error::Basket(e.to_string()))?;
+    .map_err(|e| Error::Queue(e.to_string()))?;
 
     let (vkey, sig) = wallet
         .sign_tx(&tx)
@@ -79,7 +85,18 @@ async fn build_sign_submit<W: Wallet>(
         .await
         .map_err(|e| Error::Wallet(e.to_string()))?
         .ok_or_else(|| Error::Wallet("wallet reported no coverable utxos".to_string()))?;
-    let sender_utxos = scriptless(&utxos);
+    // Only the inputs the outputs need, not the whole wallet: spending every utxo here would
+    // consolidate it into one change output, so a following back-to-back batch (see
+    // `submit::drain`, which can't see an in-flight tx's unconfirmed change) would find no
+    // fuel left.
+    let need = outputs.iter().map(|o| o.value().lovelace()).sum::<u64>() + PLAIN_FEE_MARGIN;
+    let scriptless = scriptless(&utxos);
+    let picked = subbit_tx::fuel::select(&scriptless, &cardano_sdk::Value::new(need))
+        .map_err(|e| Error::Queue(e.to_string()))?;
+    let sender_utxos: BTreeMap<Input, Output> = picked
+        .into_iter()
+        .filter_map(|i| scriptless.get(&i).map(|o| (i, o.clone())))
+        .collect();
     build_sign_submit_with(wallet, network, &sender_utxos, change_address, outputs).await
 }
 
@@ -103,16 +120,18 @@ const MIN_SWEEP_OUTPUT: u64 = 1_500_000;
 /// `ChangeStrategy::as_last_output(target)` -- an explicit `Output` alongside that change
 /// strategy would split the sweep into two outputs at the same address, and whichever one
 /// absorbed the fee's own slack would land under minUTxO on its own regardless of which
-/// address it went to. `landing` controls how long each batch is waited for -- cleanup
-/// callers can opt into a more patient policy than the shared default.
-/// Returns the number of sweep transactions it took.
-pub async fn sweep<W: Wallet>(
-    wallet: &mut W,
+/// address it went to. How long each batch is waited for is the `Mule`'s own `Policy`.
+/// `margin` lovelace (minus the tx's own fee) is left behind at `wallet`'s own change
+/// address rather than swept to `target` -- `target` gets an explicit `balance - margin`
+/// output instead of absorbing the whole chunk via `ChangeStrategy`, and the wallet's own
+/// change address absorbs the fee out of what's left behind. Returns the number of sweep
+/// transactions it took.
+pub async fn sweep<W: Wallet, B: floe_client::Backend>(
+    wallet: &mut Mule<W, B>,
     network: &str,
     target: cardano_sdk::Address<kind::Any>,
     max_inputs_per_tx: usize,
     margin: u64,
-    landing: LandingPolicy,
 ) -> Result<usize, Error> {
     let mut batches = 0usize;
     loop {
@@ -135,12 +154,21 @@ pub async fn sweep<W: Wallet>(
             break;
         }
 
-        let hash =
-            build_sign_submit_with(wallet, network, &chunk, target.clone(), Vec::new()).await?;
-        let spent = chunk.keys().cloned().collect();
-        wait_for_spent_with(wallet, hash, &spent, crate::sleep::sleep, landing)
+        let own_change_address = wallet
+            .change_address()
             .await
             .map_err(|e| Error::Wallet(e.to_string()))?;
+        let swept = Output::new(target.clone(), cardano_sdk::Value::new(balance - margin));
+        let hash = build_sign_submit_with(wallet, network, &chunk, own_change_address, vec![swept])
+            .await?;
+        match wallet.await_resolved(&[hash]).await.as_slice() {
+            [(_, Resolution::Landed)] => {}
+            other => {
+                return Err(Error::Wallet(format!(
+                    "sweep tx {hash} did not land: {other:?}"
+                )));
+            }
+        }
         batches += 1;
     }
     Ok(batches)
@@ -210,7 +238,7 @@ pub async fn teardown_reference_script<W: Wallet>(
                 .ok()
         },
     )
-    .map_err(|e| Error::Basket(e.to_string()))?;
+    .map_err(|e| Error::Queue(e.to_string()))?;
 
     let (vkey, sig) = wallet
         .sign_tx(&tx)
@@ -226,7 +254,7 @@ pub async fn teardown_reference_script<W: Wallet>(
 /// A one-off plain payment from `wallet`'s own address to `address` --
 /// e.g. seeding a separately-derived wallet (a spawned `subbit-claim`
 /// process's own fee wallet) without routing it through a `Ctx`/
-/// `Keyring`/basket at all.
+/// `Keyring`/queue at all.
 pub async fn send_payment<W: Wallet>(
     wallet: &mut W,
     network: &str,
@@ -237,11 +265,28 @@ pub async fn send_payment<W: Wallet>(
     build_sign_submit(wallet, network, vec![output]).await
 }
 
+/// One plain tx paying each of `payments` (address, lovelace) from `wallet` -- e.g. fanning
+/// a consolidated wallet back out into many UTxOs, so a batched `Open` split across
+/// several sub-txs has distinct spendable inputs for each one.
+pub async fn send_payments<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+    payments: Vec<(cardano_sdk::Address<kind::Any>, u64)>,
+) -> Result<Hash<32>, Error> {
+    let outputs = payments
+        .into_iter()
+        .map(|(address, lovelace)| Output::new(address, cardano_sdk::Value::new(lovelace)))
+        .collect();
+    build_sign_submit(wallet, network, outputs).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use cardano_sdk::{Credential, NetworkId, SigningKey};
+    use std::sync::{Arc, Mutex};
+
+    use cardano_sdk::{Credential, NetworkId, SigningKey, Value};
     use floe_dto_http::health::{HealthResponse, MetricsResponse};
     use floe_dto_http::query::{
         ChainPoint, ReadDataRequest, ReadDataResponse, ReadTxRequest, ReadTxResponse,
@@ -428,6 +473,142 @@ mod tests {
             .await
             .expect("tearing down the one held reference-script utxo should succeed");
         assert_eq!(hash.to_string().len(), 64);
+    }
+
+    /// A `Wallet` double for `sweep` tests: starts with `utxos` at its own `own_address`, and
+    /// once `submit` is called the chain moves on (inputs spent, the tx's change output at
+    /// `own_address` created), recorded in `spent`, so the `Mule` sees it land. Captures every
+    /// submitted transaction so a test can inspect its outputs.
+    struct SweepWallet {
+        own_address: cardano_sdk::Address<kind::Any>,
+        signing_key: SigningKey,
+        utxos: BTreeMap<Input, Output>,
+        submitted: Arc<Mutex<Vec<Transaction<ReadyForSigning>>>>,
+        spent: subbit_wallet::testing::Spent,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct SweepError(String);
+
+    impl subbit_wallet::Classify for SweepError {
+        fn rejection(&self) -> subbit_floe::Rejection {
+            subbit_floe::Rejection::Other
+        }
+    }
+
+    impl Wallet for SweepWallet {
+        type Error = SweepError;
+
+        fn network_id(&self) -> impl Future<Output = Result<NetworkId, Self::Error>> {
+            std::future::ready(Ok(NetworkId::from(cardano_sdk::Network::Preprod)))
+        }
+
+        fn change_address(
+            &self,
+        ) -> impl Future<Output = Result<cardano_sdk::Address<kind::Any>, Self::Error>> {
+            std::future::ready(Ok(self.own_address.clone()))
+        }
+
+        fn utxos(
+            &mut self,
+            _value: Option<Value<u64>>,
+        ) -> impl Future<Output = Result<Option<BTreeMap<Input, Output>>, Self::Error>> {
+            std::future::ready(Ok(Some(self.utxos.clone())))
+        }
+
+        fn sign_tx(
+            &self,
+            tx: &Transaction<ReadyForSigning>,
+        ) -> impl Future<
+            Output = Result<(cardano_sdk::VerificationKey, cardano_sdk::Signature), Self::Error>,
+        > {
+            let verification_key = self.signing_key.to_verification_key();
+            let sig = self.signing_key.sign(tx.id());
+            std::future::ready(Ok((verification_key, sig)))
+        }
+
+        fn submit(
+            &mut self,
+            tx: &Transaction<ReadyForSigning>,
+        ) -> impl Future<Output = Result<Hash<32>, Self::Error>> {
+            self.submitted.lock().unwrap().push(tx.clone());
+            self.spent.spend_all(tx.inputs(), tx.id());
+            // The chain moves on: inputs spent, change output (at our own address) created.
+            self.utxos = tx
+                .outputs()
+                .enumerate()
+                .filter(|(_, o)| o.address() == &self.own_address)
+                .map(|(ix, o)| (Input::new(tx.id(), ix as u64), o))
+                .collect();
+            std::future::ready(Ok(Hash::from([0u8; 32])))
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_leaves_margin_behind_instead_of_draining_the_wallet() {
+        let signing_key = SigningKey::from([1u8; 32]);
+        let credential = Credential::from_key(Hash::<28>::new(signing_key.to_verification_key()));
+        let own_address: cardano_sdk::Address<kind::Any> =
+            cardano_sdk::Address::new(NetworkId::from(cardano_sdk::Network::Preprod), credential)
+                .into();
+        let other_credential = Credential::from_key(Hash::<28>::from([9u8; 28]));
+        let target: cardano_sdk::Address<kind::Any> = cardano_sdk::Address::new(
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            other_credential,
+        )
+        .into();
+
+        let utxo_input = Input::new(Hash::from([7u8; 32]), 0);
+        let utxo_output = Output::new(own_address.clone(), Value::new(50_000_000));
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let spent = subbit_wallet::testing::Spent::default();
+        let wallet = SweepWallet {
+            own_address: own_address.clone(),
+            signing_key,
+            utxos: BTreeMap::from([(utxo_input, utxo_output)]),
+            submitted: submitted.clone(),
+            spent: spent.clone(),
+        };
+
+        let margin = 5_000_000;
+        let mut wallet = Mule::new(
+            wallet,
+            spent,
+            Policy::DEFAULT,
+            subbit_wallet::Clock::manual(),
+        );
+        let batches = sweep(&mut wallet, "preprod", target.clone(), 10, margin)
+            .await
+            .expect("sweeping one plain utxo above margin should succeed");
+        assert_eq!(batches, 1);
+
+        let txs = submitted.lock().unwrap();
+        assert_eq!(txs.len(), 1);
+        let tx = &txs[0];
+        let outputs: Vec<Output> = tx.outputs().collect();
+
+        let to_target: u64 = outputs
+            .iter()
+            .filter(|o| o.address() == &target)
+            .map(|o| o.value().lovelace())
+            .sum();
+        let left_behind: u64 = outputs
+            .iter()
+            .filter(|o| o.address() == &own_address)
+            .map(|o| o.value().lovelace())
+            .sum();
+
+        assert_eq!(
+            to_target,
+            50_000_000 - margin,
+            "target should receive exactly balance - margin, not the whole balance"
+        );
+        assert!(
+            left_behind > 0,
+            "the wallet should keep roughly `margin` behind at its own address instead of \
+             sweeping everything to `target`"
+        );
     }
 
     #[tokio::test]

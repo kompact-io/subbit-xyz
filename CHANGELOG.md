@@ -9,6 +9,10 @@ All notable changes to this project will be documented here. Format based on
 ### Added
 
 - A rust stack
+- `subbit-console`: a command line and a browser UI over one engine. Queue
+  opens and actions, submit, provider terms, asset classes (symbol + decimals),
+  user-chosen tags, typed amounts (`5 ₳`), provider mode (Sub/Settle/Claim),
+  send and sweep. `--json` on every command; browser end-to-end tests.
 
 ### Changed
 

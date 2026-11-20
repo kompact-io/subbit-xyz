@@ -4,8 +4,9 @@ use subbit_core::{Hash28, Iou};
 use subbit_l1_dto::{Asset, Constants, Datum, Stage};
 
 use crate::{
-    MIN_ADA_BUFFER, VALIDATOR, Variables, iou,
+    Bounds, MIN_ADA_BUFFER, VALIDATOR, Variables, iou,
     step::{self, Want, Will, WillCont, WillEol},
+    variables,
 };
 
 /// Data obtained from parsing a channel
@@ -202,7 +203,26 @@ impl Channel {
         Box::new((self, err.into()))
     }
 
-    pub fn try_will(self, want: Want) -> Result<Will, Failed> {
+    /// `bounds` is the single window the resulting tx would be valid in --
+    /// only `Close`/`Elapse` ever look at it (see `Will::needs_upper`/`needs_lower`).
+    /// Neither `Want` carries its own time any more: a `Close`'s `upper`
+    /// (and the `elapse_at` it commits the channel to) and an `Elapse`'s
+    /// `lower` are always *this* `bounds`, verbatim -- there's exactly one
+    /// validity interval per tx, so there's nothing else they could be.
+    ///
+    /// Called with no real `bounds` yet (`propose_ref`/`evict_invalid`,
+    /// staging/cheaply re-checking a want before a `bounds` is even in the
+    /// picture), a `Close`/`Elapse` whose stage otherwise matches comes back
+    /// `Err(step::Error::Bound)` rather than a resolved `Will` -- callers in
+    /// that position treat `Bound` as "not yet decidable", never as
+    /// "invalid". Only `pick_at`, with the caller's real `bounds`, resolves
+    /// these for real: a `Close` always succeeds once an `upper` is given (it
+    /// has no feasibility of its own to fail); an `Elapse` still may not --
+    /// `Variables::elapse` rejects a `lower` that hasn't passed the
+    /// channel's own `elapse_at`. Either way, a `bounds` missing the side a
+    /// picked want needed means that want was never eligible to pick in the
+    /// first place.
+    pub fn try_will(self, want: Want, bounds: &Bounds) -> Result<Will, Failed> {
         match want {
             Want::Add { amount } => self
                 .try_step(|c| Ok((c.variables.add(amount)?, ())))
@@ -215,9 +235,20 @@ impl Channel {
                     .map(|(channel, gain)| Will::cont(channel, WillCont::sub(iou, gain)))
             }
 
-            Want::Close { upper } => self
-                .try_step(|c| Ok((c.variables.close(&upper, c.constants.close_period())?, ())))
-                .map(|(channel, ())| Will::cont(channel, WillCont::close(upper))),
+            Want::Close => {
+                let Some(upper) = bounds.upper else {
+                    return if self.variables.stage().is_opened() {
+                        Err(self.fail(step::Error::Bound {
+                            reason: "Close needs an upper bound",
+                        }))
+                    } else {
+                        let err = variables::Error::pair(self.variables.stage().label(), "Close");
+                        Err(self.fail(err))
+                    };
+                };
+                self.try_step(|c| Ok((c.variables.close(&upper, c.constants.close_period())?, ())))
+                    .map(|(channel, ())| Will::cont(channel, WillCont::close()))
+            }
 
             Want::Settle { iou } => {
                 self.try_verify(&iou)
@@ -226,11 +257,21 @@ impl Channel {
                     .map(|(channel, gain)| Will::cont(channel, WillCont::settle(iou, gain)))
             }
 
-            Want::Elapse { lower } => {
+            Want::Elapse => {
+                let Some(lower) = bounds.lower else {
+                    return if matches!(self.variables.stage(), Stage::Closed { .. }) {
+                        Err(self.fail(step::Error::Bound {
+                            reason: "Elapse needs a lower bound",
+                        }))
+                    } else {
+                        let err = variables::Error::pair(self.variables.stage().label(), "Elapse");
+                        Err(self.fail(err))
+                    };
+                };
                 self.variables
                     .elapse(&lower)
                     .map_err(|err| self.fail(err))?;
-                Ok(Will::eol(WillEol::elapse(lower)))
+                Ok(Will::eol(WillEol::elapse()))
             }
 
             Want::End => {

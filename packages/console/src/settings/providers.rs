@@ -40,6 +40,37 @@ impl ProviderEntry {
     }
 }
 
+/// The few `Terms` fields console itself acts on, for a provider with no
+/// discovery endpoint; the rest take this build's defaults.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ManualTerms {
+    pub provider: Hash28,
+    #[serde(default = "lovelace")]
+    pub asset: subbit_l1_dto::Asset,
+    pub close_period_secs: u64,
+    pub confirmation_depth: u32,
+}
+
+fn lovelace() -> subbit_l1_dto::Asset {
+    subbit_l1_dto::Asset::Lovelace
+}
+
+impl ManualTerms {
+    pub(crate) fn into_terms(self, network: subbit_l2_dto::Network) -> Terms {
+        Terms {
+            network,
+            script: Hash28::from(<[u8; 28]>::from(subbit_tx::VALIDATOR.hash)),
+            asset: self.asset,
+            provider: self.provider,
+            close_period: subbit_core::Duration::from_secs(self.close_period_secs),
+            confirmation_depth: self.confirmation_depth,
+            min_iou_amount: 0,
+            catalog: subbit_l2_dto::Catalog { resources: vec![] },
+            reference_script: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Providers {
     entries: BTreeMap<String, ProviderEntry>,

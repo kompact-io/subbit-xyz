@@ -43,6 +43,9 @@ pub struct Quote<'a> {
 /// and when none do, the first *configured* dialect speaks for the
 /// fallback "payment required" response.
 pub trait Dialect: Send + Sync {
+    /// Label for logs and metrics.
+    fn name(&self) -> &'static str;
+
     /// Does `headers` carry this dialect's own marker at all? Decides
     /// which dialect gets to `decode` a given request, not whether
     /// that decode will actually succeed.
@@ -81,12 +84,12 @@ pub trait Dialect: Send + Sync {
     /// `keytag` reasoning as `spend_ok`.
     fn refund_ok(&self, quote: Quote, keytag: &Keytag, status: ChannelStatus) -> Wire;
 
-    /// Any other outcome but success. `current` is the channel's
-    /// standing right now, when `Ctx` could find one, only ever
-    /// present alongside `Error::InsufficientFunds`, so a dialect that
-    /// can rebuild a `challenge`-shaped response around it (x402's
-    /// corrective 402) does; a dialect with no such shape (vanilla)
-    /// ignores `quote` and `current` both, and just reports the bare
-    /// error.
+    /// Any other outcome but success. `current` is the channel's standing
+    /// right now, when `Ctx` could find one (any error but `NoChannel`,
+    /// `Inactive`, `Other`); every dialect reports it so the client can
+    /// resync. How is the dialect's own call: vanilla puts it in the failure
+    /// envelope under a status naming the cause, x402 answers 402 always,
+    /// as a corrective `PAYMENT-REQUIRED` for `InsufficientFunds` and a
+    /// `PAYMENT-RESPONSE` otherwise.
     fn error(&self, err: Error, quote: Quote, current: Option<ChannelStatus>) -> Wire;
 }

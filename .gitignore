@@ -21,8 +21,17 @@ target/
 
 # wasm-pack output
 examples/echo/www/pkg/
-packages/console/www/pkg/
+packages/app/pkg/
+packages/app/dist/
+packages/app/node_modules/
 
 # Envs
 .env
 .env.*
+
+# Local run configs and output: contain real or key-like values, never commit
+canary-*.toml
+canary-*-metrics.jsonl
+echo-proxy-config.toml
+.echo-stack-run/
+subbit-console.json

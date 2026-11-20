@@ -33,10 +33,24 @@ use super::fsm::{self, Event, Fsm};
 use super::paced::{AmountCutoff, Paced};
 use super::persona;
 
+/// Run-wide agent knobs, the same for every seat (unlike `persona::Behavior`, which
+/// is sampled per seat). Defaults are `config::Config`'s own.
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    /// See `paced::Paced::with_reject_backoff`.
+    pub reject_backoff: std::time::Duration,
+    /// Consecutive counted failures (see `fsm::classify`'s table) before this agent
+    /// gives up with `StopReason::TooManyFailures`. At the default 5s backoff, 60 is
+    /// ~5 minutes of unbroken self-correcting-in-theory rejections: well past any
+    /// pre-`Open` indexing lag seen live, but still a bounded wedge.
+    pub failure_cap: u32,
+}
+
 /// Everything this seat's `Agent` is fetched/built from, when it has one at all.
 pub struct Config {
     pub provider_base_url: String,
     pub behavior: persona::Behavior,
+    pub tuning: Tuning,
 }
 
 pub(super) struct Agent {
@@ -51,10 +65,13 @@ pub(super) struct Agent {
 /// rather than making the caller stitch it together from several narrower getters.
 /// `dialect` is deliberately not here: it's fixed at `init` and never changes, so it
 /// belongs with the rest of this seat's fixed `Settings`, not a per-call status read.
+#[allow(dead_code)] // `phase`/`funds_total` are read by tests only
 pub struct Status {
     pub phase: fsm::Phase,
+    pub stop_reason: Option<fsm::StopReason>,
     pub funds_total: u64,
     pub ious_total: u64,
+    pub events_total: u64,
     pub spent: u64,
     pub committed: Option<u64>,
     pub committed_iou: Option<subbit_core::Iou>,
@@ -73,6 +90,7 @@ impl Agent {
         let Config {
             provider_base_url,
             behavior,
+            tuning,
         } = config;
         let stamp = AnyStamp::init(&seed, &tag, behavior.dialect, provider_base_url).await?;
 
@@ -81,7 +99,9 @@ impl Agent {
             behavior.level,
             behavior.pace,
             u32::MAX,
-        );
+        )
+        .with_reject_backoff(tuning.reject_backoff)
+        .with_failure_cap(tuning.failure_cap);
         if let Some(cutoff) = behavior.amount_cutoff {
             fsm = fsm.with_amount_cutoff(AmountCutoff::Absolute(cutoff));
         }
@@ -111,8 +131,14 @@ impl Agent {
                 async move {
                     match agent.stamp.spend(level).await {
                         Ok(amount) => Event::Accepted(amount),
-                        Err(SpendError::Protocol(core)) => Event::from(core),
-                        Err(SpendError::Other) => Event::Other,
+                        Err(SpendError::Protocol(core)) => {
+                            tracing::debug!(?core, "spend rejected");
+                            Event::from(core)
+                        }
+                        Err(SpendError::Other) => {
+                            tracing::debug!("spend failed without a classifiable answer");
+                            Event::Transport
+                        }
                     }
                 }
             },
@@ -129,8 +155,10 @@ impl Agent {
         let s = *self.status.lock().unwrap();
         Status {
             phase: s.phase,
+            stop_reason: s.stop_reason,
             funds_total: s.funds_total,
             ious_total: s.ious_total,
+            events_total: s.events_total,
             spent: self.stamp.cache().spent(),
             committed: self.stamp.committed(),
             committed_iou: self.stamp.committed_iou(),

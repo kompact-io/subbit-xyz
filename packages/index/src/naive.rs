@@ -5,14 +5,11 @@ use floe_dto_http::query::Utxo;
 use serde::{Deserialize, Serialize};
 use subbit_core::{Duration, Hash28};
 use subbit_l1_dto::{Asset, Constants, Stage};
-use subbit_tx::{Channel, Variables};
 use tracing::warn;
 use url::Url;
 
-use crate::{
-    cardano,
-    wire::{Backing, Keytag, Row},
-};
+use crate::wire::{Backing, Keytag, Row};
+use subbit_floe::{ParsedChannel, parse_channel};
 
 /// Config for `naive` mode: poll on an interval, and
 /// report every channel matching (provider, asset), with a close_period
@@ -25,7 +22,7 @@ use crate::{
 /// consumer's own delegation choice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    pub cardano: cardano::Config,
+    pub cardano: crate::Cardano,
     pub endpoint: Url,
     pub provider: Hash28,
     pub asset: Asset,
@@ -90,25 +87,25 @@ pub(crate) fn is_backing(their: &Constants, my: &Config) -> bool {
 /// lowest subbed. `false` sorts before `true`, so `(amount == 0, subbed)`
 /// puts nonzero-amount channels first, ascending on subbed within that.
 /// Anything not Opened (Closed, Settled) isn't a candidate.
-fn opened_sort_key(v: &Variables) -> Option<(bool, u64)> {
-    match v.stage() {
-        Stage::Opened { subbed } => Some((v.amount() == 0, *subbed)),
+fn opened_sort_key(v: &ParsedChannel) -> Option<(bool, u64)> {
+    match &v.stage {
+        Stage::Opened { subbed } => Some((v.amount == 0, *subbed)),
         _ => None,
     }
 }
 
 /// Groups `channels` matching `cfg` by keytag.
 fn group_matching(
-    channels: impl IntoIterator<Item = Channel>,
+    channels: impl IntoIterator<Item = ParsedChannel>,
     cfg: &Config,
-) -> BTreeMap<Keytag, Vec<Variables>> {
-    let mut groups: BTreeMap<Keytag, Vec<Variables>> = BTreeMap::new();
+) -> BTreeMap<Keytag, Vec<ParsedChannel>> {
+    let mut groups: BTreeMap<Keytag, Vec<ParsedChannel>> = BTreeMap::new();
     for channel in channels {
-        if is_backing(channel.constants(), cfg) {
+        if is_backing(&channel.constants, cfg) {
             groups
-                .entry(keytag_of(channel.constants()))
+                .entry(keytag_of(&channel.constants))
                 .or_default()
-                .push(channel.variables().to_owned());
+                .push(channel);
         }
     }
     groups
@@ -116,13 +113,13 @@ fn group_matching(
 
 /// Picks the best Opened candidate for a keytag, if any. `None` means the
 /// keytag has no Opened channel (Closed or Settled), i.e. a closed Row.
-fn select_backing(vars: &[Variables]) -> Option<Backing> {
+fn select_backing(vars: &[ParsedChannel]) -> Option<Backing> {
     vars.iter()
         .filter_map(|v| opened_sort_key(v).map(|key| (key, v)))
         .min_by_key(|(key, _)| *key)
-        .map(|(_, v)| match v.stage() {
+        .map(|(_, v)| match &v.stage {
             Stage::Opened { subbed } => Backing {
-                amount: v.amount(),
+                amount: v.amount,
                 subbed: *subbed,
             },
             _ => unreachable!("opened_sort_key only returns Some for Opened"),
@@ -133,7 +130,10 @@ fn select_backing(vars: &[Variables]) -> Option<Backing> {
 /// `cfg`. Multiple channels can share a keytag (no on-chain uniqueness
 /// enforced, though rare in practice); see `select_backing` for how
 /// ties resolve.
-pub fn rows_from_channels(channels: impl IntoIterator<Item = Channel>, cfg: &Config) -> Vec<Row> {
+pub fn rows_from_channels(
+    channels: impl IntoIterator<Item = ParsedChannel>,
+    cfg: &Config,
+) -> Vec<Row> {
     group_matching(channels, cfg)
         .into_iter()
         .map(|(keytag, vars)| {
@@ -152,7 +152,7 @@ pub fn rows_from_channels(channels: impl IntoIterator<Item = Channel>, cfg: &Con
 pub fn rows_from_utxos(utxos: &[Utxo], cfg: &Config) -> Vec<Row> {
     let channels = utxos
         .iter()
-        .filter_map(|utxo| match cardano::channel_from_utxo(utxo) {
+        .filter_map(|utxo| match parse_channel(utxo, &cfg.cardano.spec()) {
             Ok(channel) => Some(channel),
             Err(e) => {
                 warn!(error = %e, "skipping utxo: not a valid channel");
