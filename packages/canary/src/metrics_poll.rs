@@ -43,7 +43,7 @@ pub fn spawn(metrics_url: String, interval: Duration, path: PathBuf) {
     });
 }
 
-async fn scrape(
+pub(crate) async fn scrape(
     client: &reqwest::Client,
     url: &str,
 ) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {

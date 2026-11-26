@@ -162,10 +162,14 @@ telemetry crate below both is fine.
 
 Public, on the main listener, no auth, no payment, no secrets, O(1).
 
-| Route               | 200 when                             | Body                               |
-| ------------------- | ------------------------------------ | ---------------------------------- |
-| `GET /health/live`  | the process is serving               | `ok`                               |
-| `GET /health/ready` | live, and the service can do its job | `ok` or a one-line reason with 503 |
+| Route               | 200 when                             | Body (JSON)                                                      |
+| ------------------- | ------------------------------------ | ---------------------------------------------------------------- |
+| `GET /health/live`  | the process is serving               | `{"status":"ok","build":..}`                                     |
+| `GET /health/ready` | live, and the service can do its job | the same, or `{"status":"unready","reason":..,"build":..}` (503) |
+
+`build` is the same `<version> (<git hash>)` line the executable prints for
+`--version`, so a deployed service says which build it is without a shell on
+its host.
 
 Readiness per service:
 

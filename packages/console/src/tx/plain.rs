@@ -309,7 +309,7 @@ mod tests {
         async fn search_utxos(
             &mut self,
             _: SearchUtxosRequest,
-        ) -> floe_client::Result<SearchUtxosResponse> {
+        ) -> floe_client::Result<SearchUtxosResponse, floe_client::search_utxos::Error> {
             Ok(self.utxos.clone())
         }
         async fn read_data(
@@ -324,7 +324,10 @@ mod tests {
         ) -> floe_client::Result<Option<ReadTxResponse>> {
             unimplemented!()
         }
-        async fn submit_tx(&mut self, _: Vec<u8>) -> floe_client::Result<SubmitTxResponse> {
+        async fn submit_tx(
+            &mut self,
+            _: Vec<u8>,
+        ) -> floe_client::Result<SubmitTxResponse, floe_client::submit_tx::Error> {
             Ok(SubmitTxResponse { r#ref: vec![] })
         }
         async fn get_health(&mut self) -> floe_client::Result<HealthResponse> {
@@ -493,7 +496,7 @@ mod tests {
 
     impl subbit_wallet::Classify for SweepError {
         fn rejection(&self) -> subbit_floe::Rejection {
-            subbit_floe::Rejection::Other
+            subbit_floe::Rejection::Refused
         }
     }
 

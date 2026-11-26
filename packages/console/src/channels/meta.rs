@@ -5,10 +5,36 @@
 //! persisted with no other plumbing.
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredExtras")]
 pub struct Extras {
-    /// Show the tag as text rather than hex.
+    /// This channel's own choice of how to show its tag, overriding the
+    /// global `config::Display::tags_as_text`: `Some(true)` text, `Some(false)`
+    /// hex, `None` follow the global default. `Ctx::channel_set_tag_unicode`
+    /// clears it when a flip lands back on the global value, so only
+    /// channels that really differ keep a record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_as_text: Option<bool>,
+}
+
+/// `Extras` as stored, old and new. Before the global default existed the
+/// flag was `is_tag_unicode: bool`, written only when `true` (an all-default
+/// record is dropped); that `true` is an override to text, and its absence
+/// means "follow the global default" -- which, the default being hex, shows
+/// the same as before.
+#[derive(serde::Deserialize)]
+struct StoredExtras {
     #[serde(default)]
-    pub is_tag_unicode: bool,
+    tag_as_text: Option<bool>,
+    #[serde(default)]
+    is_tag_unicode: bool,
+}
+
+impl From<StoredExtras> for Extras {
+    fn from(s: StoredExtras) -> Self {
+        Self {
+            tag_as_text: s.tag_as_text.or(s.is_tag_unicode.then_some(true)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -61,10 +87,29 @@ mod tests {
                 meta: Extras::default()
             }
         );
-        m.update("k", |e| e.is_tag_unicode = true);
-        assert!(m.get("k").meta.is_tag_unicode);
-        assert!(!m.get("other").meta.is_tag_unicode);
-        m.update("k", |e| e.is_tag_unicode = false);
+        m.update("k", |e| e.tag_as_text = Some(false));
+        assert_eq!(m.get("k").meta.tag_as_text, Some(false));
+        assert_eq!(m.get("other").meta.tag_as_text, None);
+        m.update("k", |e| e.tag_as_text = None);
         assert!(m.entries.is_empty());
+    }
+
+    #[test]
+    fn old_is_tag_unicode_true_migrates_to_a_text_override() {
+        let old = r#"{"entries":[{"channel":"a","meta":{"is_tag_unicode":true}},{"channel":"b","meta":{"is_tag_unicode":false}},{"channel":"c","meta":{}}]}"#;
+        let m: ChannelMetas = serde_json::from_str(old).unwrap();
+        assert_eq!(m.get("a").meta.tag_as_text, Some(true));
+        assert_eq!(m.get("b").meta.tag_as_text, None);
+        assert_eq!(m.get("c").meta.tag_as_text, None);
+        // Written back in the new shape only, and it round-trips.
+        let json = serde_json::to_string(&m.get("a").meta).unwrap();
+        assert_eq!(json, r#"{"tag_as_text":true}"#);
+        assert_eq!(
+            serde_json::to_string(&Extras::default()).unwrap(),
+            "{}",
+            "nothing to say, nothing written"
+        );
+        let hex: Extras = serde_json::from_str(r#"{"tag_as_text":false}"#).unwrap();
+        assert_eq!(hex.tag_as_text, Some(false));
     }
 }

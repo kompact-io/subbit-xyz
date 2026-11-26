@@ -152,6 +152,16 @@ impl Stamp {
         }
     }
 
+    /// Hands back the cost charged to `spent` for a request the server answered with a
+    /// failure. Assumes one request in flight per stamp. `committed` is left alone, because the IOU that went
+    /// out may have reached the server, so the next one must still be newer than it: with
+    /// an unchanged cost, `committed + 1`.
+    pub(crate) fn uncharge(&mut self) {
+        if let Some(cost) = self.cache.take_charged() {
+            self.cache.set_spent(self.spent().saturating_sub(cost));
+        }
+    }
+
     /// Mints an `Iou` covering `cost` on top of what's already spent,
     /// committing/spending it eagerly (see `apply_status`'s own doc
     /// comment on why that's safe).
@@ -175,6 +185,7 @@ impl Stamp {
         let iou = self.id.iou(amount);
         self.cache.set_committed(amount);
         self.cache.set_spent(required);
+        self.cache.set_charged(Some(cost));
         Commit::Iou(iou)
     }
 
@@ -189,6 +200,7 @@ impl Stamp {
     /// New iou not required
     pub fn auth_only_request(&mut self, cost: u64) -> Request {
         self.cache.set_spent(self.spent() + cost);
+        self.cache.set_charged(Some(cost));
         Request::ByPopMac {
             auth: self.auth(),
             commit: None,
@@ -223,9 +235,13 @@ impl Stamp {
     pub(crate) fn apply_reply(&mut self, reply: subbit_l2_dto::Response) -> Result<(), ReplyError> {
         let subbit_l2_dto::Status { channel, mac } = reply.status;
         if reply.success {
+            // Served: the charge stands.
+            self.cache.take_charged();
             let status = channel.ok_or(ReplyError::Decode)?;
             return Ok(self.apply_status(status, mac)?);
         }
+        // Not served: hand the charge back before any status resyncs `spent` outright.
+        self.uncharge();
         let err = reply.error.unwrap_or(subbit_l2_dto::Error::Other);
         if err == subbit_l2_dto::Error::InvalidAuth {
             self.clear_mac();
@@ -251,7 +267,9 @@ impl Stamp {
             self.cache.set_committed(amount);
         }
         if let Some(spendable) = status.spendable {
-            self.cache.set_spenable(spendable);
+            // The server's own `spent`: the IOU it holds, less what it says is spendable.
+            // Not our `committed`, which runs ahead by any IOU the server has not accepted.
+            self.cache.set_spent(amount.saturating_sub(spendable));
         }
         if let Some(mac) = mac {
             self.cache.set_mac(mac);
@@ -407,5 +425,98 @@ mod tests {
         assert!(matches!(stamp.auth(), PopMacTtl::Mac(_)));
         stamp.clear_mac();
         assert!(matches!(stamp.auth(), PopMacTtl::Pop(_)));
+    }
+
+    fn failure(
+        error: subbit_l2_dto::Error,
+        channel: Option<ChannelStatus>,
+    ) -> subbit_l2_dto::Response {
+        subbit_l2_dto::Response {
+            success: false,
+            error: Some(error),
+            status: subbit_l2_dto::Status { channel, mac: None },
+        }
+    }
+
+    /// A rejected request's IOU went out, so `committed` stands; the request was not
+    /// served, so `spent` does not. With the cost unchanged, the next IOU is only newer
+    /// by the one lovelace it takes to be newer, not by another full cost.
+    #[test]
+    fn a_rejected_request_is_committed_but_not_spent() {
+        let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
+        stamp.by_id_request(30);
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 30));
+
+        let err = stamp.apply_reply(failure(subbit_l2_dto::Error::NoChannel, None));
+        assert!(matches!(
+            err,
+            Err(ReplyError::Protocol(subbit_l2_dto::Error::NoChannel))
+        ));
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 0));
+
+        stamp.by_id_request(30);
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(31), 30));
+        // And again: a run of rejections grows `committed` by one each, not by the cost.
+        stamp
+            .apply_reply(failure(subbit_l2_dto::Error::NoChannel, None))
+            .unwrap_err();
+        stamp.by_id_request(30);
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(32), 30));
+    }
+
+    #[test]
+    fn a_served_request_keeps_its_charge() {
+        let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
+        stamp.by_id_request(30);
+        let ok = subbit_l2_dto::Response {
+            success: true,
+            error: None,
+            status: subbit_l2_dto::Status {
+                channel: Some(status_for(&id(1), 30, None)),
+                mac: None,
+            },
+        };
+        stamp.apply_reply(ok).unwrap();
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 30));
+        // Nothing left to hand back if a later reply fails without a request of its own.
+        assert_eq!(stamp.cache().charged(), None);
+    }
+
+    /// A failure that carries the server's status still resyncs `spent` outright; the
+    /// handed-back charge must not be taken off a second time.
+    #[test]
+    fn a_rejection_with_a_status_resyncs_spent_from_the_server() {
+        let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
+        stamp.by_id_request(30);
+        stamp
+            .apply_reply(failure(
+                subbit_l2_dto::Error::InsufficientFunds,
+                Some(status_for(&id(1), 100, Some(40))),
+            ))
+            .unwrap_err();
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(100), 60));
+    }
+
+    /// `spendable` is the server's `committed - spent`, so `spent` is derived from the IOU
+    /// the server holds, not from our own `committed`, which is ahead of it by any IOU the
+    /// server rejected.
+    #[test]
+    fn spent_is_resynced_from_the_servers_iou_not_our_own_committed() {
+        let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
+        stamp.set_committed(100); // an IOU of 100 went out and was rejected
+        stamp
+            .apply_status(status_for(&id(1), 70, Some(20)), None)
+            .unwrap();
+        // The server holds 70 with 20 spendable: it has spent 50.
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(100), 50));
+    }
+
+    #[test]
+    fn a_resync_saturates_rather_than_underflowing() {
+        let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
+        stamp
+            .apply_status(status_for(&id(1), 100, Some(300)), None)
+            .unwrap();
+        assert_eq!(stamp.spent(), 0);
     }
 }

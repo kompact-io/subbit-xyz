@@ -1,4 +1,5 @@
 <script setup>
+import Help from "../components/Help.vue";
 import { ref } from "vue";
 import {
   host,
@@ -9,6 +10,7 @@ import {
   J,
   short,
   goSettings,
+  submitQueue,
 } from "../engine.js";
 import Mono from "../components/Mono.vue";
 import { ask } from "../confirm.js";
@@ -30,7 +32,7 @@ const q = view((s) => J(s.queueJson()));
 const result = ref("");
 
 const submit = async () => {
-  result.value = `submitted ${await store.value.submit()}`;
+  result.value = `submitted ${await submitQueue()}`;
   note(result.value);
 };
 
@@ -158,10 +160,37 @@ import Info from "../components/Info.vue";
         </tbody>
       </table>
     </template>
-    <p v-if="q.in_flight.length">
-      In flight:
-      <template v-for="id in q.in_flight" :key="id"><Mono :v="id" /> </template>
-    </p>
+    <template v-if="q.in_flight_rows.length">
+      <Help>
+        <template #title
+          ><h3>Sent, not yet seen ({{ q.in_flight_rows.length }})</h3></template
+        >
+        Transactions this console submitted that have not yet been seen on
+        chain. Each refresh clears any that made a channel txo. A tx that ends a
+        channel leaves no txo to see: check it in the explorer, then forget it.
+      </Help>
+      <ul class="in-flight">
+        <li v-for="t in q.in_flight_rows" :key="t.id">
+          <Mono :v="t.id" /><a
+            v-if="t.tx_url"
+            class="ext"
+            :href="t.tx_url"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Open in explorer"
+            aria-label="Open in explorer"
+            ><Icon name="external"
+          /></a>
+          <button
+            class="small link"
+            title="Stop tracking it (nothing happens on chain)"
+            @click="run(() => store.queueForgetInFlight(t.id))"
+          >
+            forget
+          </button>
+        </li>
+      </ul>
+    </template>
     <!-- Only what applies: nothing queued, nothing to submit or clear. -->
     <div v-if="q.open_rows.length || q.actions.length" class="row">
       <button
@@ -210,11 +239,12 @@ import Info from "../components/Info.vue";
   </section>
 
   <section v-if="cfg.provider_mode">
-    <h2>Provider: claim</h2>
-    <p class="dim">
-      Claim queues whichever of Sub or Settle is legal; Sub and Settle force
-      one. Amounts here are the IOU's base units.
-    </p>
+    <h2>
+      Provider: claim
+      <Info
+        text="Claim queues whichever of Sub or Settle is legal; Sub and Settle force one. Amounts here are the IOU's base units."
+      />
+    </h2>
     <div class="row">
       <select v-model="kind">
         <option value="claim">Claim</option>
@@ -230,10 +260,10 @@ import Info from "../components/Info.vue";
     </button>
     <details>
       <summary>Claim many</summary>
-      <p class="dim">
+      <Help>
         One per line: keytag,tx_oref,amount,signature (leave tx_oref empty to
         look it up).
-      </p>
+      </Help>
       <textarea v-model="many" rows="5"></textarea>
       <button @click="run(() => reportClaims(J(store.claimMany(many))))">
         Queue all

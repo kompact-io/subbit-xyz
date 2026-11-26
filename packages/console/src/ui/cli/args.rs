@@ -85,6 +85,11 @@ pub(super) enum ConfigCmd {
         url: String,
         network: String,
     },
+    /// `subbit-index`'s base URL, where channel lineage is read from. Pass
+    /// "" to clear it: lineage is then computed from Floe directly.
+    Index {
+        url: String,
+    },
     /// Show or hide provider-admin actions (Sub, Settle, Claim).
     ProviderMode {
         mode: Toggle,

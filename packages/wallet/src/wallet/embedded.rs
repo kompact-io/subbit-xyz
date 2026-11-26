@@ -26,13 +26,16 @@ pub enum Error {
     NoSigningKey,
     #[error("floe error: {0}")]
     Floe(#[from] floe_client::Error),
+    #[error("floe submit error: {0}")]
+    Submit(#[from] floe_client::Error<floe_client::submit_tx::Error>),
 }
 
 impl crate::wallet::Classify for Error {
     fn rejection(&self) -> subbit_floe::Rejection {
         match self {
-            Error::Floe(e) => subbit_floe::classify(e),
-            Error::NoSigningKey => subbit_floe::Rejection::Other,
+            Error::Floe(e) => subbit_floe::classify_other(e),
+            Error::Submit(e) => subbit_floe::classify(e),
+            Error::NoSigningKey => subbit_floe::Rejection::Refused,
         }
     }
 }
@@ -191,7 +194,7 @@ mod tests {
         async fn search_utxos(
             &mut self,
             req: SearchUtxosRequest,
-        ) -> floe_client::Result<SearchUtxosResponse> {
+        ) -> floe_client::Result<SearchUtxosResponse, floe_client::search_utxos::Error> {
             Ok(self
                 .by_pay_hash
                 .get(&req.pay_hash.unwrap())
@@ -214,7 +217,10 @@ mod tests {
         ) -> floe_client::Result<Option<ReadTxResponse>> {
             unimplemented!()
         }
-        async fn submit_tx(&mut self, raw: Vec<u8>) -> floe_client::Result<SubmitTxResponse> {
+        async fn submit_tx(
+            &mut self,
+            raw: Vec<u8>,
+        ) -> floe_client::Result<SubmitTxResponse, floe_client::submit_tx::Error> {
             self.submitted.push(raw);
             Ok(SubmitTxResponse { r#ref: vec![] })
         }

@@ -98,6 +98,7 @@ impl Ctx {
         amount: u64,
         signature: Signature,
     ) -> Result<ClaimOutcome, Error> {
+        self.editable()?;
         self.stage_one(
             keytag,
             tx_oref,
@@ -117,6 +118,7 @@ impl Ctx {
         amount: u64,
         signature: Signature,
     ) -> Result<ClaimOutcome, Error> {
+        self.editable()?;
         self.stage_one(
             keytag,
             tx_oref,
@@ -135,6 +137,7 @@ impl Ctx {
         amount: u64,
         signature: Signature,
     ) -> Result<Vec<ClaimRow>, Error> {
+        self.editable()?;
         self.require_provider_mode()?;
         Ok(self
             .claim(keytag, tx_oref, amount, signature)
@@ -161,6 +164,7 @@ impl Ctx {
     /// A malformed line fails the whole call, naming the line, before
     /// anything is queued from it.
     pub fn claim_lines(&mut self, text: &str) -> Result<Vec<ClaimRow>, Error> {
+        self.editable()?;
         let mut rows = Vec::new();
         for (n, line) in text
             .lines()
@@ -255,7 +259,7 @@ impl Ctx {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cardano_sdk::{Address, Hash, NetworkId, Output, address::kind};
     use std::collections::BTreeMap;
@@ -324,7 +328,7 @@ mod tests {
         queue
     }
 
-    fn ctx_with_channels(channels: Vec<(u8, Variables)>) -> Ctx {
+    pub(crate) fn ctx_with_channels(channels: Vec<(u8, Variables)>) -> Ctx {
         let utxos: BTreeMap<Input, Output> = channels
             .into_iter()
             .enumerate()
@@ -337,11 +341,11 @@ mod tests {
         Ctx::test_with_queue(queue_from_outputs(utxos))
     }
 
-    fn keytag(tag_byte: u8) -> String {
+    pub(crate) fn keytag(tag_byte: u8) -> String {
         constants(tag_byte).iou_key().to_string() + &constants(tag_byte).tag().to_string()
     }
 
-    fn opened(amount: u64) -> Variables {
+    pub(crate) fn opened(amount: u64) -> Variables {
         Variables::new(amount, Stage::Opened { subbed: 0 })
     }
 

@@ -1,4 +1,5 @@
 # defacto standard config
+_configs/
 subbit-*-config.toml
 
 _demo
@@ -35,3 +36,10 @@ canary-*-metrics.jsonl
 echo-proxy-config.toml
 .echo-stack-run/
 subbit-console.json
+
+# sendit: a filled-in stack config and keys
+examples/sendit/stack/stack.toml
+examples/sendit/stack/provider.env
+
+# sendit demo: generated configs, with keys
+examples/sendit/demo/

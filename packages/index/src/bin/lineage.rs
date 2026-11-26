@@ -1,14 +1,16 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use tokio::time::{Duration as TokioDuration, interval};
+use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
-use subbit_index::lineage::build_channels;
+use subbit_index::Config;
+use subbit_index::ingest::{Ingest, Tick};
 use subbit_index::metrics::Metrics;
-use subbit_index::{Config, Gate};
+use subbit_index::server::{Ready, router};
+use subbit_index::state::IndexState;
 
 pub fn write_config(config: &Config, path: &Path) -> anyhow::Result<()> {
     std::fs::write(path, toml::to_string_pretty(config)?)?;
@@ -18,8 +20,8 @@ pub fn write_config(config: &Config, path: &Path) -> anyhow::Result<()> {
 #[derive(Parser)]
 #[command(
     name = "lineage-index",
-    about = "Reconstructs full channel lineage from Floe and posts it to /v1/a/index (mimic-aware)",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    about = "In-memory cache over Floe: reconstructs channel lineage and serves it at /query/search-channels",
+    version = subbit_build_info::version_line!(),
 )]
 struct Cli {
     #[command(flatten)]
@@ -33,58 +35,8 @@ struct Cli {
 enum Command {
     /// Write a demo config (TOML) to start from
     Init,
-    /// Run the lineage poller
+    /// Run the lineage poller and server
     Run,
-}
-
-/// Why a tick did not post. Each is a `warn` and a retry next tick;
-/// readiness goes 503 once they persist past two poll intervals.
-#[derive(Debug, thiserror::Error)]
-enum TickError {
-    #[error("building lineage output: {0}")]
-    Build(floe_client::Error),
-    #[error("posting to gate: {0}")]
-    Post(#[from] subbit_index::gate::Error),
-}
-
-struct Poller {
-    floe: floe_client::grpc::Client,
-    spec: subbit_floe::ChannelSpec,
-    gate: Gate,
-    metrics: Arc<Metrics>,
-}
-
-impl Poller {
-    #[tracing::instrument(skip(self))]
-    async fn tick(&mut self, tick: u64) -> Result<(), TickError> {
-        let output = build_channels(&mut self.floe, &self.spec)
-            .await
-            .map_err(TickError::Build)?;
-        self.metrics.observe(&output);
-        info!(
-            count = output.channels.len(),
-            tip_height = output.tip.height,
-            "posting lineage output"
-        );
-        let posted = self.gate.send_output(&output).await;
-        self.metrics.posted(posted.is_ok());
-        let result = posted?;
-        info!(status = result.status, "posted");
-        Ok(())
-    }
-}
-
-/// Readiness: the last good tick is younger than two poll intervals.
-#[derive(Clone)]
-struct Ready {
-    metrics: Arc<Metrics>,
-    max_age: Duration,
-}
-
-impl subbit_telemetry::Ready for Ready {
-    fn ready(&self) -> Result<(), String> {
-        self.metrics.last_ok.check("last good tick", self.max_age)
-    }
 }
 
 impl Cli {
@@ -100,7 +52,12 @@ impl Cli {
         }
 
         let config: Config = sources.load()?;
+        config.cardano.check()?;
         let metrics = Arc::new(Metrics::default());
+        let state = Arc::new(RwLock::new(IndexState::new(
+            config.cardano.spec(),
+            config.state_config(),
+        )));
         let poll_interval = Duration::from_secs(config.poll_interval_secs);
 
         if let Some(telemetry) = &config.telemetry {
@@ -109,37 +66,71 @@ impl Cli {
                 .parse()
                 .map_err(|e| anyhow::anyhow!("telemetry.listen {:?}: {e}", telemetry.listen))?;
             let ready = Ready {
+                state: Arc::clone(&state),
                 metrics: Arc::clone(&metrics),
                 max_age: poll_interval * 2,
             };
             let render_metrics = Arc::clone(&metrics);
-            let router = subbit_telemetry::health_router(ready).merge(
-                subbit_telemetry::metrics_router(move || render_metrics.render()),
-            );
+            let app = subbit_telemetry::health_router(ready, subbit_build_info::version_line!())
+                .merge(subbit_telemetry::metrics_router(move || {
+                    render_metrics.render()
+                }));
             tokio::spawn(async move {
-                if let Err(e) = subbit_telemetry::serve(listen, router).await {
+                if let Err(e) = subbit_telemetry::serve(listen, app).await {
                     tracing::error!(error = %e, "telemetry listener exited");
                 }
             });
         }
 
-        config.cardano.check()?;
-        let mut poller = Poller {
-            floe: floe_client::grpc::Client::connect(&config.cardano.endpoint).await?,
-            spec: config.cardano.spec(),
-            gate: Gate::new(config.gate.clone()),
-            metrics,
-        };
-        let mut ticker = interval(TokioDuration::from_secs(config.poll_interval_secs));
+        let listen = config
+            .listen
+            .parse()
+            .map_err(|e| anyhow::anyhow!("listen {:?}: {e}", config.listen))?;
+        let app = router(
+            Arc::clone(&state) as Arc<dyn subbit_index::server::Source>,
+            Arc::clone(&metrics),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = subbit_telemetry::serve(listen, app).await {
+                tracing::error!(error = %e, "search listener exited");
+            }
+        });
+        info!(%listen, "serving /query/search-channels");
+
+        let mut ingest = Ingest::new(
+            config.cardano.connect().await?,
+            config.cardano.spec(),
+            state,
+            Arc::clone(&metrics),
+        )
+        .with_fork(Clone::clone)
+        .with_floe_k(config.floe_k);
+        let prune_interval = Duration::from_secs(config.prune_interval_secs);
+        let mut last_prune: Option<Instant> = None;
+        let mut ticker = interval(poll_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut n = 0u64;
         loop {
             ticker.tick().await;
             n += 1;
             let started = Instant::now();
-            match poller.tick(n).await {
-                Ok(()) => poller.metrics.tick_ok(started.elapsed()),
+            match ingest.tick().await {
+                Ok(outcome) => {
+                    metrics.tick_ok(started.elapsed());
+                    match outcome {
+                        Tick::Delta => info!(tick = n, "delta applied"),
+                        Tick::Rebuilt(r) => info!(tick = n, reason = r.as_str(), "rebuilt"),
+                    }
+                    // Storage follows Floe's pruning; only the server prunes.
+                    if last_prune.is_none_or(|t| t.elapsed() >= prune_interval) {
+                        last_prune = Some(Instant::now());
+                        if ingest.prune().await.is_none() {
+                            info!(tick = n, "no prune cutoff yet: no known point floe_k deep");
+                        }
+                    }
+                }
                 Err(e) => {
-                    poller.metrics.tick_err(started.elapsed());
+                    metrics.tick_err(started.elapsed());
                     warn!(tick = n, error = %e, "tick failed, will retry next tick");
                 }
             }

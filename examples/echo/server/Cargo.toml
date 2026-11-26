@@ -19,4 +19,4 @@ clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-subbit-l2-dto = { workspace = true, default-features = false }
+subbit-gate-dto = { workspace = true, default-features = false }

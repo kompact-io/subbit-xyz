@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use subbit_core::{Asset, Duration, Hash28};
-use subbit_index_dto::{Channel as IndexChannel, Channels, Item, Line, OutputReference, Stagish};
+use subbit_index_dto_http::{Channel as IndexChannel, Item, Line, OutputReference, Stagish};
 use subbit_l1_dto::Constants;
 
 use crate::{Backing, Keytag};
@@ -45,19 +45,26 @@ pub struct ProviderFilter {
     pub close_period: Duration,
 }
 
-fn matches_provider(constants: &Constants, filter: &ProviderFilter) -> bool {
-    constants.provider() == &filter.provider
-        && constants.asset() == &filter.asset
-        && constants.close_period() >= &filter.close_period
+impl ProviderFilter {
+    /// Is a channel with these `constants` this provider's own?
+    pub fn matches(&self, constants: &Constants) -> bool {
+        constants.provider() == &self.provider
+            && constants.asset() == &self.asset
+            && constants.close_period() >= &self.close_period
+    }
 }
 
-pub(crate) fn keytag_of(constants: &Constants) -> Keytag {
+fn matches_provider(constants: &Constants, filter: &ProviderFilter) -> bool {
+    filter.matches(constants)
+}
+
+pub fn keytag_of(constants: &Constants) -> Keytag {
     Keytag::new(*constants.iou_key(), constants.tag().clone())
 }
 
 /// A line is "open" (a backing candidate) iff its last item is still
 /// `Opened`. `Closed` contributes its tip to `safe_to_settle` instead;
-/// `Settled` and `Terminated` contribute nothing anywhere -- see
+/// `Settled`, `Ended` and `Terminated` (end-markers: a spent tip) contribute nothing anywhere -- see
 /// `Decision`'s own doc. An empty line (shouldn't occur, but the
 /// README calls it out explicitly) is treated the same as
 /// `Terminated`: nothing.
@@ -132,7 +139,7 @@ fn best_opened<'a>(
 /// the backing choice and `safe_to_settle`: a `Closed` line is safe
 /// to settle regardless of which of the colliding channels it came
 /// from.
-fn choose_for_keytag(
+pub fn choose_for_keytag(
     channels: &[&IndexChannel],
     tip_height: u64,
     finality_depth: u64,
@@ -140,7 +147,7 @@ fn choose_for_keytag(
 ) -> Decision {
     let lines = || channels.iter().flat_map(|c| &c.lines);
     let safe_to_settle = lines()
-        .filter(|line| matches!(tip_stagish(line), Some(Stagish::Closed)))
+        .filter(|line| matches!(tip_stagish(line), Some(Stagish::Closed { .. })))
         .filter_map(|line| line.0.last())
         .map(|item| item.txo_ref)
         .collect();
@@ -180,13 +187,14 @@ fn choose_for_keytag(
 /// it off whatever's already stored before this new `Output` changes
 /// anything).
 pub fn choose_backings(
-    output: &Channels,
+    channels: &[IndexChannel],
+    tip_height: u64,
     filter: &ProviderFilter,
     finality_depth: u64,
     cumulative_owed: &BTreeMap<Keytag, u64>,
 ) -> BTreeMap<Keytag, Decision> {
     let mut by_keytag: BTreeMap<Keytag, Vec<&IndexChannel>> = BTreeMap::new();
-    for channel in &output.channels {
+    for channel in channels {
         if matches_provider(&channel.constants_ext.constants, filter) {
             by_keytag
                 .entry(keytag_of(&channel.constants_ext.constants))
@@ -198,7 +206,7 @@ pub fn choose_backings(
         .into_iter()
         .map(|(keytag, channels)| {
             let owed = cumulative_owed.get(&keytag).copied();
-            let decision = choose_for_keytag(&channels, output.tip.height, finality_depth, owed);
+            let decision = choose_for_keytag(&channels, tip_height, finality_depth, owed);
             (keytag, decision)
         })
         .collect()
@@ -207,7 +215,7 @@ pub fn choose_backings(
 #[cfg(test)]
 mod tests {
     use subbit_core::{Duration, Hash28, Hash32, Tag, VerifyingKey};
-    use subbit_index_dto::{ConstantsExt, Item, Point};
+    use subbit_index_dto_http::{ConstantsExt, Item, Point};
     use subbit_l1_dto::Asset;
 
     use super::*;
@@ -304,7 +312,11 @@ mod tests {
             Item {
                 created_at: point(60),
                 txo_ref: txo(1),
-                stage: Stagish::Closed,
+                stage: Stagish::Closed {
+                    amount: 0,
+                    subbed: 0,
+                    elapse_at: 0,
+                },
             },
         ]);
         let decision = choose_for_keytag(&[&channel(vec![line])], 100, 10, Some(10_000));
@@ -340,6 +352,46 @@ mod tests {
     }
 
     #[test]
+    fn ended_marker_after_closed_is_neither_backing_nor_safe_to_settle() {
+        let line = Line(vec![
+            opened_item(0, 50, 500, 0),
+            Item {
+                created_at: point(60),
+                txo_ref: txo(1),
+                stage: Stagish::Closed {
+                    amount: 0,
+                    subbed: 0,
+                    elapse_at: 0,
+                },
+            },
+            Item {
+                created_at: point(70),
+                txo_ref: txo(1),
+                stage: Stagish::Ended,
+            },
+        ]);
+        let decision = choose_for_keytag(&[&channel(vec![line])], 100, 10, Some(10_000));
+        assert_eq!(decision.backing, None);
+        assert!(decision.safe_to_settle.is_empty());
+    }
+
+    #[test]
+    fn terminated_marker_after_opened_history_is_neither_backing_nor_safe_to_settle() {
+        let line = Line(vec![
+            opened_item(0, 50, 500, 0),
+            opened_item(1, 60, 500, 10),
+            Item {
+                created_at: point(70),
+                txo_ref: txo(1),
+                stage: Stagish::Terminated,
+            },
+        ]);
+        let decision = choose_for_keytag(&[&channel(vec![line])], 100, 10, Some(10_000));
+        assert_eq!(decision.backing, None);
+        assert!(decision.safe_to_settle.is_empty());
+    }
+
+    #[test]
     fn channel_with_no_lines_is_treated_as_terminated() {
         let decision = choose_for_keytag(&[&channel(vec![])], 100, 10, Some(10_000));
         assert_eq!(decision.backing, None);
@@ -356,6 +408,20 @@ mod tests {
         assert_eq!(decision.backing, Some(Backing::new(500, 0)));
     }
 
+    #[test]
+    fn item_with_unknown_creation_point_is_deep_enough() {
+        // Floe pruned the block: the index serves the zero point (height
+        // 0). That is as deep as can be, so with a younger item still
+        // inside `finality_depth` it is the candidate, and alone it backs.
+        let zero = opened_item(0, 0, 500, 0);
+        assert_eq!(zero.created_at, point(0), "the zero point");
+        let line = Line(vec![zero.clone(), opened_item(1, 95, 900, 0)]);
+        let decision = choose_for_keytag(&[&channel(vec![line])], 100, 10, Some(10_000));
+        assert_eq!(decision.backing, Some(Backing::new(500, 0)));
+        let decision = choose_for_keytag(&[&channel(vec![Line(vec![zero])])], 100, 10, None);
+        assert_eq!(decision.backing, Some(Backing::new(500, 0)));
+    }
+
     fn our_filter() -> ProviderFilter {
         ProviderFilter {
             provider: Hash28::from([0u8; 28]),
@@ -364,18 +430,15 @@ mod tests {
         }
     }
 
-    fn output(channels: Vec<IndexChannel>) -> Channels {
-        Channels {
-            tip: point(100),
-            channels,
-        }
+    fn output(channels: Vec<IndexChannel>) -> Vec<IndexChannel> {
+        channels
     }
 
     #[test]
     fn choose_backings_keeps_a_channel_matching_our_provider() {
         let line = Line(vec![opened_item(0, 50, 500, 0)]);
         let out = output(vec![channel(vec![line])]);
-        let decisions = choose_backings(&out, &our_filter(), 10, &BTreeMap::new());
+        let decisions = choose_backings(&out, 100, &our_filter(), 10, &BTreeMap::new());
         assert_eq!(decisions.len(), 1);
         let keytag = keytag_of(&constants());
         assert_eq!(
@@ -403,7 +466,7 @@ mod tests {
             lines: vec![line],
         };
         let out = output(vec![other_channel]);
-        let decisions = choose_backings(&out, &our_filter(), 10, &BTreeMap::new());
+        let decisions = choose_backings(&out, 100, &our_filter(), 10, &BTreeMap::new());
         assert!(decisions.is_empty());
     }
 
@@ -428,7 +491,7 @@ mod tests {
             lines: vec![line],
         };
         let out = output(vec![too_short_channel]);
-        let decisions = choose_backings(&out, &filter, 10, &BTreeMap::new());
+        let decisions = choose_backings(&out, 100, &filter, 10, &BTreeMap::new());
         assert!(decisions.is_empty());
     }
 
@@ -468,7 +531,7 @@ mod tests {
             output(vec![real.clone(), mimic_channel.clone()]),
             output(vec![mimic_channel, real]),
         ] {
-            let decisions = choose_backings(&out, &our_filter(), 10, &owed);
+            let decisions = choose_backings(&out, 100, &our_filter(), 10, &owed);
             assert_eq!(decisions.len(), 1);
             assert_eq!(
                 decisions.get(&keytag).unwrap().backing,

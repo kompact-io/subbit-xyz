@@ -1,30 +1,29 @@
-use std::sync::Arc;
-
-use subbit_core::{Duration, Hash28, Instant, Tag, VerifyingKey};
-use subbit_l1_dto::{Asset, Constants};
+use subbit_core::{Duration, Hash28, Tag, VerifyingKey};
+use subbit_l1_dto::Constants;
 use subbit_tx::step::{Can, Want};
 
 use crate::identity::hash28_from_seed;
-use crate::time::Round;
 
-mod agent;
 mod any_stamp;
-mod driver;
-mod fsm;
+mod behaviour;
 mod l1;
-mod paced;
+mod l2;
+mod lifecycle;
 mod persona;
-mod roster;
+mod tally;
 
-pub use agent::{Config as AgentConfig, Status as AgentStatus, Tuning as AgentTuning};
 pub use any_stamp::Dialect;
-pub use fsm::StopReason;
-pub(crate) use roster::{Roster, identity_for};
+pub use l2::Tuning as AgentTuning;
+pub use persona::{Persona, Plan};
+#[cfg(test)]
+pub(crate) use tally::Reject;
+pub use tally::Tally;
 
-use agent::Agent;
 use l1::L1;
+use l2::L2;
+use lifecycle::Lifecycle;
 
-// FIXME : move to ./consumer/identity.rs
+/// This consumer's on-chain identity, derived from its seed.
 pub struct Identity {
     pub tag: Tag,
     pub vkh: Hash28,
@@ -33,7 +32,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn derive(seed: [u8; 32], tag: Tag) -> Self {
+    pub fn derive(seed: [u8; 32], tag: Tag) -> Self {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         Self {
             vkh: hash28_from_seed(&seed),
@@ -43,17 +42,9 @@ impl Identity {
         }
     }
 
-    /// Signs an IOU for `amount` entirely offline -- no live `Agent`/gate
-    /// connection needed, just this consumer's own key. Used by admin-
-    /// forced `Settle` (`Orchestrator`'s `admin_settle`) as a fallback
-    /// when there's no connected `Agent` to supply a live
-    /// `committed_iou` (a `tidy` placeholder consumer never has one):
-    /// signing `amount` equal to the channel's own already-on-chain
-    /// `subbed` is a legitimate zero-gain `Settle` (`Variables::settle`
-    /// accepts an unchanged amount as a `Closed -> Settled`
-    /// transition in its own right), keeping that pathway available
-    /// instead of silently falling through to the consumer's own
-    /// unilateral `Elapse`.
+    /// Signs an IOU for `amount` entirely offline -- no live L2 connection needed. `tidy`
+    /// uses it to force a `Settle`: signing the channel's own on-chain `subbed` is a
+    /// legitimate zero-gain `Settle`.
     pub fn sign_iou(&self, amount: u64) -> subbit_core::Iou {
         subbit_stamp::Id::new(self.signing_key.clone(), self.tag.clone()).iou(amount)
     }
@@ -68,7 +59,7 @@ pub struct Settings {
     pub index: usize,
     pub identity: Identity,
     pub deposit: u64,
-    pub dialect: Option<Dialect>,
+    pub dialect: Dialect,
 }
 
 /// Run-wide terms every consumer's `Open` is built against.
@@ -76,7 +67,10 @@ pub struct Settings {
 pub struct Terms {
     pub provider: Hash28,
     pub close_period: Duration,
-    pub elapse_margin: Duration,
+    /// Rounds a consumer waits before asking again for an `Open` that landed but whose
+    /// channel it cannot see yet (the view trails the chain). Asking sooner opens a second
+    /// channel. Derived from the wait policy, not chosen.
+    pub open_patience_rounds: u64,
 }
 
 /// What a consumer asks of this round's chain step.
@@ -93,259 +87,177 @@ pub struct OpenSpec {
     pub deposit: u64,
 }
 
-/// What the chain shows for one consumer this round.
+/// What the chain shows for one consumer this round. The orchestrator has already
+/// dropped anything wall-clock-gated from the `Can`s, so a consumer needs no clock.
 #[derive(Debug, Clone, Copy)]
 pub enum View<'a> {
     NoChannel,
     Channel(&'a [Can]),
 }
 
-/// A consumer's place in its own lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// Waiting for round `start`.
-    Pending { start: u64 },
-    /// `Open` requested, channel not yet seen. Re-requested every round (idempotent).
-    Opening,
-    /// Channel seen; `since` is the round `L1`'s schedule counts from.
-    Live { since: u64 },
-    /// Channel concluded.
-    Done,
+/// Wall-time stall bookkeeping for the spend loop (see `Consumer::tick`).
+struct Stall {
+    last_events: u64,
+    last_progress: std::time::Instant,
+    reported: bool,
+    killed: bool,
 }
 
+/// One simulated user, owning its whole life: its on-chain `Lifecycle` and its off-chain
+/// spend loop (`L2`). The orchestrator builds it when due, stages what `run` asks for, and
+/// winds it down. It knows time only as rounds.
 pub struct Consumer {
-    settings: Settings,
-    terms: Terms,
-    l1: L1,
-    state: State,
-    agent: Option<Arc<Agent>>,
-    agent_handle: Option<tokio::task::JoinHandle<()>>,
+    life: Lifecycle,
+    l2: L2,
+    stall: Stall,
 }
 
 impl Consumer {
-    /// Builds the consumer. Nothing runs until it goes `Live`: the agent is connected
-    /// here but only spawned then.
-    pub async fn init(
+    /// A consumer about to open its channel. Connects its L2 stamp; spends nothing until
+    /// its channel is seen.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn(
         index: usize,
         seed: [u8; 32],
         tag: Tag,
-        start: u64,
-        agent: Option<AgentConfig>,
+        plan: Plan,
+        provider_base_url: String,
+        tuning: AgentTuning,
         terms: Terms,
     ) -> anyhow::Result<Self> {
-        let identity = Identity::derive(seed, tag.clone());
-        let (deposit, dialect, add_amounts, agent) = match agent {
-            Some(config) => {
-                let deposit = config.behavior.deposit;
-                let dialect = config.behavior.dialect;
-                let add_amounts = config.behavior.add_amounts.clone();
-                let agent = Agent::init(seed, tag, config).await?;
-                (deposit, Some(dialect), add_amounts, Some(agent))
-            }
-            None => (0, None, Vec::new(), None),
+        let l2 = L2::connect(
+            &seed,
+            tag.as_ref(),
+            plan.dialect,
+            provider_base_url,
+            plan.behaviour,
+            tuning,
+            plan.amount_cutoff,
+        )
+        .await?;
+        let settings = Settings {
+            index,
+            identity: Identity::derive(seed, tag),
+            deposit: plan.deposit,
+            dialect: plan.dialect,
         };
         Ok(Self {
-            settings: Settings {
-                index,
-                identity,
-                deposit,
-                dialect,
-            },
-            terms,
-            l1: L1::with_elapse_margin(add_amounts, terms.elapse_margin),
-            state: State::Pending { start },
-            agent,
-            agent_handle: None,
+            life: Lifecycle::new(settings, terms, L1::new(plan.add_amounts)),
+            l2,
+            stall: Stall::new(),
         })
     }
 
     pub fn settings(&self) -> &Settings {
-        &self.settings
+        &self.life.settings
     }
 
-    /// This consumer's request for `round`, given what the chain shows for it.
-    /// `Open` is only ever asked for with no channel; `Want`s only with one.
-    pub fn run(&mut self, round: Round, view: View<'_>, now: Instant) -> Option<Request> {
-        match view {
-            View::NoChannel => match self.state {
-                State::Live { .. } => {
-                    self.state = State::Done;
-                    None
-                }
-                State::Pending { start } if matches!(round, Round::Active(r) if r >= start) => {
-                    self.state = State::Opening;
-                    Some(Request::Open(self.open_spec()))
-                }
-                State::Opening => Some(Request::Open(self.open_spec())),
-                State::Pending { .. } | State::Done => None,
-            },
-            View::Channel(can) => {
-                let r = match round {
-                    Round::Active(r) => r,
-                    Round::Tidying => 0,
-                };
-                match self.state {
-                    State::Pending { .. } => self.go_live(round, 0), // resumed
-                    State::Opening => self.go_live(round, r),
-                    State::Live { .. } | State::Done => {}
-                }
-                match self.state {
-                    State::Live { since } => self
-                        .l1
-                        .want(Round::local(round, since), can, now)
-                        .map(Request::Want),
-                    _ => None,
-                }
-            }
+    /// This consumer's request for `round`, given what the chain shows for it. Spending
+    /// starts the round its channel is first seen.
+    pub fn run(&mut self, round: u64, view: View<'_>) -> Option<Request> {
+        let was_live = self.life.is_live();
+        let request = self.life.run(round, view);
+        if !was_live && self.life.is_live() {
+            self.l2.start();
         }
+        // Close means done: stop spending, whatever adds are still pending.
+        if matches!(request, Some(Request::Want(Want::Close))) {
+            self.l2.close();
+        }
+        request
     }
 
-    /// Channel concluded.
+    /// The orchestrator's flush carrying this consumer's `Open` landed in `round`.
+    pub fn open_landed(&mut self, round: u64) {
+        self.life.open_landed(round);
+    }
+
+    /// Channel concluded: nothing more to ask of the chain.
     pub fn is_concluded(&self) -> bool {
-        self.state == State::Done
+        self.life.is_concluded()
     }
 
-    /// Nothing more to ask of the chain: concluded, or never started and never will.
-    pub fn is_done(&self, round: Round) -> bool {
-        match self.state {
-            State::Done => true,
-            State::Pending { .. } => round == Round::Tidying,
-            State::Opening | State::Live { .. } => false,
+    /// What the L2 loop has observed so far.
+    pub fn tally(&self) -> Tally {
+        self.l2.tally()
+    }
+
+    /// Whether the L2 loop is running and has not been told to close.
+    pub fn spending(&self) -> bool {
+        self.l2.spending()
+    }
+
+    /// Once per round: reports a stopped loop once, and kills one that is running but has
+    /// produced no event for `stall_timeout` of wall time (a hung spend, not a rejected
+    /// one -- the failure cap covers rejections).
+    pub fn tick(&mut self, stall_timeout: std::time::Duration) {
+        // The loop has not started while the channel is still opening: nothing to watch.
+        if !self.life.is_live() && !self.life.is_concluded() {
+            self.stall.last_progress = std::time::Instant::now();
+            return;
         }
-    }
-
-    fn open_spec(&self) -> OpenSpec {
-        let id = &self.settings.identity;
-        OpenSpec {
-            constants: Constants::new(
-                id.tag.clone(),
-                Asset::Lovelace,
-                id.iou_key,
-                id.vkh,
-                self.terms.provider,
-                self.terms.close_period,
-            ),
-            deposit: self.settings.deposit,
+        let l2 = &self.l2;
+        let idx = self.life.settings.index;
+        let tally = l2.tally();
+        if l2.stopped().is_some() {
+            self.report_end("");
+            return;
         }
-    }
-
-    /// Spawns the agent unless the run is already tidying (agents are killed then).
-    fn go_live(&mut self, round: Round, since: u64) {
-        self.state = State::Live { since };
-        if let (Some(agent), None, Round::Active(_)) = (&self.agent, &self.agent_handle, round) {
-            self.agent_handle = Some(tokio::spawn(Arc::clone(agent).run()));
+        if self.stall.killed {
+            return;
         }
-    }
-
-    /// Nudges this seat's `Agent` to resume a cutoff-stopped wave. No-op with no `Agent`.
-    pub fn next(&self) {
-        if let Some(agent) = &self.agent {
-            agent.next();
+        let events = tally.events();
+        if events != self.stall.last_events {
+            self.stall.last_events = events;
+            self.stall.last_progress = std::time::Instant::now();
         }
-    }
-
-    /// This seat's current off-chain status, drilling down into its `Agent` -- `None` for
-    /// a seat with no `Agent` (a `tidy` placeholder).
-    pub fn status(&self) -> Option<AgentStatus> {
-        self.agent.as_ref().map(|a| a.status())
-    }
-
-    /// Aborts this seat's spawned `Agent` task only -- touches nothing on `L1`.
-    pub fn kill_agent(&self) {
-        if let Some(handle) = &self.agent_handle {
-            handle.abort();
+        if self.stall.last_progress.elapsed() >= stall_timeout {
+            println!(
+                "canary: consumer #{idx}: spend loop produced no event for {stall_timeout:?} \
+                 (stuck at {events} event(s)) -- killing it"
+            );
+            l2.kill();
+            self.stall.killed = true;
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl Consumer {
+    /// Kills the spend loop and makes sure the consumer has printed exactly one end line:
+    /// its stop reason if the loop published one, else that it was killed (`why`), else that
+    /// it never ran. A consumer reaped or drained before its loop published a stop reason
+    /// would otherwise print nothing, because the abort pre-empts the loop's last publish.
+    pub fn finish(&mut self, why: &str) {
+        self.l2.kill();
+        self.report_end(why);
+    }
 
-    fn terms() -> Terms {
-        Terms {
-            provider: Hash28::from([7u8; 28]),
-            close_period: Duration::from_secs(60),
-            elapse_margin: Duration::from_secs(120),
+    fn report_end(&mut self, why: &str) {
+        if self.stall.reported {
+            return;
+        }
+        self.stall.reported = true;
+        let idx = self.life.settings.index;
+        let tally = self.l2.tally();
+        match (self.l2.stopped(), self.l2.started()) {
+            (Some(reason), _) => {
+                println!("canary: consumer #{idx}: spend loop stopped ({reason:?}): {tally}");
+            }
+            (None, true) => {
+                println!("canary: consumer #{idx}: spend loop stopped (killed: {why}): {tally}")
+            }
+            (None, false) => println!("canary: consumer #{idx}: spend loop never ran ({why})"),
         }
     }
+}
 
-    async fn consumer(start: u64) -> Consumer {
-        let tag = Tag::from(b"t".to_vec());
-        Consumer::init(0, [1u8; 32], tag, start, None, terms())
-            .await
-            .unwrap()
-    }
-
-    fn at(r: u64) -> Instant {
-        Instant::from_millis(r)
-    }
-
-    #[tokio::test]
-    async fn nothing_is_asked_before_start() {
-        let mut c = consumer(3).await;
-        for r in 0..3 {
-            assert!(c.run(Round::Active(r), View::NoChannel, at(0)).is_none());
+impl Stall {
+    fn new() -> Self {
+        Self {
+            last_events: 0,
+            last_progress: std::time::Instant::now(),
+            reported: false,
+            killed: false,
         }
-        assert!(matches!(
-            c.run(Round::Active(3), View::NoChannel, at(0)),
-            Some(Request::Open(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn opening_is_re_requested_until_a_channel_appears() {
-        let mut c = consumer(0).await;
-        for r in 0..3 {
-            assert!(matches!(
-                c.run(Round::Active(r), View::NoChannel, at(0)),
-                Some(Request::Open(_))
-            ));
-        }
-        let can = [Can::Add];
-        assert!(
-            c.run(Round::Active(3), View::Channel(&can), at(0))
-                .is_none()
-        );
-        assert!(!c.is_done(Round::Active(3)));
-    }
-
-    #[tokio::test]
-    async fn a_live_consumer_with_no_channel_is_done() {
-        let mut c = consumer(0).await;
-        c.run(Round::Active(0), View::NoChannel, at(0));
-        c.run(Round::Active(1), View::Channel(&[Can::End]), at(0));
-        assert!(!c.is_concluded());
-        assert!(c.run(Round::Active(2), View::NoChannel, at(0)).is_none());
-        assert!(c.is_concluded());
-        assert!(c.run(Round::Active(3), View::NoChannel, at(0)).is_none());
-    }
-
-    #[tokio::test]
-    async fn tidying_never_starts_a_pending_consumer() {
-        let mut c = consumer(0).await;
-        assert!(c.run(Round::Tidying, View::NoChannel, at(0)).is_none());
-        assert!(c.is_done(Round::Tidying));
-        assert!(!c.is_done(Round::Active(0)));
-    }
-
-    #[tokio::test]
-    async fn the_add_schedule_counts_from_when_the_channel_landed() {
-        let tag = Tag::from(b"t".to_vec());
-        let mut c = Consumer::init(0, [1u8; 32], tag, 0, None, terms())
-            .await
-            .unwrap();
-        c.l1 = L1::with_elapse_margin(vec![10], Duration::from_secs(120));
-        c.run(Round::Active(0), View::NoChannel, at(0));
-        // Landed in round 5: add #0 fires then, not at round 0.
-        let can = [Can::Add];
-        assert_eq!(
-            c.run(Round::Active(5), View::Channel(&can), at(0))
-                .map(|r| match r {
-                    Request::Want(w) => w,
-                    Request::Open(_) => panic!("unexpected open"),
-                }),
-            Some(Want::Add { amount: 10 })
-        );
     }
 }

@@ -26,7 +26,7 @@ toml.workspace = true
 
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-examples-echo-client = { workspace = true }
-subbit-index = { workspace = true, features = ["native"] }
+subbit-index = { workspace = true, features = ["server"] }
 subbit-stamp = { workspace = true, features = ["local", "vanilla", "x402"] }
 subbit-l2-dto = { workspace = true, features = ["vanilla", "x402"] }
 subbit-gate = { workspace = true, features = ["main", "vanilla", "x402"] }

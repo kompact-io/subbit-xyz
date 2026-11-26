@@ -14,6 +14,7 @@ import {
   connectEmbedded,
   disconnectWallet,
   refreshWalletInfo,
+  withWallet,
 } from "../engine.js";
 import Card from "../components/Card.vue";
 import Mono from "../components/Mono.vue";
@@ -124,10 +125,12 @@ const send = async () => {
   });
   if (!sure) throw new Error("Cancelled: nothing was sent.");
   if (sendAll.value)
-    note(`swept in ${await store.value.sweep(sendTo.value.trim(), "0")} tx(s)`);
+    note(
+      `swept in ${await withWallet((w) => w.sweep(store.value.sweepBegin(sendTo.value.trim(), "0")))} tx(s)`,
+    );
   else
     note(
-      `sent, tx ${await store.value.sendPayment(sendTo.value.trim(), sendAmount.value)}`,
+      `sent, tx ${await withWallet((w) => w.sendPayment(store.value.paymentBegin(sendTo.value.trim(), sendAmount.value)))}`,
     );
 };
 
@@ -202,9 +205,12 @@ const refActions = [
 const manageRef = async () => {
   if (refAction.value === "upload")
     note(
-      `uploaded, tx ${await store.value.uploadReferenceScript(refAddr.value.trim() || undefined)}`,
+      `uploaded, tx ${await withWallet((w) => w.uploadReferenceScript(store.value.referenceBegin(refAddr.value.trim() || undefined)))}`,
     );
-  else note(`torn down, tx ${await store.value.teardownReferenceScript()}`);
+  else
+    note(
+      `torn down, tx ${await withWallet((w) => w.teardownReferenceScript(store.value.referenceBegin(undefined)))}`,
+    );
   refAction.value = refAddr.value = "";
 };
 import Icon from "../components/Icon.vue";

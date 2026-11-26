@@ -122,15 +122,7 @@ mod tests {
         let (_file, ctx) = ctx();
         let max = Duration::from_secs(60);
         assert!(ctx.ready(max).is_err());
-        ctx.apply_output(subbit_index_dto::Channels {
-            tip: subbit_index_dto::Point {
-                slot: 0,
-                hash: [0u8; 32].into(),
-                height: 0,
-            },
-            channels: vec![],
-        })
-        .unwrap();
+        ctx.apply_decisions(0, &[]).unwrap();
         assert!(ctx.ready(max).is_ok());
         assert_eq!(ctx.metrics().index_batches.get(), 1);
     }

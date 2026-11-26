@@ -3,6 +3,7 @@
 //! TODO: Consider upstreaming this into `subbit_stamp`, at least the core.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Error as MwError};
@@ -38,13 +39,13 @@ pub enum AnyStamp {
         middleware: Arc<VanillaMiddleware<Policy>>,
         client: ClientWithMiddleware,
         base_url: String,
-        id: subbit_stamp::Id,
     },
     X402 {
         middleware: Arc<X402Middleware<Policy, AcceptPolicy>>,
         client: ClientWithMiddleware,
         base_url: String,
-        id: subbit_stamp::Id,
+        /// Whether the first request, the one that learns the server's terms, has been sent.
+        handshaken: AtomicBool,
     },
 }
 
@@ -66,7 +67,6 @@ impl AnyStamp {
 
         let signing_key = ed25519_dalek::SigningKey::from_bytes(seed);
         let account = subbit_stamp::Id::new(signing_key, Tag::from(tag.to_vec()));
-        let id = account.clone();
         let mut stamp =
             subbit_stamp::Stamp::new(account, subbit_core::Duration::from_secs(3600)).by_id();
         stamp
@@ -83,7 +83,6 @@ impl AnyStamp {
                     middleware,
                     client,
                     base_url,
-                    id,
                 }
             }
             Dialect::X402 => {
@@ -95,7 +94,7 @@ impl AnyStamp {
                     middleware,
                     client,
                     base_url,
-                    id,
+                    handshaken: AtomicBool::new(false),
                 }
             }
         })
@@ -108,41 +107,38 @@ impl AnyStamp {
         }
     }
 
-    pub fn committed(&self) -> Option<u64> {
-        self.cache().committed()
-    }
-
-    // Required when forced settles on tidy
-    pub fn committed_iou(&self) -> Option<subbit_core::Iou> {
-        let amount = self.committed()?;
-        let iou = match self {
-            Self::Vanilla { id, .. } => id.iou(amount),
-            Self::X402 { id, .. } => id.iou(amount),
-        };
-        Some(iou)
+    /// The stamp's own view of its channel funds, `(committed, spent)`.
+    pub fn funds(&self) -> (u64, u64) {
+        let cache = self.cache();
+        (cache.committed().unwrap_or(0), cache.spent())
     }
 
     // FIXME :: Support arbitrary paths.
-    pub async fn spend(&self, level: char) -> Result<u64, SpendError> {
+    pub async fn spend(&self, level: char) -> Result<(), SpendError> {
         let url = match self {
             Self::Vanilla { base_url, .. } | Self::X402 { base_url, .. } => {
                 format!("{base_url}/{}", crate::catalog::path(level))
             }
         };
-        let before = self.cache().committed().unwrap_or(0);
         let result = match self {
             Self::Vanilla { client, .. } => client.get(&url).send().await,
-            // Handle the x402 roundtrip
-            Self::X402 { client, .. } => match client.get(&url).send().await {
-                Ok(resp) => Ok(resp),
-                Err(_first_discovers_terms) => client.get(&url).send().await,
-            },
+            // x402: the first request ever learns the server's terms and comes back as a
+            // challenge, so it is sent once more, now able to pay. After that every failure is a
+            // real answer (x402 rejects with a 402 too): resending it only doubles the load.
+            Self::X402 {
+                client, handshaken, ..
+            } => {
+                let first = client.get(&url).send().await;
+                if first.is_err() && !handshaken.swap(true, Ordering::Relaxed) {
+                    client.get(&url).send().await
+                } else {
+                    handshaken.store(true, Ordering::Relaxed);
+                    first
+                }
+            }
         };
         match result {
-            Ok(resp) if resp.status().is_success() => {
-                let after = self.cache().committed().unwrap_or(before);
-                Ok(after.saturating_sub(before))
-            }
+            Ok(resp) if resp.status().is_success() => Ok(()),
             Ok(_) => Err(SpendError::Other),
             Err(err) => Err(self.classify(&err)),
         }

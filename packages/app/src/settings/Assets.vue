@@ -1,4 +1,5 @@
 <script setup>
+import Help from "../components/Help.vue";
 import { computed, ref } from "vue";
 import { store, view, run, J, short } from "../engine.js";
 import Items from "../components/Items.vue";
@@ -62,7 +63,7 @@ import Info from "../components/Info.vue";
     @cancel="editing = false"
   >
     <template #asset>
-      <p class="dim">How an asset is shown: a symbol and decimal places.</p>
+      <Help>How an asset is shown: a symbol and decimal places.</Help>
       <label
         >Symbol <input v-model="symbol" placeholder="symbol (usd, ada…)"
       /></label>
@@ -84,10 +85,9 @@ import Info from "../components/Info.vue";
     <h2>
       Asset classes
       <Info
-        text="How an asset is displayed: its symbol and decimal places. Amounts can be typed with the symbol, e.g. 5 ₳."
+        text="How an asset is displayed: its symbol and decimal places. Amounts can be typed with the symbol, e.g. 5 ₳. Lovelace is ₳ with 6 decimals by default."
       />
     </h2>
-    <p class="dim">Lovelace is ₳ with 6 decimals by default.</p>
     <Items
       :list="classes"
       warn="Amounts of this asset are shown in base units again."

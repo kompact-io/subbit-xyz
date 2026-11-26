@@ -40,12 +40,30 @@ pub enum Error {
     Tag(String),
     #[error("{0}")]
     Amount(String),
+    /// No channel with this row id in the synced view.
+    #[error("unknown channel {0} (refresh first)")]
+    UnknownChannel(String),
+    #[error("display settings: {0}")]
+    Display(String),
     #[error("nothing fetched yet -- refresh from Floe first")]
     NotFetched,
     #[error("provider mode is off (Settings)")]
     ProviderModeOff,
     #[error("floe: {0}")]
     Floe(String),
+    #[error("index: {0}")]
+    Index(String),
+    /// `Ctx::refresh_begin` while an earlier refresh has not been finished.
+    #[error("a refresh is already running")]
+    RefreshBusy,
+    /// The source (index, Floe or network) was changed while a refresh ran,
+    /// so its result was dropped.
+    #[error("settings changed during the refresh; its result was dropped")]
+    RefreshStale,
+    /// The queue cannot change while a submit works on its copy of it
+    /// (`Ctx::submit_begin`); it would be overwritten when the submit ends.
+    #[error("a submit is in progress; try again when it ends")]
+    SubmitBusy,
     #[error("http: {0}")]
     Http(String),
     #[error("{0}")]

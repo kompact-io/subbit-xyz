@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref } from "vue";
-import { store, view, run, J } from "../engine.js";
+import { store, view, run, J, fetchProvider } from "../engine.js";
 import Items from "../components/Items.vue";
 import Wizard from "../components/Wizard.vue";
 import Tiles from "../components/Tiles.vue";
@@ -44,7 +44,7 @@ const text = (p) =>
 const save = async () => {
   const l = label.value.trim();
   const u = url.value.trim();
-  if (how.value === "fetch") await store.value.providersFetch(l, u);
+  if (how.value === "fetch") await fetchProvider(l, u);
   else if (how.value === "later") store.value.providersSetUrl(l, u);
   else {
     const manual = {
@@ -131,7 +131,7 @@ import Info from "../components/Info.vue";
       <template #default="{ item }">
         <button
           class="small"
-          @click="run(() => store.providersFetch(item.label, item.base_url))"
+          @click="run(() => fetchProvider(item.label, item.base_url))"
         >
           <Icon name="refresh" /><span class="lbl">Refetch</span>
         </button>

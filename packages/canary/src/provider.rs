@@ -47,8 +47,8 @@ impl Config {
         config
     }
 
-    /// The `lineage-index` config for a running gate at `base_url`.
-    pub fn index(&self, base_url: &str) -> anyhow::Result<subbit_index::Config> {
+    /// The `lineage-index` config. `listen` is a placeholder: the spawn picks a free port.
+    pub fn index(&self) -> anyhow::Result<subbit_index::Config> {
         Ok(subbit_index::Config {
             cardano: subbit_index::Cardano {
                 endpoint: self.floe_endpoint.clone(),
@@ -56,11 +56,13 @@ impl Config {
                     subbit_tx::VALIDATOR.hash,
                 )),
                 min_ada_buffer: subbit_tx::MIN_ADA_BUFFER,
+                ..Default::default()
             },
-            gate: format!("{base_url}/v1/a/index").parse()?,
+            listen: "127.0.0.1:0".to_string(),
             // Short poll so the scenario doesn't sit idle waiting on it.
             poll_interval_secs: 5,
             telemetry: None,
+            ..Default::default()
         })
     }
 
@@ -95,24 +97,27 @@ impl Config {
 
 pub struct Provider {
     gate: gate::Process,
-    _index: index::Process,
+    index: index::Process,
     _claim: claim::Process,
 }
 
 impl Provider {
-    /// Spawns `subbit-gate`, then `lineage-index`/`subbit-claim` against it.
+    /// Spawns `lineage-index` first, then `subbit-gate` pulling from it, then
+    /// `subbit-claim` against the gate.
     /// `config.claim_wallet` must already be funded on-chain.
     pub async fn spawn(config: Config) -> anyhow::Result<Self> {
+        println!("canary: spawning the lineage-index binary");
+        let index = index::Process::spawn(config.index()?)
+            .await
+            .context("spawning lineage-index")?;
+
         println!("canary: spawning the subbit-gate binary");
-        let gate = gate::Process::spawn(config.gate())
+        let mut gate_config = config.gate();
+        gate_config.index = Some(subbit_gate::config::IndexSource::new(index.base_url()));
+        let gate = gate::Process::spawn(gate_config)
             .await
             .context("spawning subbit-gate")?;
         let base_url = gate.base_url();
-
-        println!("canary: spawning the lineage-index binary");
-        let index = index::Process::spawn(config.index(&base_url)?)
-            .await
-            .context("spawning lineage-index")?;
 
         println!("canary: spawning the subbit-claim binary");
         let claim = claim::Process::spawn(config.claim(&base_url)?)
@@ -121,13 +126,19 @@ impl Provider {
 
         Ok(Self {
             gate,
-            _index: index,
+            index,
             _claim: claim,
         })
     }
 
     pub fn base_url(&self) -> String {
         self.gate.base_url()
+    }
+
+    /// Base URL of the index's `POST /query/search-channels`: the gate pulls from it, and
+    /// the consumers' console `Ctx` reads lineage from it.
+    pub fn index_url(&self) -> String {
+        self.index.base_url()
     }
 
     /// `subbit-gate`'s own private `/metrics` endpoint (Prometheus-style request

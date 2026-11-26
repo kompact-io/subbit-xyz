@@ -1,7 +1,7 @@
 //! Whitelisted validator script hashes (plan-subbit-console.md section
 //! J/K): which on-chain scripts `Ctx` is willing to treat as `subbit`
 //! channels at all, before any `Constants`-level checks apply. Used to
-//! scope every Floe discovery call (`settings::floe::discover_history`)
+//! scope every Floe discovery call (`settings::floe::discover_live`)
 //! -- a validator not on this list is never queried, let alone shown.
 //! Its own type, same reason `Providers`/`Keyring` already have one --
 //! `Ctx` should hold named, independently testable pieces, not raw

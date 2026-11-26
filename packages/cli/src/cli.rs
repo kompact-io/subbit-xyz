@@ -8,7 +8,7 @@ use crate::{Config, Ctx, iou, keyring, session, tx};
 #[command(
     name = "subbit-cli",
     about = "Manage subbit sessions, keyrings, and staged transactions",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    version = subbit_build_info::version_line!(),
 )]
 pub struct Cli {
     /// Path to the CLI's config file (connector/wallet settings, script

@@ -10,6 +10,4 @@ pub use convert::{
     OutputError, find_ref_script, live_map, out_ref_to_input, to_input, to_input_output, to_output,
     to_txo_ref,
 };
-pub use reject::{
-    OutRef, Rejection, classify, classify_message, is_duplicate, missing_input, parse_u64_after,
-};
+pub use reject::{OutRef, Rejection, classify, classify_message, classify_other};

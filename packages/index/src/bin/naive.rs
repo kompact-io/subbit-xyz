@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use tokio::time::{Duration as TokioDuration, interval};
 use tracing::{info, warn};
 
-use subbit_index::gate::Gate;
+use subbit_index::naive::Gate;
 use subbit_index::naive::{Config, rows_from_utxos};
 
 /// Naive client: polls chain state and posts every matching channel's
@@ -14,7 +14,7 @@ use subbit_index::naive::{Config, rows_from_utxos};
 #[command(
     name = "naive-index",
     about = "Submits whatever it sees at tip as backing (after filter)",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    version = subbit_build_info::version_line!(),
 )]
 struct Cli {
     #[command(flatten)]
@@ -46,7 +46,7 @@ impl Cli {
 
         let config: Config = sources.load()?;
         config.cardano.check()?;
-        let mut cardano = floe_client::grpc::Client::connect(&config.cardano.endpoint).await?;
+        let mut cardano = config.cardano.connect().await?;
         let client = Gate::new(config.endpoint.clone());
         let mut ticker = interval(TokioDuration::from_secs(config.poll_interval_secs));
         loop {

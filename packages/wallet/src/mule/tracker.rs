@@ -11,25 +11,36 @@ use cardano_sdk::{Hash, Input};
 use super::observe::InputStatus;
 use super::policy::Policy;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
     /// The tx was seen on chain.
     Landed,
-    /// An input was spent by another tx, or stayed absent: it can never land.
-    Dead,
+    /// Inputs were spent by another tx, or stayed absent: it can never land. `inputs` are the
+    /// ones responsible, so whoever built it knows which intents to drop.
+    Dead { inputs: BTreeSet<Input> },
     /// `Policy::give_up_after` elapsed with neither.
     TimedOut,
+    /// Too big, or over the script budget: only a smaller tx can land. `limit` is the
+    /// ceiling in bytes where the backend named one.
+    Oversize { limit: Option<u64> },
+    /// The backend refused it for a reason resubmitting cannot change.
+    Refused(String),
 }
 
 /// What a resubmission of a tracked tx came back as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Accepted,
     /// The backend already has it.
     AlreadyKnown,
     /// The backend doesn't know a named input: evidence, so observe now.
     MissingInput,
-    Failed,
+    /// Valid, but not yet: resubmit once the validity interval opens.
+    NotYetValid(Duration),
+    /// Nothing was decided (the backend could not be reached): try again.
+    Unavailable,
+    /// Resubmitting cannot help: the tx is resolved now.
+    Terminal(Resolution),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -123,24 +134,37 @@ impl<T> Tracker<T> {
             .collect()
     }
 
-    pub fn resubmitted(&mut self, id: &Hash<32>, outcome: Outcome, at: Duration) {
-        let Some(e) = self.txs.get_mut(id) else {
-            return;
-        };
+    /// Records how an attempt, the first or a later one, came back. A terminal outcome
+    /// resolves the tx on the spot.
+    pub fn resubmitted(
+        &mut self,
+        id: &Hash<32>,
+        outcome: Outcome,
+        at: Duration,
+    ) -> Option<Resolution> {
+        let e = self.txs.get_mut(id)?;
         match outcome {
             Outcome::AlreadyKnown => {
                 e.already_known = e.already_known.saturating_add(1);
                 e.next_resubmit = at + self.policy.already_known.delay(e.already_known);
             }
-            Outcome::Accepted | Outcome::Failed => {
+            Outcome::Accepted | Outcome::Unavailable => {
                 e.already_known = 0;
                 e.next_resubmit = at + self.policy.resubmit.delay(0);
+            }
+            Outcome::NotYetValid(wait) => {
+                e.next_resubmit = at + wait;
+            }
+            Outcome::Terminal(resolution) => {
+                self.txs.remove(id);
+                return Some(resolution);
             }
             Outcome::MissingInput => {
                 e.next_resubmit = at + self.policy.resubmit.delay(0);
                 self.next_observe = at;
             }
         }
+        None
     }
 
     pub fn observe_due(&self, at: Duration) -> bool {
@@ -154,19 +178,28 @@ impl<T> Tracker<T> {
             let Some(e) = self.txs.get_mut(&id) else {
                 continue;
             };
-            let statuses = || e.inputs.iter().filter_map(|i| obs.status.get(i));
-            let spent_by_us = statuses().any(|s| *s == InputStatus::SpentBy(id));
+            let inputs_where = |keep: &dyn Fn(&InputStatus) -> bool| -> BTreeSet<Input> {
+                e.inputs
+                    .iter()
+                    .filter(|i| obs.status.get(*i).is_some_and(keep))
+                    .cloned()
+                    .collect()
+            };
+            let spent_by_us = !inputs_where(&|s| *s == InputStatus::SpentBy(id)).is_empty();
             let spent_by_other =
-                statuses().any(|s| matches!(s, InputStatus::SpentBy(by) if *by != id));
-            let any_absent = statuses().any(|s| *s == InputStatus::Unknown);
+                inputs_where(&|s| matches!(s, InputStatus::SpentBy(by) if *by != id));
+            let absent = inputs_where(&|s| *s == InputStatus::Unknown);
 
             let resolution = if obs.landed.contains(&id) || spent_by_us {
                 Some(Resolution::Landed)
-            } else if spent_by_other {
-                Some(Resolution::Dead)
-            } else if any_absent {
+            } else if !spent_by_other.is_empty() {
+                Some(Resolution::Dead {
+                    inputs: spent_by_other,
+                })
+            } else if !absent.is_empty() {
                 e.absent_observations = e.absent_observations.saturating_add(1);
-                (e.absent_observations >= self.policy.dead_after).then_some(Resolution::Dead)
+                (e.absent_observations >= self.policy.dead_after)
+                    .then_some(Resolution::Dead { inputs: absent })
             } else {
                 e.absent_observations = 0;
                 None
@@ -281,7 +314,15 @@ mod tests {
     fn an_input_spent_by_another_tx_is_dead_at_once() {
         let mut t = tracker();
         let o = obs(&[(input(3, 0), InputStatus::SpentBy(id(9)))]);
-        assert_eq!(t.observe(&o, s(5)), vec![(id(1), Resolution::Dead)]);
+        assert_eq!(
+            t.observe(&o, s(5)),
+            vec![(
+                id(1),
+                Resolution::Dead {
+                    inputs: BTreeSet::from([input(3, 0)])
+                }
+            )]
+        );
     }
 
     /// Absence is weaker evidence than a positive spend: needs `dead_after`.
@@ -290,7 +331,15 @@ mod tests {
         let mut t = tracker();
         let o = obs(&[(input(3, 0), InputStatus::Unknown)]);
         assert!(t.observe(&o, s(5)).is_empty());
-        assert_eq!(t.observe(&o, s(10)), vec![(id(1), Resolution::Dead)]);
+        assert_eq!(
+            t.observe(&o, s(10)),
+            vec![(
+                id(1),
+                Resolution::Dead {
+                    inputs: BTreeSet::from([input(3, 0)])
+                }
+            )]
+        );
     }
 
     #[test]
@@ -337,7 +386,9 @@ mod tests {
 
     #[test]
     fn already_known_backs_off_and_a_clean_resubmit_resets_it() {
-        let mut t = tracker();
+        // `DEFAULT` does not grow this wait; a policy that does (a long-lived service) does.
+        let mut t = Tracker::new(Policy::service(s(20)));
+        t.track(id(1), (), BTreeSet::from([input(2, 0), input(3, 0)]), s(0));
         t.resubmitted(&id(1), Outcome::AlreadyKnown, s(20)); // 40s
         assert!(t.due_resubmits(s(59)).is_empty());
         assert_eq!(t.due_resubmits(s(60)), vec![id(1)]);

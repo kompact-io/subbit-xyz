@@ -257,6 +257,47 @@ mod tests {
     }
 
     #[test]
+    fn spend_body_is_a_neutral_spent() {
+        let ctx = ctx();
+        let (sk, pk) = cryptoxide::ed25519::keypair(&[1u8; 32]);
+        let key = VerifyingKey::from(pk);
+        let tag = Tag::from(b"t".to_vec());
+        ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 100);
+
+        let payload = auth_only(key, &sk, tag.clone());
+        let wire = ctx.handle_spend(&headers_for(&payload), "/resource");
+        let spent: subbit_gate_dto::Spent = minicbor::decode(&wire.body).unwrap();
+        assert_eq!(spent.channel_id, ChannelId { iou_key: key, tag });
+        assert_eq!(spent.status.spendable, Some(90));
+        // A flat price: the quote stands, nothing to report afterwards.
+        assert!(!spent.reconcile);
+    }
+
+    #[test]
+    fn spend_asks_for_a_report_when_the_price_depends_on_what_is_served() {
+        for cost in [
+            subbit_l2_dto::Cost::ByEgress(subbit_l2_dto::CostByEgress {
+                base: 5,
+                per_kib: 1,
+                max_bytes: 10_240,
+            }),
+            subbit_l2_dto::Cost::ByClaim(20),
+        ] {
+            let catalog = crate::catalog::Catalog::new(catalog_dto(cost)).unwrap();
+            let ctx = ctx_with_catalog(catalog);
+            let (sk, pk) = cryptoxide::ed25519::keypair(&[1u8; 32]);
+            let key = VerifyingKey::from(pk);
+            let tag = Tag::from(b"t".to_vec());
+            ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 100);
+
+            let payload = auth_only(key, &sk, tag);
+            let wire = ctx.handle_spend(&headers_for(&payload), "/resource");
+            let spent: subbit_gate_dto::Spent = minicbor::decode(&wire.body).unwrap();
+            assert!(spent.reconcile);
+        }
+    }
+
+    #[test]
     fn spend_accepts_an_iou_payload_too() {
         // An `Iou` payload needs no separate liveness proof, its own
         // signature is the authorization.

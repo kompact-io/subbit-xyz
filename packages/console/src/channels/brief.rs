@@ -12,12 +12,12 @@
 //! which in turn is handed back across the wasm boundary as owned
 //! JSON, so nothing here can carry a lifetime into that.
 
-use cardano_sdk::Hash;
-use subbit_core::Hash28;
+use std::collections::{BTreeMap, BTreeSet};
+
+use subbit_core::{Hash28, VerifyingKey};
 use subbit_l1_dto::Constants;
 
 use crate::channels::reconcile::{self, Divergence};
-use crate::channels::status::is_mine;
 use crate::{Consumers, IouKeys, Keyring, Providers};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -82,7 +82,9 @@ impl Brief {
     }
 }
 
-pub fn brief(
+/// One `Brief`, for a single lookup (tests); many go through `Known`.
+#[cfg(test)]
+pub(crate) fn brief(
     constants: &Constants,
     consumers: &Consumers,
     iou_keys: &IouKeys,
@@ -90,40 +92,65 @@ pub fn brief(
     providers: &Providers,
     active_signer: Option<Hash28>,
 ) -> Brief {
-    let consumer_label = consumers
-        .effective(keyring)
-        .find(|(_, vkh)| *vkh == *constants.consumer())
-        .map(|(label, _)| label.clone());
+    Known::new(consumers, iou_keys, keyring).brief(constants, providers, active_signer)
+}
 
-    let iou_key_label = iou_keys
-        .effective(keyring)
-        .find(|(_, key)| *key == *constants.iou_key())
-        .map(|(label, _)| label.clone());
+/// Who this console knows, indexed once for many `brief`s (the lineage
+/// view asks for one per channel, thousands of them). Same answers as the
+/// per-call lookups: the first label in `effective` order wins.
+pub(crate) struct Known {
+    consumer_labels: BTreeMap<Hash28, String>,
+    iou_labels: BTreeMap<VerifyingKey, String>,
+    /// Consumer vkhs a keyring entry can sign for.
+    signers: BTreeSet<Hash28>,
+}
 
-    let mine = is_mine(constants, consumers, iou_keys, keyring);
+impl Known {
+    pub(crate) fn new(consumers: &Consumers, iou_keys: &IouKeys, keyring: &Keyring) -> Self {
+        let mut consumer_labels = BTreeMap::new();
+        for (label, vkh) in consumers.effective(keyring) {
+            consumer_labels.entry(vkh).or_insert_with(|| label.clone());
+        }
+        let mut iou_labels = BTreeMap::new();
+        for (label, key) in iou_keys.effective(keyring) {
+            iou_labels.entry(key).or_insert_with(|| label.clone());
+        }
+        Self {
+            consumer_labels,
+            iou_labels,
+            signers: keyring.consumer_signers().collect(),
+        }
+    }
 
-    let can_sign = keyring
-        .signing_key_for_consumer(Hash::<28>::from(<[u8; 28]>::from(*constants.consumer())))
-        .is_some()
-        || active_signer == Some(*constants.consumer());
-
-    let provider_matches =
-        reconcile::reconcile(constants, providers.by_provider(constants.provider()))
-            .into_iter()
-            .map(|m| ProviderMatch {
-                label: m.label.to_string(),
-                base_url: m.entry.base_url.clone(),
-                has_terms: m.entry.terms.is_some(),
-                divergences: m.divergences,
-            })
-            .collect();
-
-    Brief {
-        consumer_label,
-        iou_key_label,
-        mine,
-        can_sign,
-        provider_matches,
+    pub(crate) fn brief(
+        &self,
+        constants: &Constants,
+        providers: &Providers,
+        active_signer: Option<Hash28>,
+    ) -> Brief {
+        let consumer_label = self.consumer_labels.get(constants.consumer()).cloned();
+        let iou_key_label = self.iou_labels.get(constants.iou_key()).cloned();
+        // `is_mine`: the consumer or the iou key is one we know.
+        let mine = consumer_label.is_some() || iou_key_label.is_some();
+        let can_sign = self.signers.contains(constants.consumer())
+            || active_signer == Some(*constants.consumer());
+        let provider_matches =
+            reconcile::reconcile(constants, providers.by_provider(constants.provider()))
+                .into_iter()
+                .map(|m| ProviderMatch {
+                    label: m.label.to_string(),
+                    base_url: m.entry.base_url.clone(),
+                    has_terms: m.entry.terms.is_some(),
+                    divergences: m.divergences,
+                })
+                .collect();
+        Brief {
+            consumer_label,
+            iou_key_label,
+            mine,
+            can_sign,
+            provider_matches,
+        }
     }
 }
 

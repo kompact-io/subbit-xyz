@@ -3,7 +3,7 @@
 // promoted to alerts. A toast's clock pauses while the pointer or keyboard
 // focus is on it, so there is time to read (or select) it.
 import { onBeforeUnmount, watch } from "vue";
-import { TTL, dismiss, toasts } from "../toast.js";
+import { TTL, dismiss, toasts, toastHost } from "../toast.js";
 
 const timers = new Map(); // id -> { handle, left, started }
 
@@ -52,38 +52,41 @@ onBeforeUnmount(() => [...timers.keys()].forEach(stop));
 </script>
 
 <template>
-  <div
-    class="toasts"
-    role="region"
-    aria-label="Notifications"
-    aria-live="polite"
-  >
-    <TransitionGroup name="toast">
-      <div
-        v-for="t in toasts"
-        :key="t.id"
-        class="toast"
-        :class="t.kind"
-        :role="t.kind === 'error' ? 'alert' : 'status'"
-        @mouseenter="pause(t)"
-        @mouseleave="resume(t)"
-        @focusin="pause(t)"
-        @focusout="resume(t)"
-      >
-        <span class="msg">{{ t.text }}</span>
-        <span v-if="t.count > 1" class="count" :title="`${t.count} times`"
-          >×{{ t.count }}</span
+  <!-- Inside the open modal dialog, if any: outside it would be inert and covered. -->
+  <Teleport :to="toastHost || 'body'">
+    <div
+      class="toasts"
+      role="region"
+      aria-label="Notifications"
+      aria-live="polite"
+    >
+      <TransitionGroup name="toast">
+        <div
+          v-for="t in toasts"
+          :key="t.id"
+          class="toast"
+          :class="t.kind"
+          :role="t.kind === 'error' ? 'alert' : 'status'"
+          @mouseenter="pause(t)"
+          @mouseleave="resume(t)"
+          @focusin="pause(t)"
+          @focusout="resume(t)"
         >
-        <button
-          class="close"
-          type="button"
-          aria-label="Dismiss"
-          title="Dismiss"
-          @click="dismiss(t.id)"
-        >
-          ×
-        </button>
-      </div>
-    </TransitionGroup>
-  </div>
+          <span class="msg">{{ t.text }}</span>
+          <span v-if="t.count > 1" class="count" :title="`${t.count} times`"
+            >×{{ t.count }}</span
+          >
+          <button
+            class="close"
+            type="button"
+            aria-label="Dismiss"
+            title="Dismiss"
+            @click="dismiss(t.id)"
+          >
+            ×
+          </button>
+        </div>
+      </TransitionGroup>
+    </div>
+  </Teleport>
 </template>

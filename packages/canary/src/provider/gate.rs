@@ -56,7 +56,7 @@ impl Process {
     }
 }
 
-fn free_local_addr() -> anyhow::Result<SocketAddr> {
+pub(crate) fn free_local_addr() -> anyhow::Result<SocketAddr> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?)
 }

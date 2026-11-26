@@ -8,9 +8,7 @@
 //! (`subbit_cost::Catalog`) is deliberately not re-exported here --
 //! not a wire shape, depend on `subbit-cost` directly for it.
 
-pub use subbit_cost::dto::{
-    CLAIM_BUDGET_HEADER, CLAIM_COST_HEADER, Catalog, Cost, CostByEgress, ResourceInfo,
-};
+pub use subbit_cost::dto::{Catalog, Cost, CostByEgress, ResourceInfo};
 
 mod channel_id;
 pub use channel_id::ChannelId;

@@ -95,7 +95,6 @@ pub fn router(state: AppState) -> Router {
             Router::<AppState>::new()
                 // TODO :: Deprecate in favour of index
                 .route("/backings", post(handle_backings))
-                .route("/index", post(handle_index))
                 .route("/ious", get(handle_ious))
                 .route("/channels", get(handle_channels)),
         );
@@ -107,7 +106,10 @@ pub fn router(state: AppState) -> Router {
         // a proxy translating between them.
         .route(subbit_l2_dto::WELL_KNOWN_PATH, get(handle_terms))
         .with_state(state.clone())
-        .merge(subbit_telemetry::health_router(state))
+        .merge(subbit_telemetry::health_router(
+            state,
+            subbit_build_info::version_line!(),
+        ))
 }
 
 async fn handle_spend(
@@ -179,8 +181,38 @@ async fn run_spend_blocking(
 
 /// Plain JSON `Terms`, no headers required, no envelope: a consumer
 /// needs this before it can even address a resource.
+///
+/// Terms are public, read-only discovery data that separately hosted
+/// apps (the console, other consumers) fetch from the browser, so they
+/// are CORS-open to any origin. Nothing else the gate serves is.
 async fn handle_terms(State(state): State<AppState>) -> AxumResponse {
-    axum::Json(state.ctx.terms().clone()).into_response()
+    cors_open(axum::Json(state.ctx.terms().clone()).into_response())
+}
+
+/// Let any origin read `response` from a browser.
+fn cors_open(mut response: AxumResponse) -> AxumResponse {
+    response.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_open_allows_any_origin() {
+        let response = cors_open(axum::Json("x").into_response());
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
+            "*"
+        );
+    }
 }
 
 /// The one place a dialect-agnostic `Wire` becomes a real axum
@@ -224,25 +256,6 @@ fn decode_and_apply_backings(state: &AppState, body: &Bytes) -> Result<usize, Ad
 
 async fn handle_backings(State(state): State<AppState>, body: Bytes) -> AxumResponse {
     match decode_and_apply_backings(&state, &body) {
-        Err(e) => (e.status(), format!("err: {}", e)).into_response(),
-        Ok(_) => StatusCode::OK.into_response(),
-    }
-}
-
-/// Apply Index
-/// FIXME :: streamline handling. Does not need to be a standalone function.
-/// Naming is poor, typing is poor.
-#[tracing::instrument(skip_all, fields(channels), err(Debug))]
-fn decode_and_apply_index(state: &AppState, body: &Bytes) -> Result<usize, AdminError> {
-    let output = minicbor::decode::<subbit_index_dto::Channels>(body)?;
-    let channels = output.channels.len();
-    tracing::Span::current().record("channels", channels);
-    state.ctx.apply_output(output)?;
-    Ok(channels)
-}
-
-async fn handle_index(State(state): State<AppState>, body: Bytes) -> AxumResponse {
-    match decode_and_apply_index(&state, &body) {
         Err(e) => (e.status(), format!("err: {}", e)).into_response(),
         Ok(_) => StatusCode::OK.into_response(),
     }

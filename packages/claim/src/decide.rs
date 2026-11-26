@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use cardano_sdk::Input;
 use subbit_core::{Duration, Instant};
-use subbit_index_dto::OutputReference;
+use subbit_index_dto_http::OutputReference;
 use subbit_l1_dto::Stage;
 use subbit_tx::Channel;
 use subbit_tx::step::Want;

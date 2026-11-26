@@ -34,6 +34,17 @@ impl JsStamp {
         vanilla::response(&mut self.0, envelope).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// Apply a *failed* reply, whose envelope rides in the body as raw CBOR
+    /// (`bytes`), with the HTTP `status` it came with. A gate refusal carries
+    /// the channel's current status, so a page that is behind (fresh load,
+    /// another tab) syncs from it and can retry. Always throws, with the
+    /// refusal's reason, unless the reply turns out to be a success.
+    #[wasm_bindgen(js_name = failure)]
+    pub fn failure(&mut self, status: u16, bytes: &[u8]) -> Result<(), JsError> {
+        vanilla::response_failure(&mut self.0, status, bytes)
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
     #[wasm_bindgen(js_name = balance)]
     pub fn committed(&self) -> u64 {
         self.0.committed().unwrap_or(0)

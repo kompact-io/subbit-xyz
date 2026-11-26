@@ -89,6 +89,38 @@ struct Entry {
     /// (as `false`).
     #[serde(default)]
     is_provider: bool,
+    /// `key`'s verifying key and consumer hash, derived once. A derivation
+    /// is an ed25519 scalar multiplication, and every lookup by key
+    /// (labels, "is it mine", "can I sign") walks the whole keyring: with
+    /// hundreds of keys and thousands of channels, re-deriving per lookup
+    /// cost minutes per render.
+    #[serde(skip)]
+    derived: std::sync::OnceLock<(VerifyingKey, Hash28)>,
+}
+
+impl Entry {
+    fn new(key: SigningKeyHex, is_consumer: bool, is_iou: bool, is_provider: bool) -> Self {
+        Self {
+            key,
+            is_consumer,
+            is_iou,
+            is_provider,
+            derived: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn verifying_key(&self) -> VerifyingKey {
+        self.derived().0
+    }
+
+    fn consumer_hash(&self) -> Hash28 {
+        self.derived().1
+    }
+
+    fn derived(&self) -> &(VerifyingKey, Hash28) {
+        self.derived
+            .get_or_init(|| (self.key.verifying_key(), self.key.consumer_hash()))
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -121,16 +153,36 @@ impl Keyring {
         self.entries
             .iter()
             .filter(|(_, e)| e.is_consumer)
-            .map(|(label, e)| (label, e.key.consumer_hash()))
+            .map(|(label, e)| (label, e.consumer_hash()))
     }
 
     /// Every `is_iou`-flagged entry's label + verifying key -- the
     /// "populated by the keyring" half of `IouKeys::effective`.
+    /// Derives (and caches) the keys of up to `max` entries not derived yet;
+    /// returns whether all are. Lets a host spread the one-off cost (an ed25519
+    /// scalar multiplication per entry, hundreds of entries) over idle time
+    /// instead of paying it in the first render.
+    pub fn warm(&self, max: usize) -> bool {
+        let mut cold = self.entries.values().filter(|e| e.derived.get().is_none());
+        for e in cold.by_ref().take(max) {
+            e.derived();
+        }
+        cold.next().is_none()
+    }
+
+    /// The consumer vkhs this keyring can sign for (`signing_key_for_consumer`).
+    pub fn consumer_signers(&self) -> impl Iterator<Item = Hash28> + '_ {
+        self.entries
+            .values()
+            .filter(|e| e.is_consumer)
+            .map(|e| e.consumer_hash())
+    }
+
     pub fn iou_keys(&self) -> impl Iterator<Item = (&String, VerifyingKey)> {
         self.entries
             .iter()
             .filter(|(_, e)| e.is_iou)
-            .map(|(label, e)| (label, e.key.verifying_key()))
+            .map(|(label, e)| (label, e.verifying_key()))
     }
 
     /// Stores an existing signing key under `label`, flagged for the
@@ -163,15 +215,8 @@ impl Keyring {
         if is_iou && iou_keys.contains(&key.verifying_key()) {
             return Err(Error::KeyTaken(label));
         }
-        self.entries.insert(
-            label,
-            Entry {
-                key,
-                is_consumer,
-                is_iou,
-                is_provider,
-            },
-        );
+        self.entries
+            .insert(label, Entry::new(key, is_consumer, is_iou, is_provider));
         Ok(())
     }
 
@@ -225,7 +270,7 @@ impl Keyring {
         let target = Hash28::from(<[u8; 28]>::from(vkh));
         self.entries
             .values()
-            .find(|e| e.is_consumer && e.key.consumer_hash() == target)
+            .find(|e| e.is_consumer && e.consumer_hash() == target)
             .map(|e| cardano_sdk::SigningKey::from(e.key.to_bytes()))
     }
 
@@ -244,7 +289,7 @@ impl Keyring {
         let target = Hash28::from(<[u8; 28]>::from(vkh));
         self.entries
             .values()
-            .find(|e| e.is_provider && e.key.consumer_hash() == target)
+            .find(|e| e.is_provider && e.consumer_hash() == target)
             .map(|e| cardano_sdk::SigningKey::from(e.key.to_bytes()))
     }
 

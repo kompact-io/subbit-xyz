@@ -23,17 +23,22 @@ default = ["cli"]
 # Native test-driving bin -- "native build for testing / test-driving",
 # not the shipped frontend. Mirrors `subbit-stamp`'s own `cli` feature.
 cli = ["dep:clap"]
+# Talk to Floe over gRPC (as the canary does) instead of HTTP/JSON, for a Floe
+# whose HTTP side does not route `/submit`. Native CLI only.
+grpc = ["floe-client/grpc"]
 
 [dependencies]
 cardano-sdk = { workspace = true, features = ["serde"] }
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-l1-dto = { workspace = true, features = ["serde"] }
 subbit-l2-dto = { workspace = true, features = ["serde"] }
-# Bare (no native/grpc/wasm feature): just `cardano::search_all`/
-# `search_history` (generic over `floe_client::Backend`, so
-# `floe_client::http::json::Client` works too) + `lineage::reconstruct`.
-subbit-index = { workspace = true, default-features = false }
-subbit-index-dto = { workspace = true, features = ["std", "serde"] }
+# Lineage comes from `subbit-index` over HTTP (`Ctx::refresh_lineage`): the
+# client picks reqwest on native and gloo-net on wasm32 by target.
+subbit-index-client = { workspace = true, features = ["http-json"] }
+# Floe-mode lineage (`Ctx::refresh_*` with no index URL): the index's own
+# `state` + `ingest::tick`, run in-process; no `server` feature (wasm-safe).
+subbit-index = { workspace = true }
+subbit-index-dto-http = { workspace = true, features = ["std", "json"] }
 subbit-tx = { workspace = true, default-features = false, features = ["serde"] }
 subbit-floe = { workspace = true, features = ["submit", "subbit"] }
 # `subbit-tx` never touches a real clock (`Bounds` is a caller-supplied
@@ -42,11 +47,15 @@ subbit-floe = { workspace = true, features = ["submit", "subbit"] }
 # via this directly, same wasm32-safe drop-in for `std::time` as everywhere
 # else in this workspace that needs a clock on wasm.
 web-time.workspace = true
-floe-dto-http = { workspace = true, features = ["json"] }
+floe-dto-http = { workspace = true, features = ["json", "cbor"] }
 # `src/floe.rs`'s own Floe-wire-DTO -> `cardano_sdk::PlutusData` datum
 # conversion -- the same decode `subbit_tx::tx::Tx::outputs` uses in
 # production for a continuing output's own datum.
 minicbor_old.workspace = true
+# `Syncer::run` fetches the live set alongside the lineage (`future::join`).
+futures-util.workspace = true
+# The persisted sync state's envelope (`refresh::Envelope`).
+minicbor = { workspace = true, features = ["alloc", "derive"] }
 # Bare here (just the `Backend` trait + DTOs); the `[target.'cfg(
 # target_arch = "wasm32")'.dependencies]` entry below adds `http-json`
 # on top for wasm32 specifically, giving `floe_client::http::json::
@@ -129,7 +138,7 @@ tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 # outputs` uses in production for a continuing output, never used
 # outside tests here. `minicbor_old` itself is a real (non-dev)
 # dependency already, for `src/floe.rs`'s own use.
-minicbor = { workspace = true, features = ["alloc"] }
+# (`minicbor` itself is a regular dependency now: see above.)
 # Signs a real IOU for `admin`'s tests, so `try_verify` (real Ed25519)
 # actually passes -- same crate `subbit-core`'s own crypto tests sign
 # with directly.

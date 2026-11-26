@@ -387,6 +387,32 @@ mod tests {
     }
 
     #[test]
+    fn spend_body_is_a_neutral_spent() {
+        let ctx = ctx();
+        let (sk, pk) = cryptoxide::ed25519::keypair(&[3u8; 32]);
+        let key = VerifyingKey::from(pk);
+        let tag = Tag::from(b"t".to_vec());
+        ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 100);
+
+        let tbs = subbit_core::TagTbs::new(tag.clone(), 120).to_vec();
+        let signature = Signature::from(cryptoxide::ed25519::signature(&tbs, &sk));
+        let payload = Payload::ById {
+            channel_id: ChannelId {
+                iou_key: key,
+                tag: tag.clone(),
+            },
+            commit: Commit::Iou(subbit_core::Iou::new(120, signature)),
+        };
+
+        let mut headers = headers_for(&payload);
+        headers.insert(http::header::ACCEPT, "application/json".parse().unwrap());
+        let wire = ctx.handle_spend(&headers, "/resource");
+        let spent: subbit_gate_dto::Spent = serde_json::from_slice(&wire.body).unwrap();
+        assert_eq!(spent.channel_id, ChannelId { iou_key: key, tag });
+        assert_eq!(spent.status.spendable, Some(110));
+    }
+
+    #[test]
     fn pop_mac_payload_issues_a_fresh_mac() {
         let ctx = ctx();
         let (sk, pk) = cryptoxide::ed25519::keypair(&[4u8; 32]);
@@ -532,7 +558,7 @@ mod tests {
         // The application claimed 7 out of a 20 quote: 13 comes back.
         let payload = pop_auth(key, &sk, tag);
         let mut headers = headers_for(&payload);
-        headers.insert(subbit_l2_dto::CLAIM_COST_HEADER, "7".parse().unwrap());
+        headers.insert(subbit_gate_dto::COST_HEADER, "7".parse().unwrap());
         let wire = ctx.handle_refund(&headers, "/resource");
         let body = decode_settlement(&wire);
         let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;

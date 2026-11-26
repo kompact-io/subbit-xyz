@@ -159,6 +159,9 @@ fn apply_required(
     terms: &dyn TermsPolicy,
     required: Require,
 ) -> Result<(), Error> {
+    // A challenge answers a request that was not served (or a first contact that carried
+    // no payment, in which case nothing was charged): hand back any charge.
+    stamp.uncharge();
     let accept = required.accepts.into_iter().find(|a| a.scheme == SCHEME);
     if let Some(accept) = &accept
         && terms.on_terms(accept, accepted_cache.as_ref()) == TermsDecision::Accept
@@ -537,5 +540,41 @@ mod tests {
         // Still exactly what was first accepted -- the raised amount
         // never got in.
         assert_eq!(accepted.map(|a| a.amount), first_accepted.map(|a| a.amount));
+    }
+
+    /// x402 rejects with a corrective `PAYMENT-REQUIRED` challenge, which never goes
+    /// through `apply_reply`: the failed request's charge must still be handed back.
+    #[test]
+    fn a_challenge_hands_back_the_charge_of_the_request_it_answers() {
+        let mut stamp = stamp();
+        let mut accepted = None;
+        let envelope = request(&mut stamp, 30, subbit_accept(None));
+        assert!(!envelope.is_empty());
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 30));
+
+        let required = Require {
+            x402_version: 2,
+            error: None,
+            resource: subbit_l2_dto::dialect::x402::spec::ResourceInfo {
+                url: "https://example.com/resource".to_string(),
+                description: None,
+                mime_type: None,
+                service_name: None,
+                tags: None,
+                icon_url: None,
+            },
+            accepts: vec![subbit_accept(None)],
+            extensions: None,
+        };
+        let err = response(
+            &mut stamp,
+            &mut accepted,
+            &accept_always,
+            None,
+            Some(&encode(&required)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 0));
     }
 }

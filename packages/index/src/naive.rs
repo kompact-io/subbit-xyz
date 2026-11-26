@@ -161,3 +161,67 @@ pub fn rows_from_utxos(utxos: &[Utxo], cfg: &Config) -> Vec<Row> {
         });
     rows_from_channels(channels, cfg)
 }
+
+/// What can go wrong posting rows to the gate.
+#[derive(Debug, thiserror::Error)]
+pub enum PostError {
+    #[error(transparent)]
+    Wire(#[from] crate::wire::Error),
+    #[error("failed to encode rows: {0}")]
+    Encode(String),
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+    #[error("endpoint returned {status}: {body}")]
+    Status {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+}
+
+/// Outcome of a successful post.
+#[derive(Serialize)]
+pub struct Posted {
+    pub count: usize,
+    pub status: u16,
+}
+
+/// Posts flat (keytag -> backing) rows to the gate's naive
+/// `/v1/a/backings` route. The naive path's only link to the gate; the
+/// lineage index does not talk to the gate at all.
+#[derive(Clone)]
+pub struct Gate {
+    endpoint: Url,
+    http: reqwest::Client,
+}
+
+impl Gate {
+    pub fn new(endpoint: Url) -> Self {
+        Self {
+            endpoint,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub async fn send(&self, rows: Vec<Row>) -> Result<Posted, PostError> {
+        let count = rows.len();
+        let backings = crate::wire::rows_to_map(rows)?;
+        let body = minicbor::to_vec(&backings).map_err(|e| PostError::Encode(e.to_string()))?;
+        let resp = self
+            .http
+            .post(self.endpoint.clone())
+            .header("content-type", "application/cbor")
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        tracing::debug!(%status, endpoint = %self.endpoint, "response received");
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(PostError::Status { status, body });
+        }
+        Ok(Posted {
+            count,
+            status: status.as_u16(),
+        })
+    }
+}

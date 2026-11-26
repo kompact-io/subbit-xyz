@@ -2,7 +2,7 @@ use minicbor::{Decode, Encode};
 use redb::{TypeName, Value as RedbValue};
 use serde::{Deserialize, Serialize};
 use subbit_core::Iou;
-use subbit_index_dto::OutputReference;
+use subbit_index_dto_http::OutputReference;
 
 use crate::{Aux, Bucket};
 

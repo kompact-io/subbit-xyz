@@ -46,7 +46,7 @@ subbit-config = { workspace = true, features = ["clap"] }
 subbit-console = { workspace = true, default-features = false }
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-floe = { workspace = true }
-subbit-index = { workspace = true, features = ["native"] }
+subbit-index = { workspace = true, features = ["server"] }
 subbit-wallet = { workspace = true, default-features = false, features = [
   "tokio",
 ] }

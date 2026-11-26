@@ -17,6 +17,7 @@ import {
   replaceStore,
   goSettings,
   ensurePersistence,
+  fetchProvider,
 } from "../engine.js";
 import Wizard from "../components/Wizard.vue";
 import Tiles from "../components/Tiles.vue";
@@ -106,7 +107,7 @@ const finish = async () => {
     if (l && u) {
       // Terms are a bonus: if the provider is unreachable, keep the URL.
       try {
-        await s.providersFetch(l, u);
+        await fetchProvider(l, u, s);
       } catch (e) {
         s.providersSetUrl(l, u);
         note(`saved ${l} without terms: ${e?.message ?? e}`, true);

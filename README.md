@@ -12,9 +12,7 @@ subscriptions_.
 For more about Subbit.xyz, check out the [site](https://subbit.xyz) for an
 overview.
 
-Status: alpha, under active development towards
-[x402](https://github.com/coinbase/x402) compliance alongside Subbit's native
-("vanilla") dialect.
+Status: alpha, under active development.
 
 ## Repo
 
@@ -35,20 +33,20 @@ $ tree -L 1
 
 ## Orientation
 
-- **`packages/`** -- the Rust workspace.
+- **`packages/`** -- a mostly Rust workspace.
   - Provider side: `gate` (L2 request authentication/accounting, run as an axum
     service), `gate-client`, `claim` (settles channels on L1, spawned
     independently of `gate`), and the chain indexers `mock-index`/
     `naive-index`/`lineage-index`.
-  - Consumer side: `console` (wallet + tx-building engine and CLI -- the
+  - (Mostly) Consumer side: `console` (wallet + tx-building engine and CLI -- the
     shared library the CLI, wasm web UI, and `canary` all build on) and
     `stamp` (the client-side library that authenticates requests against a
     `gate`). `cli` is an older, now-largely-superseded consumer CLI, being
     folded into `console`.
   - Shared: `core`, `cost`, `config`, `tx`, `session`, `wallet`, `l1-dto`,
-    `l2-dto`, `index-dto`, `build-info`.
+    `l2-dto`, `index-dto-http`, `build-info`.
   - Testing: `canary` (load-test/e2e harness against real Cardano preprod --
-    see `canary-results.md`), `conformance` (Aiken/Rust cross-checks).
+    see `docs/design/canary.md`, `docs/canary-results.md`), `conformance` (Aiken/Rust cross-checks).
 - **`docs/`** -- `adrs/` (design decisions and their rationale), `design/`
   and `designs/` (specs, some in-progress), `glossary.md` (shared
   terminology).
@@ -71,8 +69,8 @@ cargo xtask build --release
 
 ```sh
 cargo xtask canary -- --help
-cargo xtask canary -- init --config canary-config.toml
-cargo xtask canary --release -- status --config canary-config.toml
+cargo xtask canary -- --config canary-config.toml init
+cargo xtask canary --release -- --config canary-config.toml status
 ```
 
 See `cargo xtask --help` for the available options.

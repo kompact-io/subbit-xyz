@@ -9,7 +9,7 @@
 //! item has reached a matched Terms' `confirmation_depth` yet), and
 //! `status` (whether a txo is this consumer's, and which actions it
 //! currently permits). `lineage` is the other half -- the full-history
-//! view, grouped by Constants/line (index-dto's own organization, kept
+//! view, grouped by Constants/line (subbit-index-dto-http's own organization, kept
 //! as-is -- see that module's doc on why), that *does* look at a whole
 //! line at once. `brief` labels a Constants' keys/provider for the
 //! widget `lineage` renders per Constants. Grouped under one `channels`
@@ -24,9 +24,13 @@ pub mod lineage;
 pub mod meta;
 pub mod reconcile;
 pub mod status;
+pub mod timeline;
 
 pub use brief::{Brief, ProviderMatch};
 pub use finality::is_final;
-pub use lineage::{ChannelRow, ConstantsLines, LineRow, LineView, LineageView};
+pub use lineage::{
+    ChannelRow, ConstantsLines, LineRow, LineView, LineageView, RowSort, RowsPage, RowsQuery,
+};
 pub use reconcile::{Divergence, Match, reconcile};
 pub use status::{Status, statuses};
+pub use timeline::{ChannelDetail, Entry as TimelineEntry, Step, StepView, Timeline};

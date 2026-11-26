@@ -8,7 +8,7 @@
 //
 // A message already showing is not stacked again: it gets a count and its
 // clock restarts. At most MAX show at once; the oldest makes way.
-import { reactive } from "vue";
+import { reactive, shallowRef } from "vue";
 
 export const MAX = 4;
 export const TTL = { info: 3500, success: 2200, error: 9000 };
@@ -35,3 +35,8 @@ export function dismiss(id) {
 }
 
 export const clear = () => toasts.splice(0, toasts.length);
+
+// Where the toast stack renders: the open modal dialog, if any, else the page.
+// A modal dialog makes everything outside it inert (and covers it), so toasts
+// raised while one is open must live inside it. `Modal.vue` sets this.
+export const toastHost = shallowRef(null);

@@ -1,10 +1,22 @@
 //! `Mule`: a decorator over a [`Wallet`] that tracks what it submits.
 //!
-//! - `utxos` leaves out inputs an unresolved tx already spends, so fuel can't
-//!   be double-picked between consecutive submissions;
-//! - `submit` tracks the tx, treating "the backend already has it" as success;
-//! - [`Mule::step`] resubmits what's due and observes what happened, and
-//!   [`Mule::await_resolved`] loops that until the txs resolve.
+//! Every submission goes one way. [`submit`](Wallet::submit) tracks the tx and makes
+//! its first attempt with the same function every later attempt uses, so a rejection
+//! means the same thing whether it came first or fifth:
+//!
+//! - what the backend says is classified once ([`Rejection`]), and becomes an
+//!   [`Outcome`] the [`Tracker`] acts on;
+//! - whether a tx can still land is decided only from what the chain shows (the status
+//!   of its inputs), never from the caller's own view;
+//! - how long to keep trying is the [`Policy`]'s alone.
+//!
+//! What comes out is a [`Resolution`]: `Landed`, `Dead`, `TimedOut`, or a terminal
+//! rejection the caller must act on by building a different tx. Callers read them from
+//! [`step`](Mule::step), [`await_resolved`](Mule::await_resolved) or
+//! [`take_resolved`](Mule::take_resolved); each is delivered once.
+//!
+//! `utxos` leaves out inputs an unresolved tx already spends, so fuel can't be
+//! double-picked between consecutive submissions.
 //!
 //! Time and sleeping come from a [`Clock`] the caller supplies, so this is the same
 //! code on tokio and in a browser.
@@ -29,10 +41,11 @@ use crate::wallet::Classify;
 /// What happened during one [`Mule::step`], for the caller to log or count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A due resubmission went out and was accepted.
+    /// An attempt went out and was accepted.
     Resubmitted(Hash<32>),
     /// The backend already has it; the next attempt is pushed out.
     AlreadyKnown(Hash<32>),
+    /// An attempt came back rejected. `rejection` says what, if anything, cures it.
     ResubmitFailed {
         id: Hash<32>,
         rejection: Rejection,
@@ -55,6 +68,9 @@ pub struct Mule<W: Wallet, B: Backend> {
     backend: B,
     clock: Clock,
     tracker: Tracker<Transaction<ReadyForSigning>>,
+    /// What a `submit` learned and nobody has read yet: handed on by the next `step`, or
+    /// taken by [`take_resolved`](Self::take_resolved).
+    undelivered: StepReport,
 }
 
 impl<W: Wallet, B: Backend> Mule<W, B> {
@@ -64,6 +80,7 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
             backend,
             clock,
             tracker: Tracker::new(policy),
+            undelivered: StepReport::default(),
         }
     }
 
@@ -85,54 +102,81 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         &self.tracker
     }
 
-    /// One pass: resubmit what's due, then observe if it's time.
+    /// Resolutions a `submit` produced that no `step` has handed on yet. A caller that
+    /// builds and submits in a loop reads these after each submit, to react at once.
+    pub fn take_resolved(&mut self) -> Vec<(Hash<32>, Resolution)> {
+        std::mem::take(&mut self.undelivered.resolved)
+    }
+
+    /// The one place an attempt is made and classified: the first submit of a tx, and
+    /// every resubmit after it.
+    async fn attempt(&mut self, id: Hash<32>, at: Duration, report: &mut StepReport) {
+        let Some(tx) = self.tracker.get(&id) else {
+            return;
+        };
+        let (outcome, event) = match self.wallet.submit(tx).await {
+            Ok(_) => (Outcome::Accepted, Event::Resubmitted(id)),
+            Err(e) => {
+                let rejection = e.rejection();
+                let message = e.to_string();
+                let outcome = match &rejection {
+                    Rejection::AlreadyKnown => Outcome::AlreadyKnown,
+                    Rejection::MissingInput(_) => Outcome::MissingInput,
+                    Rejection::NotYetValid { wait } => Outcome::NotYetValid(*wait),
+                    Rejection::Oversize { limit } => {
+                        Outcome::Terminal(Resolution::Oversize { limit: *limit })
+                    }
+                    Rejection::Refused => Outcome::Terminal(Resolution::Refused(message.clone())),
+                    Rejection::Unavailable => Outcome::Unavailable,
+                };
+                let event = match rejection {
+                    Rejection::AlreadyKnown => Event::AlreadyKnown(id),
+                    rejection => Event::ResubmitFailed {
+                        id,
+                        rejection,
+                        message,
+                    },
+                };
+                (outcome, event)
+            }
+        };
+        if let Some(resolution) = self.tracker.resubmitted(&id, outcome, at) {
+            report.resolved.push((id, resolution));
+        }
+        report.events.push(event);
+    }
+
+    /// Asks the chain about every tracked input and resolves what that settles.
+    async fn observe(&mut self, at: Duration, report: &mut StepReport) {
+        let inputs = self.tracker.inputs();
+        match observe::status(&mut self.backend, &inputs).await {
+            Ok(status) => {
+                let obs = Observation {
+                    landed: BTreeSet::new(),
+                    status,
+                };
+                report.resolved.extend(self.tracker.observe(&obs, at));
+            }
+            Err(e) => {
+                report.events.push(Event::ObserveFailed(e.to_string()));
+                report.resolved.extend(self.tracker.expire(at));
+            }
+        }
+    }
+
+    /// One pass: attempt what's due, then observe if it's time.
     pub async fn step(&mut self) -> StepReport {
-        let mut report = StepReport::default();
+        let mut report = std::mem::take(&mut self.undelivered);
         let at = self.clock.now();
 
         for id in self.tracker.due_resubmits(at) {
-            let Some(tx) = self.tracker.get(&id) else {
-                continue;
-            };
-            let (outcome, event) = match self.wallet.submit(tx).await {
-                Ok(_) => (Outcome::Accepted, Event::Resubmitted(id)),
-                Err(e) => match e.rejection() {
-                    Rejection::AlreadyKnown => (Outcome::AlreadyKnown, Event::AlreadyKnown(id)),
-                    rejection => (
-                        if matches!(rejection, Rejection::MissingInput(_)) {
-                            Outcome::MissingInput
-                        } else {
-                            Outcome::Failed
-                        },
-                        Event::ResubmitFailed {
-                            id,
-                            rejection,
-                            message: e.to_string(),
-                        },
-                    ),
-                },
-            };
-            self.tracker.resubmitted(&id, outcome, at);
-            report.events.push(event);
+            self.attempt(id, at, &mut report).await;
         }
 
         if self.tracker.observe_due(at) {
-            let inputs = self.tracker.inputs();
-            match observe::status(&mut self.backend, &inputs).await {
-                Ok(status) => {
-                    let obs = Observation {
-                        landed: BTreeSet::new(),
-                        status,
-                    };
-                    report.resolved = self.tracker.observe(&obs, at);
-                }
-                Err(e) => {
-                    report.events.push(Event::ObserveFailed(e.to_string()));
-                    report.resolved = self.tracker.expire(at);
-                }
-            }
+            self.observe(at, &mut report).await;
         } else {
-            report.resolved = self.tracker.expire(at);
+            report.resolved.extend(self.tracker.expire(at));
         }
         report
     }
@@ -204,17 +248,23 @@ impl<W: Wallet, B: Backend> Wallet for Mule<W, B> {
         self.wallet.sign_tx(tx).await
     }
 
+    /// Tracks `tx` and makes its first attempt. Never fails: whatever the backend says is
+    /// recorded, and what it means for the tx comes out as a [`Resolution`].
     async fn submit(&mut self, tx: &Transaction<ReadyForSigning>) -> Result<Hash<32>, Self::Error> {
         let id = tx.id();
-        match self.wallet.submit(tx).await {
-            Ok(_) => {}
-            // The backend already has this exact tx: it is in flight, which is
-            // what tracking it means. Not an error.
-            Err(e) if e.rejection() == Rejection::AlreadyKnown => {}
-            Err(e) => return Err(e),
-        }
+        let at = self.clock.now();
         let inputs = tx.inputs().chain(tx.collaterals()).collect();
-        self.tracker.track(id, tx.clone(), inputs, self.clock.now());
+        self.tracker.track(id, tx.clone(), inputs, at);
+        // The first attempt is the same operation as every later one. Its tx is due now.
+        let mut report = StepReport::default();
+        self.attempt(id, at, &mut report).await;
+        // A `MissingInput` asks to be observed now: that is how a spent input is told
+        // from one that is merely not visible yet.
+        if self.tracker.observe_due(at) {
+            self.observe(at, &mut report).await;
+        }
+        self.undelivered.events.append(&mut report.events);
+        self.undelivered.resolved.append(&mut report.resolved);
         Ok(id)
     }
 }
@@ -360,24 +410,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_other_first_submit_error_is_returned_untracked() {
-        let (mut sub, chain, _spent, _clock, tx) = setup(Policy::DEFAULT);
-        chain
-            .borrow_mut()
-            .submits
-            .push_back(Err("MaxTxSizeUTxO".into()));
-        assert!(sub.submit(&tx).await.is_err());
-        assert!(sub.tracker().is_empty());
-    }
-
-    #[tokio::test]
     async fn a_spend_by_another_tx_is_dead_at_once() {
         let (mut sub, _chain, spent, clock, tx) = setup(Policy::DEFAULT);
         sub.submit(&tx).await.unwrap();
         spent.spend(fuel(), Hash::<32>::from([7u8; 32]));
         clock.advance(Duration::from_secs(5));
         let report = sub.step().await;
-        assert_eq!(report.resolved, vec![(tx.id(), Resolution::Dead)]);
+        assert_eq!(
+            report.resolved,
+            vec![(
+                tx.id(),
+                Resolution::Dead {
+                    inputs: BTreeSet::from([fuel()])
+                }
+            )]
+        );
     }
 
     #[tokio::test]
@@ -402,13 +449,25 @@ mod tests {
 
     #[tokio::test]
     async fn resubmits_when_due_and_backs_off_when_already_known() {
-        let (mut sub, chain, _spent, clock, tx) = setup(Policy::DEFAULT);
+        // A policy that grows the wait after a duplicate report; `DEFAULT` keeps it at 20s.
+        let policy = Policy {
+            already_known: super::super::Backoff::doubling(
+                Duration::from_secs(20),
+                Duration::from_secs(80),
+            ),
+            ..Policy::DEFAULT
+        };
+        let (mut sub, chain, _spent, clock, tx) = setup(policy);
         sub.submit(&tx).await.unwrap();
         assert_eq!(chain.borrow().submitted, 1);
 
         clock.advance(Duration::from_secs(20));
         let r = sub.step().await;
-        assert_eq!(r.events, vec![Event::Resubmitted(tx.id())]);
+        // The first attempt's event rides along once, then the resubmit's own.
+        assert_eq!(
+            r.events,
+            vec![Event::Resubmitted(tx.id()), Event::Resubmitted(tx.id())]
+        );
 
         chain
             .borrow_mut()
@@ -426,9 +485,146 @@ mod tests {
 
     #[tokio::test]
     async fn gives_up_when_nothing_resolves() {
-        let (mut sub, _chain, _spent, _clock, tx) = setup(Policy::QUICK);
+        let (mut sub, _chain, _spent, _clock, tx) = setup(Policy::DEFAULT);
         sub.submit(&tx).await.unwrap(); // everything stays Live
         let done = sub.await_resolved(&[tx.id()]).await;
         assert_eq!(done, vec![(tx.id(), Resolution::TimedOut)]);
+    }
+
+    /// amaru's wording for an input it does not know, naming the test's fuel input.
+    fn missing(input: &Input) -> String {
+        assert_eq!(input, &fuel());
+        format!(
+            "rejected by amaru: failed to hydrate validation context: unknown (but required) \
+             transaction input or reference input: {}",
+            subbit_floe::OutRef {
+                tx_hash: [4u8; 32],
+                index: 0
+            }
+        )
+    }
+
+    /// A first submit that is refused for a reason waiting cannot cure resolves at once,
+    /// and is not tracked: the caller must build a different tx.
+    #[tokio::test]
+    async fn a_first_submit_the_backend_refuses_resolves_without_being_tracked() {
+        let (mut sub, chain, _spent, _clock, tx) = setup(Policy::DEFAULT);
+        chain
+            .borrow_mut()
+            .submits
+            .push_back(Err("rejected by amaru: script failed".into()));
+        assert_eq!(sub.submit(&tx).await.unwrap(), tx.id());
+        let resolved = sub.take_resolved();
+        assert!(matches!(
+            resolved.as_slice(),
+            [(id, Resolution::Refused(_))] if *id == tx.id()
+        ));
+        assert!(sub.tracker().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_first_submit_that_is_too_big_resolves_oversize() {
+        let (mut sub, chain, _spent, _clock, tx) = setup(Policy::DEFAULT);
+        chain.borrow_mut().submits.push_back(Err(
+            "MaxTxSizeUTxO Mismatch {supplied: 20000, expected: 16384}".into(),
+        ));
+        sub.submit(&tx).await.unwrap();
+        assert_eq!(
+            sub.take_resolved(),
+            vec![(
+                tx.id(),
+                Resolution::Oversize {
+                    limit: Some(16_384)
+                }
+            )]
+        );
+        assert!(sub.tracker().is_empty());
+    }
+
+    /// The regression behind a 10-minute stall: an input spent by another tx makes the
+    /// backend say "unknown input", exactly as one it has not seen yet would. Only the
+    /// chain can tell them apart, and it is asked at once, on the first submit.
+    #[tokio::test]
+    async fn a_first_submit_missing_a_spent_input_is_dead_at_once() {
+        let (mut sub, chain, spent, _clock, tx) = setup(Policy::DEFAULT);
+        spent.spend(fuel(), Hash::<32>::from([7u8; 32]));
+        chain.borrow_mut().submits.push_back(Err(missing(&fuel())));
+        sub.submit(&tx).await.unwrap();
+        assert_eq!(
+            sub.take_resolved(),
+            vec![(
+                tx.id(),
+                Resolution::Dead {
+                    inputs: BTreeSet::from([fuel()])
+                }
+            )]
+        );
+        assert!(sub.in_flight_inputs().is_empty());
+    }
+
+    /// ...and an input the chain still shows as unspent is lag: keep trying, bounded only
+    /// by the `Policy`.
+    #[tokio::test]
+    async fn a_first_submit_missing_a_live_input_is_waited_on_until_the_policy_gives_up() {
+        let (mut sub, chain, _spent, _clock, tx) = setup(Policy::DEFAULT);
+        chain.borrow_mut().submits.push_back(Err(missing(&fuel())));
+        sub.submit(&tx).await.unwrap();
+        assert!(sub.take_resolved().is_empty());
+        assert!(sub.tracker().contains(&tx.id()));
+        let done = sub.await_resolved(&[tx.id()]).await;
+        assert_eq!(done, vec![(tx.id(), Resolution::TimedOut)]);
+    }
+
+    /// The same rejection means the same thing on a resubmit as on the first attempt.
+    #[tokio::test]
+    async fn a_resubmit_is_classified_exactly_like_a_first_submit() {
+        let (mut sub, chain, spent, clock, tx) = setup(Policy::DEFAULT);
+        sub.submit(&tx).await.unwrap();
+        assert!(sub.take_resolved().is_empty());
+        spent.spend(fuel(), Hash::<32>::from([7u8; 32]));
+        chain.borrow_mut().submits.push_back(Err(missing(&fuel())));
+        clock.advance(Duration::from_secs(20));
+        let report = sub.step().await;
+        assert_eq!(
+            report.resolved,
+            vec![(
+                tx.id(),
+                Resolution::Dead {
+                    inputs: BTreeSet::from([fuel()])
+                }
+            )]
+        );
+    }
+
+    /// A validity interval that has not opened is waited out, not retried at the usual pace.
+    #[tokio::test]
+    async fn a_tx_that_is_not_yet_valid_waits_for_its_interval() {
+        let (mut sub, chain, _spent, clock, tx) = setup(Policy::DEFAULT);
+        chain.borrow_mut().submits.push_back(Err(
+            "rejected by amaru: current slot 100 not within transaction validity interval [140, +\u{221e})"
+                .into(),
+        ));
+        sub.submit(&tx).await.unwrap();
+        assert_eq!(chain.borrow().submitted, 1);
+        clock.advance(Duration::from_secs(40));
+        sub.step().await;
+        assert_eq!(chain.borrow().submitted, 1, "still inside the wait");
+        clock.advance(Duration::from_secs(6));
+        sub.step().await;
+        assert_eq!(chain.borrow().submitted, 2);
+    }
+
+    /// What a `submit` learned is handed on once: by `take_resolved`, or the next `step`.
+    #[tokio::test]
+    async fn a_resolution_is_delivered_once() {
+        let (mut sub, chain, _spent, _clock, tx) = setup(Policy::DEFAULT);
+        chain
+            .borrow_mut()
+            .submits
+            .push_back(Err("rejected by amaru: script failed".into()));
+        sub.submit(&tx).await.unwrap();
+        let report = sub.step().await;
+        assert_eq!(report.resolved.len(), 1);
+        assert!(sub.take_resolved().is_empty());
     }
 }

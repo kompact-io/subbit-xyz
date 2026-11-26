@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use http::{HeaderMap, HeaderName};
 use pingora::prelude::*;
 use serde::{Deserialize, Serialize};
-pub use subbit_gate_client::{Client, Outcome, TermsError};
+pub use subbit_gate_client::{Admitted, Client, Refused, TermsError};
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -75,11 +75,14 @@ pub async fn terms(client: &Client) -> Result<(u16, Vec<u8>), TermsError> {
 
 /// Reads the consumer's own auth header(s) + path off `session` and
 /// asks `subbit-gate` to spend. Hands the auth headers back too,
-/// alongside the outcome, so the caller can reuse them for the
+/// alongside the result, so the caller can reuse them for the
 /// eventual refund without re-reading `session`.
-pub async fn check(client: &Client, session: &Session) -> (HeaderMap, Outcome) {
+pub async fn check(
+    client: &Client,
+    session: &Session,
+) -> (HeaderMap, Result<Admitted, Box<Refused>>) {
     let path = session.req_header().uri.path();
     let headers = auth_headers(&session.req_header().headers);
-    let outcome = client.spend(path, &headers).await;
-    (headers, outcome)
+    let admitted = client.spend_checked(path, &headers).await;
+    (headers, admitted)
 }

@@ -87,6 +87,13 @@ pub struct ActionRow {
 }
 
 /// The staged queue, as one view.
+/// A submitted tx not yet seen on chain.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct InFlightRow {
+    pub id: String,
+    pub tx_url: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QueueView {
     pub opens: BTreeMap<String, Open>,
@@ -96,6 +103,8 @@ pub struct QueueView {
     pub actions: Vec<ActionRow>,
     /// Tx ids built and submitted, not yet confirmed.
     pub in_flight: Vec<Hash<32>>,
+    /// `in_flight`, each with a link to it in the chosen explorer.
+    pub in_flight_rows: Vec<InFlightRow>,
     /// Whether anything is staged to submit.
     pub ready: bool,
 }
@@ -118,9 +127,38 @@ pub struct Ctx {
     assets: crate::Assets,
     #[serde(default)]
     metas: crate::channels::meta::ChannelMetas,
-    /// Last Floe snapshot -- session-only, never persisted.
+    /// Live txos of the last Floe fetch -- session-only, never persisted.
     #[serde(skip)]
-    history: Option<floe_dto_http::query::SearchUtxosResponse>,
+    live: Option<Vec<Utxo>>,
+    /// The incremental view `lineage()` reads, whichever the source: synced
+    /// from `subbit-index` in index mode, or from `local` in Floe mode.
+    /// Not part of the store: a host carries it across reloads with
+    /// `sync_state_export`/`sync_state_import`.
+    #[serde(skip)]
+    follower: subbit_index_client::Follower,
+    /// Floe mode: the in-process `IndexState` ticked from Floe (the index
+    /// server's own cache, run locally). Carried like `follower`.
+    #[serde(skip)]
+    local: crate::refresh::LocalIndex,
+    /// Bumped whenever the lineage source changes, so a refresh begun before
+    /// the change cannot land after it.
+    #[serde(skip)]
+    sync_epoch: u64,
+    /// A `RefreshJob` is out and not yet finished.
+    #[serde(skip)]
+    refreshing: bool,
+    /// A submit works on a copy of the queue (`submit_begin`).
+    #[serde(skip)]
+    submitting: bool,
+}
+
+/// Where `Ctx::lineage` is computed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum LineageSource {
+    /// A `subbit-index` server at `config.index_url`.
+    Index,
+    /// Floe directly, reconstructed locally.
+    Floe,
 }
 
 impl Ctx {
@@ -269,48 +307,21 @@ impl Ctx {
 
     // --- Queue (plan section I) ----------------------------------------
 
+    /// Hands the queue the chain's current utxos. The queue is long-lived and owns replacing
+    /// them (see `Queue::replace_utxos`); this never rebuilds it.
     pub fn queue_refresh_txos(&mut self, network: &str, utxos: impl IntoIterator<Item = Utxo>) {
         let network_parameters =
             subbit_tx::NetworkParameters::for_network(network).unwrap_or_else(|_| {
                 subbit_tx::NetworkParameters::for_network("preprod").expect("preprod always parses")
             });
-        let old_settings = self.queue.settings().clone();
-        let mut settings = subbit_tx::queue::Settings::new(
-            network_parameters,
-            old_settings.build_config().clone(),
-        );
-        if let Some((input, output)) = old_settings.reference_utxo().cloned() {
-            let _ = settings.set_reference_utxo(input, output);
-        }
-        if let Some(change_address) = old_settings.change_address().cloned() {
-            settings.set_change_address(change_address);
-        }
-
-        let opens: Vec<Open> = self.queue.opens().values().cloned().collect();
-        // Drained by `Ref`, not a frozen `Input` -- a want staged
-        // `propose_by_id` (`Ref::ById`) re-resolves against whichever
-        // utxo backs its channel in the *new* set below, surviving
-        // that channel's own utxo having moved since it was staged
-        // (e.g. a concurrent `subbit-claim` Sub/Settle on the same
-        // channel). A want staged plain `propose` (`Ref::ByInput`)
-        // keeps the old behavior: gone if that exact utxo is gone.
-        let wants = self.queue.drain_wants();
-
-        let mut queue = Queue::from_settings(settings);
-        let mut map = BTreeMap::new();
-        for utxo in utxos {
-            if let Ok((input, output)) = crate::floe::to_input_output(&utxo) {
-                map.insert(input, output);
-            }
-        }
-        let _ = queue.add_utxos(map);
-        for open in opens {
-            queue.add_open(open);
-        }
-        for (r, want) in wants {
-            let _ = queue.propose_ref(r, want);
-        }
-        self.queue = queue;
+        let map: BTreeMap<_, _> = utxos
+            .into_iter()
+            .filter_map(|utxo| crate::floe::to_input_output(&utxo).ok())
+            .collect();
+        self.queue
+            .settings_mut()
+            .set_network_parameters(network_parameters);
+        let _ = self.queue.replace_utxos(map);
     }
 
     pub fn queue_txos(&self) -> &BTreeMap<Input, Channel> {
@@ -326,23 +337,19 @@ impl Ctx {
         )
     }
 
-    pub fn channels_lineage(
+    pub fn channels_lineage<'a>(
         &self,
-        items: Vec<Utxo>,
-        ledger_tip: floe_dto_http::query::ChainPoint,
+        tip_height: u64,
+        channels: impl IntoIterator<Item = &'a subbit_index_dto_http::Channel>,
         default_confirmation_depth: u32,
         active_signer: Option<Hash28>,
     ) -> crate::LineageView {
-        let output = subbit_index::lineage::reconstruct(
-            items,
-            ledger_tip,
-            &subbit_floe::ChannelSpec {
-                validator_hash: <[u8; 28]>::from(subbit_tx::VALIDATOR.hash),
-                min_ada_buffer: subbit_tx::MIN_ADA_BUFFER,
-            },
-        );
+        // Indexed once, not per channel: see `Known`.
+        let known =
+            crate::channels::brief::Known::new(&self.consumers, &self.iou_keys, &self.keyring);
         crate::channels::lineage::group(
-            output,
+            tip_height,
+            channels,
             |constants| {
                 self.providers
                     .by_provider(constants.provider())
@@ -350,17 +357,8 @@ impl Ctx {
                     .find_map(|(_, entry)| entry.terms.as_ref().map(|t| t.confirmation_depth))
                     .unwrap_or(default_confirmation_depth)
             },
-            |constants| {
-                crate::channels::brief::brief(
-                    constants,
-                    &self.consumers,
-                    &self.iou_keys,
-                    &self.keyring,
-                    &self.providers,
-                    active_signer,
-                )
-            },
-            |constants, n| self.amount_text(constants.asset(), n),
+            |constants| known.brief(constants, &self.providers, active_signer),
+            |constants, n| self.amount_display(constants.asset(), n),
             self.queue.channels(),
         )
     }
@@ -405,6 +403,7 @@ impl Ctx {
     /// per transaction, so an action already queued for it is replaced;
     /// that earlier action's name is returned so a UI can say so.
     pub fn queue_want(&mut self, keytag: &str, want: Want) -> Result<Option<&'static str>, Error> {
+        self.editable()?;
         let replaced = self
             .queue
             .wants()
@@ -469,6 +468,35 @@ impl Ctx {
             .settings_mut()
             .set_reference_utxo(input, output)
             .map_err(|e| Error::Queue(e.to_string()))
+    }
+
+    /// As `queue_set_reference_utxo`, for one already in typed form (found among the
+    /// wallet's own utxos rather than a Floe snapshot).
+    pub fn queue_set_reference_utxo_typed(
+        &mut self,
+        input: Input,
+        output: Output,
+    ) -> Result<(), Error> {
+        self.queue
+            .settings_mut()
+            .set_reference_utxo(input, output)
+            .map_err(|e| Error::Queue(e.to_string()))
+    }
+
+    /// Points the queue at a reference script among `utxos`, the wallet's own.
+    ///
+    /// `upload_reference_script` puts one at the wallet's own address by default, which
+    /// the search over the validator's address (`resolve_reference`) never
+    /// sees. `Err` if none of `utxos` carries the validator.
+    pub fn resolve_reference_among(
+        &mut self,
+        utxos: &BTreeMap<Input, Output>,
+    ) -> Result<(), Error> {
+        let (input, output) =
+            subbit_tx::validator::find_reference_script(utxos).ok_or_else(|| {
+                Error::Queue("no reference script among the wallet's own utxos".to_string())
+            })?;
+        self.queue_set_reference_utxo_typed(input, output)
     }
 
     pub fn queue_reference_utxo(&self) -> Option<&(Input, Output)> {
@@ -578,12 +606,51 @@ impl Ctx {
             ..self.config.clone()
         };
         candidate.network_id()?;
+        if candidate.floe_url != self.config.floe_url || candidate.network != self.config.network {
+            self.sync_reset();
+        }
         self.config = candidate;
         Ok(())
     }
 
+    /// Where lineage is pulled from. The held view is dropped: it belongs
+    /// to the old index.
+    pub fn config_set_index(&mut self, url: String) {
+        self.config.index_url = url.trim().to_string();
+        self.sync_reset();
+    }
+
+    /// Forgets everything synced (view, points, the local Floe cache) and
+    /// orphans any refresh still running.
+    fn sync_reset(&mut self) {
+        self.follower = subbit_index_client::Follower::new();
+        self.local.clear();
+        self.sync_epoch += 1;
+    }
+
+    /// Where `lineage()` comes from: the index server when an index URL is
+    /// set, else Floe directly.
+    pub fn lineage_source(&self) -> LineageSource {
+        if self.config.index_url.trim().is_empty() {
+            LineageSource::Floe
+        } else {
+            LineageSource::Index
+        }
+    }
+
     pub fn config_set_provider_mode(&mut self, on: bool) {
         self.config.provider_mode = on;
+    }
+
+    /// The global default for showing tags: text, best effort (`true`),
+    /// or exact hex. Channels with their own choice keep it.
+    pub fn config_set_tags_as_text(&mut self, on: bool) {
+        self.config.display.tags_as_text = on;
+    }
+
+    /// How things are shown (`config::Display`), all at once.
+    pub fn config_set_display(&mut self, display: crate::Display) {
+        self.config.display = display;
     }
 
     pub(crate) fn require_provider_mode(&self) -> Result<(), Error> {
@@ -655,22 +722,149 @@ impl Ctx {
         crate::fmt::amount(&self.assets.class(asset), n)
     }
 
+    /// `n` of `asset` for reading in a view, per the display settings
+    /// (precision, notation), e.g. `10.5 usd`. Not for anything parsed back:
+    /// that is `amount_text`, which is exact.
+    pub fn amount_display(&self, asset: &subbit_core::Asset, n: u64) -> String {
+        let class = self.assets.class(asset);
+        let d = &self.config.display;
+        format!(
+            "{} {}",
+            crate::fmt::number(&class, n, d.precision, d.notation),
+            class.symbol
+        )
+    }
+
+    /// `asset` named for a person: its symbol, then what it is on chain.
+    pub fn asset_text(&self, asset: &subbit_core::Asset) -> String {
+        let symbol = self.assets.class(asset).symbol;
+        match asset {
+            subbit_core::Asset::Lovelace => format!("{symbol} (lovelace)"),
+            subbit_core::Asset::Native { hash, name } => {
+                format!("{symbol} ({hash}.{})", hex::encode(name))
+            }
+        }
+    }
+
     // --- Per-channel extras ---------------------------------------------
 
     pub fn channel_meta(&self, keytag: &str) -> crate::ChannelMeta {
         self.metas.get(keytag)
     }
 
-    /// Show this channel's tag as text (`true`) or hex.
-    pub fn channel_set_tag_unicode(&mut self, keytag: &str, on: bool) {
-        self.metas.update(keytag, |e| e.is_tag_unicode = on);
+    /// Whether `keytag`'s tag is shown as text: its own choice if it made
+    /// one, else the global `config::Display::tags_as_text`.
+    pub fn tag_as_text(&self, keytag: &str) -> bool {
+        self.metas
+            .get(keytag)
+            .meta
+            .tag_as_text
+            .unwrap_or(self.config.display.tags_as_text)
     }
 
-    // --- Floe snapshot -----------------------------------------------------
+    /// Whether `keytag` is shown differently from the global default.
+    pub fn tag_overridden(&self, keytag: &str) -> bool {
+        self.tag_as_text(keytag) != self.config.display.tags_as_text
+    }
 
-    /// The one Floe fetch every view is computed from: full history at
-    /// every whitelisted validator, kept as this session's snapshot, with
-    /// its live subset loaded into the queue. Returns the live txo count.
+    /// Show this channel's tag as text (`true`) or hex. Choosing what the
+    /// global default already shows clears the channel's override (and with
+    /// it, its record), so it follows the default from then on.
+    pub fn channel_set_tag_unicode(&mut self, keytag: &str, on: bool) {
+        let global = self.config.display.tags_as_text;
+        self.metas
+            .update(keytag, |e| e.tag_as_text = (on != global).then_some(on));
+    }
+
+    /// One channel in full -- every line, every txo -- for a details view
+    /// (`LineageView::detail`). `id` is a `ChannelRow::id`.
+    ///
+    /// Numbers and times follow `config::Display`; `tz_offset_min` is the
+    /// viewer's minutes east of UTC, for absolute times. `display` overrides
+    /// display settings for this view only (a partial `config::Display` as
+    /// JSON, e.g. `{"time":"absolute","group_repeats":false}`); nothing is stored.
+    pub fn channel_detail(
+        &self,
+        id: &str,
+        default_confirmation_depth: u32,
+        active_signer: Option<Hash28>,
+        tz_offset_min: i32,
+        display: Option<&str>,
+    ) -> Result<crate::ChannelDetail, Error> {
+        let view = self.lineage(default_confirmation_depth, active_signer)?;
+        let d = &self.display_with(display)?;
+        let now_ms = crate::time::now().as_millis() as u64;
+        let slot_ms = self.slot_clock()?;
+        let class = |a: &subbit_core::Asset| self.assets.class(a);
+        let render = crate::channels::timeline::Render {
+            number: &|a, n| crate::fmt::number(&class(a), n, d.precision, d.notation),
+            delta: &|a, x, y| crate::fmt::delta(&class(a), x, y, d.precision, d.notation),
+            when: &|ms| crate::fmt::when(ms, now_ms, d.time, tz_offset_min),
+            datetime: &|ms| crate::fmt::datetime(ms, tz_offset_min),
+            slot_ms: &slot_ms,
+            tx_url: &|tx| d.explorer.tx_url(&self.config.network, tx),
+            group_repeats: d.group_repeats,
+        };
+        let mut detail = view
+            .timeline_detail(id, &render)
+            .ok_or_else(|| Error::UnknownChannel(id.to_string()))?;
+        if let Some(c) = view.channels.iter().find(|c| c.id() == id) {
+            detail.asset_text = self.asset_text(c.constants.asset());
+        }
+        Ok(detail)
+    }
+
+    /// The channels whose keytag is `keytag`, as rows: usually one, but the
+    /// same keytag can recur under another consumer, provider or close period.
+    pub fn channels_with_keytag(
+        &self,
+        keytag: &str,
+        default_confirmation_depth: u32,
+        active_signer: Option<Hash28>,
+    ) -> Result<Vec<crate::ChannelRow>, Error> {
+        let view = self.lineage(default_confirmation_depth, active_signer)?;
+        Ok(view
+            .rows()
+            .into_iter()
+            .filter(|r| r.keytag == keytag)
+            .collect())
+    }
+
+    /// The display settings with `overrides` (a partial `config::Display`,
+    /// JSON) laid over them, without storing anything.
+    fn display_with(&self, overrides: Option<&str>) -> Result<crate::Display, Error> {
+        let Some(overrides) = overrides.filter(|o| !o.trim().is_empty()) else {
+            return Ok(self.config.display.clone());
+        };
+        let bad = |e: serde_json::Error| Error::Display(e.to_string());
+        let mut base = serde_json::to_value(&self.config.display).map_err(bad)?;
+        let over: serde_json::Value = serde_json::from_str(overrides).map_err(bad)?;
+        if let (Some(b), Some(o)) = (base.as_object_mut(), over.as_object()) {
+            for (k, v) in o {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(base).map_err(bad)
+    }
+
+    /// A slot's start in unix ms, for this network. Every channel txo is
+    /// after Shelley, where a slot is a second, so it is `slot + offset`
+    /// seconds, the offset read off the network's own `posix_to_slot`.
+    fn slot_clock(&self) -> Result<impl Fn(u64) -> u64, Error> {
+        let network = cardano_sdk::Network::try_from(self.config.network.as_str())
+            .map_err(|e| Error::Network(e.to_string()))?;
+        let params = cardano_sdk::ProtocolParameters::from(network);
+        let t0 = 1_700_000_000u64; // any post-Shelley moment
+        let offset = t0 as i64 - params.posix_to_slot(std::time::Duration::from_secs(t0)) as i64;
+        Ok(move |slot: u64| ((slot as i64 + offset) as u64) * 1000)
+    }
+
+    // --- Floe + index snapshots ----------------------------------------
+
+    /// The Floe fetch the queue is built from: the live txos at every
+    /// whitelisted validator, kept as this session's snapshot and loaded
+    /// into the queue. Returns the live txo count. (Lineage is separate:
+    /// `refresh_lineage`.)
     pub async fn refresh(
         &mut self,
         backend: &mut impl floe_client::Backend,
@@ -679,57 +873,367 @@ impl Ctx {
         if validators.is_empty() {
             validators.insert(subbit_tx::VALIDATOR.hash);
         }
-        let (items, ledger_tip) = crate::discover_history(backend, &validators)
+        let live = crate::discover_live(backend, &validators)
             .await
             .map_err(|e| Error::Floe(e.to_string()))?;
-        let live: Vec<Utxo> = items
-            .iter()
-            .filter(|u| u.spent_by.is_none())
-            .cloned()
-            .collect();
         let n = live.len();
         let network = self.config.network.clone();
-        self.queue_refresh_txos(&network, live);
-        self.history = Some(floe_dto_http::query::SearchUtxosResponse {
-            items,
-            ledger_tip,
-            next_token: None,
-        });
+        self.queue_refresh_txos(&network, live.clone());
+        self.live = Some(live);
         Ok(n)
     }
 
-    /// Full lineage of the last `refresh`.
+    /// Starts a refresh: copies out what the fetching needs, so the `Ctx`
+    /// is not borrowed while it runs. Run the job (`RefreshJob::run`), then
+    /// hand it back to `refresh_finish`, always, even if the run failed.
+    /// `live` also refetches Floe's live set (the queue's source), not just
+    /// the lineage. One refresh at a time.
+    pub fn refresh_begin(&mut self, live: bool) -> Result<crate::RefreshJob, Error> {
+        if self.refreshing {
+            return Err(Error::RefreshBusy);
+        }
+        let lineage = match self.lineage_source() {
+            LineageSource::Index => crate::refresh::LineageJob::Index {
+                url: self.config.index_url.trim().to_string(),
+                follower: self.follower.clone(),
+            },
+            LineageSource::Floe => crate::refresh::LineageJob::Floe {
+                state: self.local.handle(),
+                follower: self.follower.clone(),
+            },
+        };
+        self.refreshing = true;
+        Ok(crate::RefreshJob {
+            epoch: self.sync_epoch,
+            floe_url: self.config.floe_url.clone(),
+            validators: self.whitelist.hashes().clone(),
+            want_live: live,
+            lineage,
+            live: None,
+            error: None,
+        })
+    }
+
+    /// Folds a finished job in. The live set (if fetched) loads into the
+    /// queue and the lineage follower is replaced, with whatever progress a
+    /// failed run made kept. Returns the live txo count (`0` for a
+    /// lineage-only refresh), or the run's error. A job begun before the
+    /// source was changed is dropped (`Error::RefreshStale`).
+    pub fn refresh_finish(&mut self, job: crate::RefreshJob) -> Result<usize, Error> {
+        self.refreshing = false;
+        if job.epoch != self.sync_epoch {
+            return Err(Error::RefreshStale);
+        }
+        let mut n = 0;
+        if let Some(live) = job.live {
+            n = live.len();
+            let network = self.config.network.clone();
+            self.queue_refresh_txos(&network, live.clone());
+            self.live = Some(live);
+        }
+        self.follower = job.lineage.into_follower();
+        match job.error {
+            Some(e) => Err(e),
+            None => Ok(n),
+        }
+    }
+
+    /// Both fetches every UI refresh needs: Floe's live set (queue), then
+    /// the lineage from the active source (`lineage_source`). Returns the
+    /// live txo count. The live half is applied even if the lineage fetch
+    /// fails. `fork` makes Floe-mode `ReadTx` calls concurrent (see
+    /// `RefreshJob::run`).
+    ///
+    /// Index mode pulls channel changes from the configured `subbit-index`
+    /// into the follower: a delta when it holds a view, a full sync
+    /// otherwise or after `Gone`. Floe mode runs the index's own ingest
+    /// locally (`subbit_index::ingest::tick`): the first refresh fetches the
+    /// history and resolves each end-marker's spending tx (8 `ReadTx` in
+    /// flight at once); later ones fetch only what changed since a point a
+    /// few blocks behind the tip, and resolve only newly spent channels.
+    pub async fn refresh_all<B: floe_client::Backend>(
+        &mut self,
+        backend: &mut B,
+        fork: Option<subbit_index::ingest::Fork<B>>,
+    ) -> Result<usize, Error> {
+        let mut job = self.refresh_begin(true)?;
+        job.run(backend, fork).await;
+        self.refresh_finish(job)
+    }
+
+    /// `refresh_all` without the live set: lineage only.
+    pub async fn refresh_lineage<B: floe_client::Backend>(
+        &mut self,
+        backend: &mut B,
+        fork: Option<subbit_index::ingest::Fork<B>>,
+    ) -> Result<usize, Error> {
+        let mut job = self.refresh_begin(false)?;
+        job.run(backend, fork).await;
+        self.refresh_finish(job)?;
+        Ok(self.follower.view().len())
+    }
+
+    /// The sync state as bytes, to keep across reloads (`sync_state_import`):
+    /// the follower (index mode) or the local Floe cache (Floe mode), tagged
+    /// with what it is the state of. Empty before anything has synced.
+    /// Compact CBOR; its size is dominated by one entry per channel at the
+    /// validator, not by anything of ours.
+    pub fn sync_state_export(&self) -> Vec<u8> {
+        crate::refresh::export_state(
+            self.lineage_source() == LineageSource::Index,
+            self.sync_key(),
+            &self.follower,
+            &self.local,
+        )
+    }
+
+    /// Resumes from `sync_state_export` bytes. Returns whether they were
+    /// used: bytes for another source, URL or network, or that do not decode
+    /// (or are stale in any way), are ignored and the next refresh starts
+    /// from scratch. Call it before the first refresh; it replaces whatever
+    /// was synced.
+    pub fn sync_state_import(&mut self, bytes: &[u8]) -> bool {
+        if self.refreshing {
+            return false;
+        }
+        let Some((follower, state)) = crate::refresh::import_state(
+            bytes,
+            self.lineage_source() == LineageSource::Index,
+            &self.sync_key(),
+        ) else {
+            return false;
+        };
+        self.sync_reset();
+        self.follower = follower;
+        if let Some(state) = state {
+            self.local.set(state);
+        }
+        true
+    }
+
+    /// What a sync service (`crate::Syncer`, e.g. in a Web Worker) needs to
+    /// keep this console's view in step: the source, and the Floe endpoint
+    /// and validators for the live set. Cheap; a host sends it with every
+    /// refresh, and the service drops its state when the key changes.
+    pub fn sync_config(&self) -> crate::SyncConfig {
+        crate::SyncConfig {
+            key: self.sync_key(),
+            index_url: match self.lineage_source() {
+                LineageSource::Index => Some(self.config.index_url.trim().to_string()),
+                LineageSource::Floe => None,
+            },
+            floe_url: self.config.floe_url.clone(),
+            validators: self.whitelist.hashes().iter().copied().collect(),
+        }
+    }
+
+    /// Folds in one `crate::Batch` from a sync service (as bytes): view
+    /// changes into the mirrored follower `lineage()` reads, and a live set
+    /// (if any) into the queue. Short and synchronous, whatever the size of
+    /// the sync. Returns `false`, changing nothing, for a batch synced for
+    /// another source, URL or network (one still in flight from before a
+    /// settings change).
+    pub fn sync_merge(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+        let batch: crate::Batch =
+            minicbor::decode(bytes).map_err(|e| Error::Index(format!("sync batch: {e}")))?;
+        if batch.key != self.sync_key() {
+            return Ok(false);
+        }
+        self.follower.merge(batch.delta);
+        if let Some(live) = batch.live {
+            let network = self.config.network.clone();
+            self.queue_refresh_txos(&network, live.clone());
+            self.live = Some(live);
+        }
+        self.finalize_seen_in_flight();
+        Ok(true)
+    }
+
+    /// A submitted tx is tracked as in flight until the submit that sent it
+    /// sees it land. If that submit never finishes (the page closed, the
+    /// wait failed), nothing else clears it, and the queue is saved. So:
+    /// any in-flight tx that made a channel txo the index now knows has
+    /// landed, whoever saw it. Not during a submit: that one settles its own.
+    /// Returns how many were cleared.
+    pub fn finalize_seen_in_flight(&mut self) -> usize {
+        if self.submitting || !self.queue.in_flight() {
+            return 0;
+        }
+        let pending: BTreeSet<String> = self.queue.in_flight_ids().map(|h| h.to_string()).collect();
+        let seen: Vec<String> = self
+            .follower
+            .view()
+            .values()
+            .flat_map(|c| c.lines.iter())
+            .flat_map(|l| l.0.iter())
+            .map(|i| i.txo_ref.tx_hash.to_string())
+            .filter(|h| pending.contains(h))
+            .collect();
+        let ids: Vec<Hash<32>> = self
+            .queue
+            .in_flight_ids()
+            .filter(|h| seen.contains(&h.to_string()))
+            .collect();
+        for id in &ids {
+            self.queue.finalize(*id);
+        }
+        ids.len()
+    }
+
+    /// Stops tracking an in-flight tx without waiting for it (one that
+    /// will never be seen, e.g. an end with no channel txo after it).
+    pub fn queue_forget_in_flight(&mut self, id: Hash<32>) -> Result<bool, Error> {
+        self.editable()?;
+        Ok(self.queue.finalize(id))
+    }
+
+    /// Starts a submit without borrowing this `Ctx` across it: returns a
+    /// working copy (everything a submit reads and writes; not the synced
+    /// view) for `sync_and_submit` to run on, and refuses queue edits here
+    /// (`Error::SubmitBusy`, see `editable`) until `submit_finish` folds the
+    /// copy back. One submit at a time.
+    pub fn submit_begin(&mut self) -> Result<Ctx, Error> {
+        self.editable()?;
+        self.submitting = true;
+        Ok(Ctx {
+            keyring: self.keyring.clone(),
+            consumers: self.consumers.clone(),
+            iou_keys: self.iou_keys.clone(),
+            providers: self.providers.clone(),
+            queue: self.queue.clone(),
+            whitelist: self.whitelist.clone(),
+            wallet: self.wallet.clone(),
+            config: self.config.clone(),
+            assets: self.assets.clone(),
+            metas: self.metas.clone(),
+            live: self.live.clone(),
+            follower: subbit_index_client::Follower::new(),
+            local: crate::refresh::LocalIndex::default(),
+            sync_epoch: self.sync_epoch,
+            refreshing: false,
+            submitting: false,
+        })
+    }
+
+    /// Ends a submit: the working copy's queue (picks, in-flight txs,
+    /// rollbacks) and live set replace this one's, whether it succeeded or not.
+    pub fn submit_finish(&mut self, work: Ctx) {
+        self.submitting = false;
+        self.queue = work.queue;
+        self.live = work.live;
+    }
+
+    /// `Err(SubmitBusy)` while a submit holds a copy of the queue: a host
+    /// checks it before any queue edit.
+    pub fn editable(&self) -> Result<(), Error> {
+        if self.submitting {
+            Err(Error::SubmitBusy)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `Keyring::warm`: derive up to `max` more keyring keys ahead of need;
+    /// true once all are.
+    pub fn warm_keys(&self, max: usize) -> bool {
+        self.keyring.warm(max)
+    }
+
+    /// Whether `lineage()` has anything to show (a sync or a merge landed).
+    pub fn sync_has_view(&self) -> bool {
+        self.follower.ledger_tip().is_some()
+    }
+
+    /// What the synced state is the state of: the index URL, or the Floe
+    /// URL and network.
+    fn sync_key(&self) -> String {
+        match self.lineage_source() {
+            LineageSource::Index => self.config.index_url.trim().to_string(),
+            LineageSource::Floe => {
+                format!("{} {}", self.config.floe_url.trim(), self.config.network)
+            }
+        }
+    }
+
+    /// Full lineage as of the last refresh. The index serves every
+    /// well-formed channel at the validator; nothing is filtered here, as
+    /// the view groups by `Constants` and flags what is ours via `Brief`.
+    /// Reads the follower in place: nothing of the synced view is cloned.
     pub fn lineage(
         &self,
         default_confirmation_depth: u32,
         active_signer: Option<Hash28>,
     ) -> Result<crate::LineageView, Error> {
-        let h = self.history.as_ref().ok_or(Error::NotFetched)?;
+        let tip = self.follower.ledger_tip().ok_or(Error::NotFetched)?;
         let mut view = self.channels_lineage(
-            h.items.clone(),
-            h.ledger_tip.clone(),
+            tip.height,
+            self.follower.view().values(),
             default_confirmation_depth,
             active_signer,
         );
+        let now_ms = crate::time::now().as_millis() as u64;
         for c in &mut view.channels {
-            c.is_tag_unicode = self.metas.get(&c.keytag).meta.is_tag_unicode;
+            c.is_tag_unicode = self.tag_as_text(&c.keytag);
+            c.tag_overridden = self.tag_overridden(&c.keytag);
             c.tag_text = crate::tag_text(c.constants.tag(), c.is_tag_unicode);
+            let class = self.assets.class(c.constants.asset());
+            for l in &mut c.lines {
+                if let Some(item) = &l.current {
+                    let elapsed = crate::channels::timeline::elapsed(&l.items);
+                    l.cells =
+                        self.state_cells(&item.stage, elapsed, l.can.is_some(), &class, now_ms);
+                    l.state_text = l.cells.text();
+                }
+            }
         }
         Ok(view)
+    }
+
+    /// A line's state for the table, per `config::Display::state`.
+    fn state_cells(
+        &self,
+        stage: &subbit_index_dto_http::Stagish,
+        elapsed: bool,
+        live: bool,
+        class: &crate::settings::assets::AssetClass,
+        now_ms: u64,
+    ) -> crate::channels::lineage::StateCells {
+        use crate::channels::timeline::{amounts, stage_name, stage_symbol};
+        let d = &self.config.display;
+        let st = &d.state;
+        let num = |n| crate::fmt::number(class, n, d.precision, d.notation);
+        let stage_text = if st.short_stage {
+            if elapsed { "↩" } else { stage_symbol(stage) }
+        } else if elapsed {
+            "Elapsed"
+        } else {
+            stage_name(stage)
+        };
+        let (funds, subbed) = match amounts(stage) {
+            Some((f, s)) => (st.funds.then(|| num(f)), st.subbed.then(|| num(s))),
+            None => (None, None),
+        };
+        let unit =
+            (st.currency && (funds.is_some() || subbed.is_some())).then(|| class.symbol.clone());
+        let elapse = match stage {
+            subbit_index_dto_http::Stagish::Closed { elapse_at, .. } if live && st.elapse => {
+                Some(crate::fmt::when(*elapse_at, now_ms, d.time, 0))
+            }
+            _ => None,
+        };
+        crate::channels::lineage::StateCells {
+            stage: stage_text.to_string(),
+            funds,
+            subbed,
+            unit,
+            elapse,
+        }
     }
 
     /// Points the queue at a reference script live in the last snapshot:
     /// a known provider's published one first, else one we host ourselves.
     pub fn resolve_reference(&mut self) -> Result<crate::ReferenceSource, Error> {
-        let live: Vec<Utxo> = self
-            .history
-            .as_ref()
-            .ok_or(Error::NotFetched)?
-            .items
-            .iter()
-            .filter(|u| u.spent_by.is_none())
-            .cloned()
-            .collect();
+        let live: Vec<Utxo> = self.live.clone().ok_or(Error::NotFetched)?;
         let candidates: Vec<(String, subbit_l2_dto::Terms)> = self
             .providers
             .iter()
@@ -834,6 +1338,7 @@ impl Ctx {
     /// Queues an `Open` from a provider's `Terms` (asset, provider key,
     /// close period all come from there). Returns the new channel's keytag.
     pub fn queue_open(&mut self, req: OpenRequest) -> Result<String, Error> {
+        self.editable()?;
         let entry = self
             .providers
             .iter()
@@ -854,8 +1359,7 @@ impl Ctx {
         }
         let iou_key = self.iou_by_label(&req.iou)?;
         let keytag = iou_key.to_string() + &req.tag.to_string();
-        self.metas
-            .update(&keytag, |e| e.is_tag_unicode = req.is_tag_unicode);
+        self.channel_set_tag_unicode(&keytag, req.is_tag_unicode);
         self.queue_add_open(
             req.tag,
             terms.asset,
@@ -934,10 +1438,7 @@ impl Ctx {
                 let c = o.channel();
                 OpenRow {
                     keytag: keytag.clone(),
-                    tag_text: crate::tag_text(
-                        c.constants().tag(),
-                        self.metas.get(keytag).meta.is_tag_unicode,
-                    ),
+                    tag_text: crate::tag_text(c.constants().tag(), self.tag_as_text(keytag)),
                     provider: c.constants().provider().to_string(),
                     amount: c.variables().amount(),
                     amount_text: self.amount_text(c.constants().asset(), c.variables().amount()),
@@ -952,6 +1453,18 @@ impl Ctx {
             open_rows,
             actions: self.action_rows(),
             in_flight: self.queue.in_flight_ids().collect(),
+            in_flight_rows: self
+                .queue
+                .in_flight_ids()
+                .map(|h| InFlightRow {
+                    id: h.to_string(),
+                    tx_url: self
+                        .config
+                        .display
+                        .explorer
+                        .tx_url(&self.config.network, &h.to_string()),
+                })
+                .collect(),
             ready: self.queue.has_staged(),
         }
     }
@@ -1053,6 +1566,45 @@ impl Ctx {
 mod tests {
     use super::*;
 
+    /// The wallet's own address, where `upload_reference_script` puts the validator by
+    /// default: a plain output carrying the script.
+    fn own_utxos(with_script: bool) -> BTreeMap<Input, Output> {
+        let address: cardano_sdk::Address<cardano_sdk::address::kind::Any> =
+            cardano_sdk::Address::new(
+                cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+                cardano_sdk::Credential::from_key(Hash::<28>::from([3u8; 28])),
+            )
+            .into();
+        let mut utxos = BTreeMap::new();
+        // An ordinary output, which must never be mistaken for the script.
+        utxos.insert(
+            Input::new(Hash::<32>::from([1u8; 32]), 0),
+            Output::to(address.clone()),
+        );
+        if with_script {
+            utxos.insert(
+                Input::new(Hash::<32>::from([2u8; 32]), 0),
+                Output::to(address).with_plutus_script(subbit_tx::VALIDATOR.script.clone()),
+            );
+        }
+        utxos
+    }
+
+    #[test]
+    fn a_reference_script_in_the_wallets_own_utxos_is_found() {
+        let mut ctx = Ctx::default();
+        assert!(ctx.queue_reference_utxo().is_none());
+        ctx.resolve_reference_among(&own_utxos(true)).unwrap();
+        let (input, _) = ctx.queue_reference_utxo().expect("reference set");
+        assert_eq!(input.transaction_id(), Hash::<32>::from([2u8; 32]));
+    }
+
+    #[test]
+    fn without_one_the_wallets_utxos_are_an_error_and_nothing_is_set() {
+        let mut ctx = Ctx::default();
+        assert!(ctx.resolve_reference_among(&own_utxos(false)).is_err());
+        assert!(ctx.queue_reference_utxo().is_none());
+    }
     #[test]
     fn json_roundtrips() {
         let mut ctx = Ctx::default();
@@ -1175,11 +1727,142 @@ mod tests {
         ctx.channel_set_tag_unicode(&keytag, true);
 
         let restored: Ctx = serde_json::from_str(&serde_json::to_string(&ctx).unwrap()).unwrap();
-        assert!(restored.channel_meta(&keytag).meta.is_tag_unicode);
+        assert_eq!(restored.channel_meta(&keytag).meta.tag_as_text, Some(true));
+        assert!(restored.tag_as_text(&keytag));
         assert!(
-            !restored.channel_meta("unknown").meta.is_tag_unicode,
-            "default is false"
+            !restored.tag_as_text("unknown"),
+            "the global default is hex"
         );
+    }
+
+    #[test]
+    fn global_tag_default_with_per_channel_overrides() {
+        let mut ctx = ctx_with_provider();
+        assert!(!ctx.config().display.tags_as_text, "hex by default");
+        let open = |ctx: &mut Ctx, tag: &str, is_tag_unicode| {
+            ctx.queue_open(OpenRequest {
+                tag: Tag::from(tag.as_bytes().to_vec()),
+                provider: "p".into(),
+                iou: "k".into(),
+                consumer: Hash28::from([1u8; 28]),
+                amount: 1_000_000,
+                is_tag_unicode,
+            })
+            .unwrap()
+        };
+        // Opened as hex under a hex default: nothing to record.
+        let a = open(&mut ctx, "aa", false);
+        assert_eq!(ctx.channel_meta(&a).meta.tag_as_text, None);
+        // Opened as text: an override.
+        let b = open(&mut ctx, "bb", true);
+        assert_eq!(ctx.channel_meta(&b).meta.tag_as_text, Some(true));
+        assert!(ctx.tag_overridden(&b) && !ctx.tag_overridden(&a));
+
+        // The global default moves every channel without its own choice.
+        ctx.config_set_tags_as_text(true);
+        assert!(ctx.tag_as_text(&a) && ctx.tag_as_text(&b));
+        assert!(!ctx.tag_overridden(&a) && !ctx.tag_overridden(&b));
+        let texts = |ctx: &Ctx| {
+            let mut v: Vec<String> = ctx
+                .queue_view()
+                .open_rows
+                .into_iter()
+                .map(|r| r.tag_text)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(texts(&ctx), vec!["aa", "bb"]);
+
+        // Flipping a channel away from the default records an override ...
+        ctx.channel_set_tag_unicode(&a, false);
+        assert_eq!(ctx.channel_meta(&a).meta.tag_as_text, Some(false));
+        assert!(ctx.tag_overridden(&a));
+        assert_eq!(texts(&ctx), vec![hex::encode("aa"), "bb".into()]);
+        // ... and flipping it back to the default clears it.
+        ctx.channel_set_tag_unicode(&a, true);
+        assert_eq!(ctx.channel_meta(&a).meta.tag_as_text, None);
+
+        // The global default persists with the store.
+        let restored: Ctx = serde_json::from_str(&serde_json::to_string(&ctx).unwrap()).unwrap();
+        assert!(restored.config().display.tags_as_text);
+    }
+
+    #[test]
+    fn a_view_can_override_display_settings_without_storing_them() {
+        let ctx = Ctx::default();
+        let d = ctx
+            .display_with(Some(r#"{"time":"absolute","group_repeats":false}"#))
+            .unwrap();
+        assert_eq!(d.time, crate::fmt::TimeStyle::Absolute);
+        assert!(!d.group_repeats);
+        assert_eq!(d.precision, ctx.config().display.precision, "the rest kept");
+        assert!(ctx.config().display.group_repeats, "nothing stored");
+        assert_eq!(ctx.display_with(None).unwrap(), ctx.config().display);
+        assert!(ctx.display_with(Some(r#"{"time":"sideways"}"#)).is_err());
+    }
+
+    #[test]
+    fn state_cells_follow_the_display_settings() {
+        use subbit_index_dto_http::Stagish;
+        let mut ctx = Ctx::default();
+        let class = ctx.assets.class(&subbit_core::Asset::Lovelace);
+        let opened = Stagish::Opened {
+            amount: 2_239_000,
+            subbed: 20_910_000,
+        };
+        let sym = &class.symbol;
+        assert_eq!(
+            ctx.state_cells(&opened, false, true, &class, 0).text(),
+            format!("Opened 2.239 · 20.91 {sym}")
+        );
+        let mut d = ctx.config.display.clone();
+        d.state.short_stage = true;
+        d.state.currency = false;
+        d.state.subbed = false;
+        ctx.config_set_display(d.clone());
+        assert_eq!(
+            ctx.state_cells(&opened, false, true, &class, 0).text(),
+            "● 2.239"
+        );
+        d.state.funds = false;
+        ctx.config_set_display(d);
+        assert_eq!(ctx.state_cells(&opened, false, true, &class, 0).text(), "●");
+        assert_eq!(
+            ctx.state_cells(&Stagish::Ended, true, false, &class, 0)
+                .text(),
+            "↩",
+            "an end from Closed reads as elapsed"
+        );
+        let closed = Stagish::Closed {
+            amount: 1,
+            subbed: 0,
+            elapse_at: 240_000,
+        };
+        assert_eq!(
+            ctx.state_cells(&closed, false, true, &class, 0).text(),
+            "○ ↩ in 4m"
+        );
+        assert_eq!(
+            ctx.state_cells(&closed, false, false, &class, 0).text(),
+            "○",
+            "elapse only while live"
+        );
+    }
+
+    #[test]
+    fn old_store_text_flag_still_means_text() {
+        // A store from before the global default: `is_tag_unicode: true`,
+        // and no `display` in its config.
+        let mut json = serde_json::to_value(Ctx::default()).unwrap();
+        json["metas"] = serde_json::json!({
+            "entries": [{ "channel": "kt", "meta": { "is_tag_unicode": true } }]
+        });
+        json["config"].as_object_mut().unwrap().remove("display");
+        let ctx: Ctx = serde_json::from_value(json).unwrap();
+        assert!(!ctx.config().display.tags_as_text);
+        assert!(ctx.tag_as_text("kt") && ctx.tag_overridden("kt"));
+        assert!(!ctx.tag_as_text("other"));
     }
 
     #[test]
@@ -1193,6 +1876,17 @@ mod tests {
         ctx.config_set_floe(" http://x ".into(), "mainnet".into())
             .unwrap();
         assert_eq!(ctx.config().floe_url, "http://x");
+        assert_eq!(ctx.lineage_source(), LineageSource::Floe);
+        ctx.config_set_index(" http://i ".into());
+        assert_eq!(ctx.config().index_url, "http://i");
+        assert_eq!(ctx.lineage_source(), LineageSource::Index);
+        let epoch = ctx.sync_epoch;
+        ctx.config_set_index("".into());
+        assert_eq!(ctx.lineage_source(), LineageSource::Floe);
+        assert!(
+            ctx.sync_epoch > epoch,
+            "a source change orphans running refreshes"
+        );
         assert!(ctx.config().matches_wallet_network(1));
         assert!(!ctx.config().matches_wallet_network(0));
 
@@ -1215,6 +1909,39 @@ mod tests {
             ctx.providers_ingest("q".into(), "http://q".into(), "{", 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn keys_warm_up_a_slice_at_a_time() {
+        let mut ctx = Ctx::default();
+        for i in 1..=3u8 {
+            ctx.keyring_add(
+                format!("k{i}"),
+                SigningKeyHex::from_seed([i; 32]),
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+        }
+        assert!(!ctx.warm_keys(2));
+        assert!(ctx.warm_keys(2));
+        assert!(ctx.warm_keys(0));
+    }
+
+    #[test]
+    fn a_submit_works_on_a_copy_and_locks_the_queue_meanwhile() {
+        let mut ctx = Ctx::default();
+        let work = ctx.submit_begin().unwrap();
+        assert!(matches!(ctx.submit_begin(), Err(Error::SubmitBusy)));
+        assert!(matches!(
+            ctx.queue_want("kt", Want::Close),
+            Err(Error::SubmitBusy)
+        ));
+        assert!(work.editable().is_ok());
+        ctx.submit_finish(work);
+        assert!(ctx.editable().is_ok());
+        assert!(ctx.submit_begin().is_ok());
     }
 
     #[test]

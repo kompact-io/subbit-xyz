@@ -14,7 +14,7 @@
 //! (`admin`), and building, signing and submitting (`tx`).
 
 mod config;
-pub use config::Config;
+pub use config::{Config, Display};
 
 mod fmt;
 pub use fmt::{
@@ -31,13 +31,14 @@ pub use error::Error;
 mod settings;
 pub use settings::{
     AssetClass, Assets, Consumers, IouKeys, Keyring, ManualTerms, ProviderEntry, Providers,
-    ReferenceSource, SigningKeyHex, WalletView, Whitelist, discover_history,
+    ReferenceSource, SigningKeyHex, WalletView, Whitelist, discover_live,
 };
 
 mod channels;
 pub use channels::{
-    Brief, ChannelRow, ConstantsLines, Divergence, LineRow, LineView, LineageView, Match,
-    ProviderMatch, Status, is_final,
+    Brief, ChannelDetail, ChannelRow, ConstantsLines, Divergence, LineRow, LineView, LineageView,
+    Match, ProviderMatch, RowSort, RowsPage, RowsQuery, Status, Step, StepView, Timeline,
+    TimelineEntry, is_final,
     meta::{ChannelMeta, Extras},
     reconcile, statuses,
 };
@@ -58,7 +59,9 @@ mod sleep;
 mod time;
 
 mod ctx;
-pub use ctx::{ActionRow, Ctx, OpenRequest, OpenRow, ProviderRow, QueueView};
+mod refresh;
+pub use ctx::{ActionRow, Ctx, LineageSource, OpenRequest, OpenRow, ProviderRow, QueueView};
+pub use refresh::{BATCH_CHANNELS, Batch, Progress, RefreshJob, SyncConfig, Syncer};
 
 mod admin;
 

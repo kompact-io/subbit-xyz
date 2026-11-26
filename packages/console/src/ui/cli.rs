@@ -31,7 +31,7 @@ pub fn run() -> Result<(), Error> {
     let result = runtime.block_on(async {
         let mut ctx = load(&cli.path)?;
         let mut dirty = false;
-        let result = dispatch(cli.cmd, &mut ctx, &r, &mut dirty).await;
+        let result = dispatch(cli.cmd, &mut ctx, &r, &mut dirty, &cli.path).await;
         // Even a failed submit has moved the queue (rollbacks): persist first.
         if dirty {
             save(&ctx, &cli.path)?;
@@ -44,12 +44,26 @@ pub fn run() -> Result<(), Error> {
     result
 }
 
-async fn dispatch(cmd: Cmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Result<(), Error> {
+async fn dispatch(
+    cmd: Cmd,
+    ctx: &mut Ctx,
+    r: &Render,
+    dirty: &mut bool,
+    store: &std::path::Path,
+) -> Result<(), Error> {
     match cmd {
         Cmd::Config(c) => match c {
-            ConfigCmd::Show => r.out(ctx.config())?,
+            ConfigCmd::Show => {
+                r.note(format!("lineage source: {:?}", ctx.lineage_source()));
+                r.out(ctx.config())?
+            }
             ConfigCmd::Floe { url, network } => {
                 ctx.config_set_floe(url, network)?;
+                *dirty = true;
+                r.out(ctx.config())?;
+            }
+            ConfigCmd::Index { url } => {
+                ctx.config_set_index(url);
                 *dirty = true;
                 r.out(ctx.config())?;
             }
@@ -61,7 +75,11 @@ async fn dispatch(cmd: Cmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Resu
         },
         Cmd::Channels { depth } => {
             let mut backend = floe(ctx).await?;
-            let live = ctx.refresh(&mut backend).await?;
+            // The synced lineage lives next to the store, so a run is a delta.
+            let sync = io::sync_path(store);
+            ctx.sync_state_import(&io::read_sync(&sync));
+            let live = ctx.refresh_all(&mut backend, io::fork()).await?;
+            io::write_sync(&sync, &ctx.sync_state_export());
             *dirty = true;
             r.note(format!("{live} live txo(s)"));
             let view = ctx.lineage(depth, ctx.wallet_vkh())?;
@@ -76,11 +94,11 @@ async fn dispatch(cmd: Cmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Resu
         Cmd::Tag { keytag, mode } => {
             ctx.channel_set_tag_unicode(&keytag, matches!(mode, Toggle::On));
             *dirty = true;
-            r.out(&json!({ "keytag": keytag, "is_tag_unicode": ctx.channel_meta(&keytag).meta.is_tag_unicode }))?;
+            r.out(&json!({ "keytag": keytag, "is_tag_unicode": ctx.tag_as_text(&keytag), "overrides_default": ctx.tag_overridden(&keytag) }))?;
         }
         Cmd::Submit => {
             let mut backend = floe(ctx).await?;
-            let mut wallet = submitter(ctx, subbit_wallet::Policy::QUICK).await?;
+            let mut wallet = submitter(ctx, subbit_wallet::Policy::DEFAULT).await?;
             *dirty = true;
             r.note("submitting -- waiting for it to land");
             let hash = crate::sync_and_submit(&mut wallet, &mut backend, ctx).await?;

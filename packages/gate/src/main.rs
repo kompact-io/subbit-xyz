@@ -6,13 +6,14 @@ use clap::{Parser, Subcommand};
 use subbit_gate::{
     Config, Ctx,
     app::{self, AppState},
+    index_pull,
 };
 
 #[derive(Parser, Debug)]
 #[command(
     name = "subbit-gate",
     about = "Manage server side L2 ops. Runs as a 'sidecar'",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    version = subbit_build_info::version_line!(),
 )]
 struct Cli {
     #[command(flatten)]
@@ -66,7 +67,19 @@ impl Command {
     async fn serve(mut config: Config, listen: SocketAddr) -> anyhow::Result<()> {
         let metrics = config.metrics.take();
         let health = config.health;
+        let index = config.index.clone();
         let ctx = Arc::new(Ctx::from_config(config)?);
+        if let Some(source) = index {
+            let client = subbit_index_client::http::cbor::Client::new(&source.url)
+                .map_err(|e| anyhow::anyhow!("index.url {:?}: {e}", source.url))?;
+            tracing::info!(url = %source.url, "pulling channels from index");
+            tokio::spawn(index_pull::run(
+                ctx.clone(),
+                client,
+                source.poll_interval,
+                source.max_items,
+            ));
+        }
         let state = AppState::new(ctx, health);
         let app = app::router(state.clone());
         let listener = tokio::net::TcpListener::bind(listen).await?;

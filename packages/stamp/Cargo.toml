@@ -18,6 +18,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+subbit-build-info.workspace = true
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-cost = { workspace = true }
 subbit-l2-dto = { workspace = true, default-features = false }

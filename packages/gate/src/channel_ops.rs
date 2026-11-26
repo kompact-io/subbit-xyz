@@ -1,7 +1,7 @@
 use super::{Backing, Channel, channel::Error};
 
 use subbit_core::Iou;
-use subbit_index_dto::OutputReference;
+use subbit_index_dto_http::OutputReference;
 
 /// Apply an already-verified `Iou`. Amount returned is the increase
 /// over the previous commitment. Exposed, use with

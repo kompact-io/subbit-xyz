@@ -233,7 +233,9 @@ listeners.push((msg) => {
   if (
     msg.method === "Log.entryAdded" &&
     p.entry.level === "error" &&
-    !/favicon|dev-store\.json|127\.0\.0\.1:1\/\.well-known/.test(
+    // Health probes (health.js): the browser logs a probe that fails or gets a
+    // 404 whatever the page does; the app shows it in the header instead.
+    !/favicon|dev-store\.json|127\.0\.0\.1:1\/\.well-known|^http:\/\/127\.0\.0\.1:\d+\/$|p\.example/.test(
       p.entry.url ?? "",
     )
   )
@@ -509,9 +511,9 @@ await test("loads cleanly in use mode: two tabs (logs hidden) and a cog Settings
   );
   expect(
     await evaluate(
-      `(() => { const b = [...document.querySelectorAll('#tabs button')].find((b) => b.getAttribute('aria-label') === 'Settings'); return !!b && !!b.querySelector('svg') && !document.querySelector('header button'); })()`,
+      `(() => { const b = [...document.querySelectorAll('#tabs button')].find((b) => b.getAttribute('aria-label') === 'Settings'); return !!b && !!b.querySelector('svg') && !document.querySelector('header button:not(.conn)'); })()`,
     ),
-    "Settings is a cog in the navbar, not in the header",
+    "Settings is a cog in the navbar; the header has only status icons",
   );
   expect(
     !(await evaluate(
@@ -528,23 +530,26 @@ await test("settings is a navbar tab with its own sections, read-only until you 
     `[...document.querySelectorAll('#sections button')].map((b) => b.textContent.trim())`,
   );
   expect(
-    tabs.join() === "Floe,Mode,Wallet,Providers,Assets,Keys,Validators,Data",
+    tabs.join() ===
+      "Connections,Mode,Display,Wallet,Providers,Assets,Keys,Validators,Data",
     `sections: ${tabs}`,
   );
   expect(
-    !(await evaluate(`!!document.querySelector('main input, main select')`)),
-    "view mode has no form fields",
+    !(await evaluate(
+      `!!document.querySelector('main input[placeholder*="floe.example.com"]')`,
+    )),
+    "view mode has no store form fields (live view settings aside)",
   );
-  await sec("Floe", `T.click(s, 'Edit')`);
-  await waitFor(`T.sec('Edit Floe')`, "edit form");
+  await sec("Connections", `T.click(s, 'Edit')`);
+  await waitFor(`T.sec('Edit connections')`, "edit form");
   expect(
-    await evaluate(`!T.sec('Edit Floe').textContent.includes('Step ')`),
+    await evaluate(`!T.sec('Edit connections').textContent.includes('Step ')`),
     "no branching, so one page",
   );
   await shot("settings-edit");
-  await press("Edit Floe", "Cancel");
+  await press("Edit connections", "Cancel");
   await waitFor(
-    `T.sec('Floe') && !T.sec('Edit Floe')`,
+    `T.sec('Connections') && !T.sec('Edit connections')`,
     "back to the read view",
   );
   await shot("settings");
@@ -607,19 +612,39 @@ await test("routing: the hash follows the app and the app follows the hash; Back
   await use("channels");
 });
 
-await test("info (i): hover title, click pins the tip open, click again hides it", async () => {
-  await settings("floe");
-  const q = `T.sec('Floe').querySelector('.info-btn')`;
-  expect(await evaluate(`!!${q}`), "Floe has an (i)");
+await test("help (?): expanded by default for newcomers; a setting folds it all; each (?) still toggles", async () => {
+  await settings("connections");
+  const q = `T.sec('Connections').querySelector('.info-btn')`;
+  expect(await evaluate(`!!${q}`), "Floe has a (?)");
   expect(await evaluate(`${q}.title.length > 10`), "tooltip text on hover");
-  expect(
-    await evaluate(`!T.sec('Floe').querySelector('.tip')`),
-    "tip closed at first",
+  await waitFor(
+    `T.sec('Connections').querySelector('.tip')`,
+    "help shown by default",
   );
   await evaluate(`${q}.click()`);
-  await waitFor(`T.sec('Floe').querySelector('.tip')`, "tip pinned open");
+  await waitFor(
+    `!T.sec('Connections').querySelector('.tip')`,
+    "a click folds it",
+  );
+  // Advanced users: fold help everywhere.
+  await settings("display");
+  await sec("Display", `T.check(s, 'expand help by default', false)`);
+  expect(
+    await evaluate(`!T.sec('Display').querySelector('.help.open')`),
+    "Display's explanations folded",
+  );
+  await settings("connections");
+  expect(
+    await evaluate(`!T.sec('Connections').querySelector('.tip')`),
+    "folded on Floe too",
+  );
   await evaluate(`${q}.click()`);
-  await waitFor(`!T.sec('Floe').querySelector('.tip')`, "tip hidden again");
+  await waitFor(
+    `T.sec('Connections').querySelector('.tip')`,
+    "one (?) still opens",
+  );
+  await settings("display");
+  await sec("Display", `T.check(s, 'expand help by default', true)`);
 });
 
 await test("show logs: off by default, a toggle in Mode adds the Log tab, and it persists", async () => {
@@ -628,11 +653,8 @@ await test("show logs: off by default, a toggle in Mode adds the Log tab, and it
       `[...document.querySelectorAll('#tabs button')].map((b) => b.textContent.trim())`,
     );
   const setLogs = async (on) => {
-    await settings("mode");
-    await sec("Mode", `T.click(s, 'Edit')`);
-    await sec("Edit mode", `T.check(s, 'show logs', ${on})`);
-    await press("Edit mode", "Save");
-    await waitFor(`T.sec('Mode')`, "read view");
+    await settings("display");
+    await sec("Display", `T.check(s, 'show logs', ${on})`);
   };
   await use("channels");
   expect(!(await tabs()).includes("Log"), "Log tab hidden by default");
@@ -653,19 +675,19 @@ await test("show logs: off by default, a toggle in Mode adds the Log tab, and it
 });
 
 await test("settings: point Floe at the mock (one page)", async () => {
-  await settings("floe");
-  await sec("Floe", `T.click(s, 'Edit')`);
+  await settings("connections");
+  await sec("Connections", `T.click(s, 'Edit')`);
   await sec(
-    "Edit Floe",
+    "Edit connections",
     `T.set(s, 'floe.example.com', ${JSON.stringify(MOCK)});`,
   );
   expect(
-    await evaluate(`!T.sec('Edit Floe').textContent.includes('Step ')`),
+    await evaluate(`!T.sec('Edit connections').textContent.includes('Step ')`),
     "address and network are one page",
   );
-  await press("Edit Floe", "Save");
+  await press("Edit connections", "Save");
   await waitFor(
-    `document.querySelector('#conn').textContent.includes('127.0.0.1:${mockPort}')`,
+    `document.querySelector('#conn button.conn').title.includes('127.0.0.1')`,
     "conn header",
   );
 });
@@ -777,22 +799,43 @@ await test("channels: refresh via mock Floe shows my channel with formatted amou
   await use("channels");
   await evaluate(`T.click(T.sec('Channels'), 'Refresh')`);
   await waitFor(row1, "a channel row");
+  // Rows render as the lineage lands; a row's actions come with Floe's live
+  // set, which the sync worker fetches alongside.
+  await waitFor(`/Add\\s*Close/.test(${row1}.innerText)`, "the row's actions");
   expect(mockHits > before, "mock Floe was queried");
+  // The header shows a status icon per connection; a sync that worked turns
+  // Floe green, and the index (not set here) stays grey.
+  await waitFor(
+    `document.querySelector('#conn button.conn')?.classList.contains('ok')`,
+    "Floe icon ok",
+  );
+  expect(
+    await evaluate(
+      `document.querySelectorAll('#conn button.conn').length === 4 && document.querySelectorAll('#conn button.conn')[1].classList.contains('none')`,
+    ),
+    "four icons; the unset index is grey",
+  );
   const row = await evaluate(`${row1}.innerText`);
   expect(row.includes("★") && row.includes("alice"), `mine + labelled: ${row}`);
   expect(
-    row.includes("Opened -- 5 ada funded, 0 ada subbed"),
-    `state text uses asset class: ${row}`,
+    /Opened/.test(row) && /\b5\b/.test(row) && /0\s*ada/.test(row),
+    `state in columns, unit once (asset class): ${row}`,
   );
-  expect(row.includes("final"), `finality: ${row}`);
+  // Finality is implicit: only a not-yet-final row says "pending".
+  expect(!row.includes("final"), `no finality text: ${row}`);
   expect(/Add\s*Close/.test(row), `actions: ${row}`);
   await shot("channels");
 });
 
 await test("channels: shows freshness, a state filter, and the wallet prompt", async () => {
   const t = await text();
-  expect(t.includes("updated"), `freshness: ${t}`);
+  expect(t.includes("last updated"), `freshness: ${t}`);
   expect(/all 1/.test(t) && /Opened 1/.test(t), `state chips: ${t}`);
+  expect(/pending 0/.test(t) && /final 1/.test(t), `finality chips: ${t}`);
+  expect(
+    /sort/.test(t) && /Consumer/.test(t),
+    `sort control and sortable headers: ${t}`,
+  );
   expect(t.includes("Getting started"), `getting-started card shown: ${t}`);
   expect(
     await sec(
@@ -843,8 +886,9 @@ await test("mobile: nothing scrolls sideways at 360px, tables stack as cards", a
       await fits(name);
     }
     for (const name of [
-      "floe",
+      "connections",
       "mode",
+      "display",
       "wallet",
       "providers",
       "assets",
@@ -872,18 +916,238 @@ await test("mobile: nothing scrolls sideways at 360px, tables stack as cards", a
   }
 });
 
-await test("channels: tag text/hex toggle is remembered", async () => {
-  let t = await evaluate(`${row1}.innerText`);
-  expect(
-    t.includes("65322d746167") ||
-      t.includes(Buffer.from("e2e-tag").toString("hex")),
-    `hex first: ${t}`,
+// Whether the Display tab's checkbox labelled `label` is ticked.
+const checked = (label) =>
+  `[...T.sec('Display').querySelectorAll('label')].find((l) => l.textContent.includes(${JSON.stringify(label)})).querySelector('input').checked`;
+const tagToggle = `${row1}.querySelector('[data-tag-toggle]')`;
+const tagHex = Buffer.from("e2e-tag").toString("hex");
+// Flip row1's tag and wait for the flip to land.
+const flipTag = async (toText) => {
+  await evaluate(`${tagToggle}.click()`);
+  await waitFor(
+    `${toText ? "" : "!"}${row1}.innerText.includes('e2e-tag')`,
+    toText ? "tag shown as text" : "tag shown as hex",
   );
-  await evaluate(`T.click(${row1}, 'text')`);
-  await waitFor(`${row1}.innerText.includes('e2e-tag')`, "tag shown as text");
-  await evaluate(`T.click(${row1}, 'hex')`);
-  await waitFor(`!${row1}.innerText.includes('e2e-tag')`, "back to hex");
-  await evaluate(`T.click(${row1}, 'text')`);
+};
+const tagOverridden = () => evaluate(`${tagToggle}.classList.contains('set')`);
+const setTagsAsText = async (on) => {
+  await settings("display");
+  await sec("Display", `T.check(s, 'tags as text', ${on})`);
+  await waitFor(`${checked("tags as text")} === ${on}`, "the setting took");
+  await use("channels");
+};
+
+await test("channels: tag toggle is a muted icon before the tag, flips text/hex, is remembered", async () => {
+  const t = await evaluate(`${row1}.innerText`);
+  expect(t.includes(tagHex), `hex by default: ${t}`);
+  const b = await evaluate(`(() => {
+    const b = ${tagToggle};
+    const cs = getComputedStyle(b);
+    const tag = b.closest('td').querySelector('.mono');
+    return {
+      text: b.textContent.trim(),
+      icon: !!b.querySelector('svg'),
+      before: !!(b.compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING),
+      border: cs.borderTopWidth,
+      opacity: parseFloat(cs.opacity),
+      title: b.title,
+      name: b.getAttribute('aria-label'),
+    };
+  })()`);
+  expect(b.icon && b.text === "", `icon only: ${JSON.stringify(b)}`);
+  expect(b.before, "the toggle comes before the tag");
+  expect(b.border === "0px" && b.opacity < 0.7, `muted: ${JSON.stringify(b)}`);
+  expect(
+    b.title === "Show as text (best effort)" && b.name === b.title,
+    `says text is lossy, has a name: ${JSON.stringify(b)}`,
+  );
+  expect(!(await tagOverridden()), "following the default");
+  await flipTag(true);
+  expect(await tagOverridden(), "text is an override of the hex default");
+  expect(
+    (await evaluate(`${tagToggle}.title`)).startsWith("Show as hex"),
+    "the title says what a click does",
+  );
+  await flipTag(false);
+  expect(!(await tagOverridden()), "back on the default: no override");
+  await flipTag(true);
+});
+
+await test("channels: the global tag default (Settings → Mode) moves every tag; a channel's own choice wins", async () => {
+  // row1 is overridden to text; flip it back so it follows the default.
+  await flipTag(false);
+  await setTagsAsText(true);
+  await waitFor(
+    `${row1}.innerText.includes('e2e-tag')`,
+    "the default shows text",
+  );
+  expect(!(await tagOverridden()), "following the (text) default");
+  await flipTag(false);
+  expect(await tagOverridden(), "hex is now the override");
+  await setTagsAsText(false);
+  expect(
+    !(await evaluate(`${row1}.innerText`)).includes("e2e-tag") &&
+      !(await tagOverridden()),
+    "under a hex default, the channel's hex is no longer an exception",
+  );
+  // Persisted with the store: a reload keeps the default.
+  await setTagsAsText(true);
+  await goto(SITE);
+  await use("channels");
+  await waitFor(
+    `${row1} && ${row1}.innerText.includes('e2e-tag') === false`,
+    "row after reload",
+  );
+  await settings("display");
+  expect(
+    await evaluate(checked("tags as text")),
+    "the default survived a reload",
+  );
+  await setTagsAsText(false);
+});
+
+await test("channels: a channel has its own page (#/channel/<keytag>); Back returns to the list as it was", async () => {
+  await use("channels");
+  // A filter and an order: both go into the route's query.
+  await sec("Channels", `T.check(s, 'mine', true)`);
+  await waitFor(`location.hash.includes('mine=1')`, "filter in the route");
+  await waitFor(`${row1}.querySelector('[data-details]')`, "a details button");
+  // Labels copy the key behind them.
+  expect(
+    !(await evaluate(
+      `${row1}.querySelector('.mono.copy').title.startsWith('alice')`,
+    )),
+    "the consumer label copies its key, not the label",
+  );
+  await evaluate(`${row1}.querySelector('[data-details]').click()`);
+  await waitFor(
+    `location.hash.startsWith('#/channel/')`,
+    "the channel's route",
+  );
+  const page = `document.querySelector('section.channel-page')`;
+  await waitFor(
+    `${page}?.querySelector('ol.tl')`,
+    "the channel page's timeline",
+  );
+  const t = await evaluate(`${page}.innerText`);
+  for (const want of [
+    "alice",
+    "e2e-tag",
+    "close period",
+    "15m",
+    "tag",
+    "Line 1",
+    "+ 5",
+    "← Channels",
+  ])
+    expect(t.includes(want), `page mentions ${want}: ${t}`);
+  // The focus is the process: no hashes, heights or table until a step is opened.
+  for (const not of ["Keytag", "unspent", " -- ", "confirmations", "height"])
+    expect(!t.includes(not), `page omits ${not}: ${t}`);
+  expect(
+    !(await evaluate(`!!${page}.querySelector('table')`)),
+    "no table view",
+  );
+  // The open step: its symbol and deposit; expanding it shows where it is on chain.
+  const open = `${page}.querySelector('details.step.open')`;
+  expect(
+    (await evaluate(`${open}.querySelector('summary').innerText`)).includes(
+      "●",
+    ),
+    "open is ●",
+  );
+  await evaluate(`${open}.querySelector('summary').click()`);
+  await waitFor(
+    `${open}.open && ${open}.innerText.includes('height')`,
+    "expanded step shows height",
+  );
+  expect(/slot/.test(await evaluate(`${open}.innerText`)), "and slot");
+  const href = await evaluate(`${open}.querySelector('a.ext')?.href`);
+  expect(
+    /^https:\/\/(preprod\.|preview\.)?cexplorer\.io\/tx\/[0-9a-f]{64}$/.test(
+      href ?? "",
+    ),
+    `the txo links its tx in the explorer: ${href}`,
+  );
+  // The (?) opens a legend of the shorthands.
+  await evaluate(`${page}.querySelector('[aria-label=Legend]').click()`);
+  await waitFor(
+    `${page}.querySelector('dl.legend')?.innerText.includes('k/n')`,
+    "legend shown",
+  );
+  // View settings are folded and only for this page.
+  expect(
+    await evaluate(`!${page}.querySelector('details.view-settings').open`),
+    "view settings folded",
+  );
+  // A reload stays on the channel.
+  await goto(SITE + "#" + (await evaluate(`location.hash.slice(1)`)));
+  await waitFor(
+    `document.querySelector('section.channel-page ol.tl')`,
+    "reload keeps the channel page",
+  );
+  await shot("channel-page");
+  await cdp("Emulation.setDeviceMetricsOverride", {
+    width: 360,
+    height: 740,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  try {
+    await shot("mobile-channel-page");
+    const [sw, cw] = await evaluate(
+      `[document.documentElement.scrollWidth, document.documentElement.clientWidth]`,
+    );
+    expect(sw <= cw, `the page fits a phone: ${sw} > ${cw}`);
+  } finally {
+    await cdp("Emulation.clearDeviceMetricsOverride");
+  }
+  // Back (the link) returns to the list with its filter.
+  await evaluate(
+    `[...document.querySelectorAll('section.channel-page button')].find((b) => b.textContent.includes('Channels')).click()`,
+  );
+  await waitFor(
+    `location.hash.startsWith('#/channels') && location.hash.includes('mine=1')`,
+    "back to the filtered list",
+  );
+  expect(
+    await sec(
+      "Channels",
+      `return [...s.querySelectorAll('label')].find((l) => l.textContent.includes('mine')).querySelector('input').checked`,
+    ),
+    "the filter is restored",
+  );
+  await sec("Channels", `T.check(s, 'mine', false)`);
+  await waitFor(
+    `!location.hash.includes('mine=1')`,
+    "filter cleared from the route",
+  );
+  await shot("channels-tags");
+  await cdp("Emulation.setDeviceMetricsOverride", {
+    width: 360,
+    height: 740,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  await shot("mobile-channels-tags");
+  await cdp("Emulation.clearDeviceMetricsOverride");
+});
+
+await test("getting started: its × hides it, recorded in Display, which brings it back", async () => {
+  await use("channels");
+  if (!(await evaluate(`!!document.querySelector('section.start')`))) return; // all set up already
+  await evaluate(`document.querySelector('section.start .dismiss').click()`);
+  await waitFor(`!document.querySelector('section.start')`, "hidden");
+  await settings("display");
+  expect(
+    !(await evaluate(checked("show getting started"))),
+    "the setting records it",
+  );
+  await sec("Display", `T.check(s, 'show getting started', true)`);
+  await use("channels");
+  await waitFor(`document.querySelector('section.start')`, "back");
 });
 
 await test("queue: top-up is a dialog; needs an amount, then is queued with it", async () => {
@@ -1154,6 +1418,12 @@ await test("open: New channel dialog: terms drive the open, amount preview, text
   await use("channels");
   await sec("Channels", `T.click(s, 'New channel')`);
   await waitFor(`T.dlg()`, "new-channel dialog");
+  // Notifications render inside an open dialog: outside it they would be
+  // covered by it and inert.
+  expect(
+    await evaluate(`!!document.querySelector('dialog[open] .toasts')`),
+    "toasts live in the open dialog",
+  );
   await dlg(
     `T.pick(s, 0, 'demo'); T.pick(s, 1, 'alice'); T.pick(s, 2, 'alice'); T.set(s, 'amount', '2000000');`,
   );
@@ -1505,7 +1775,7 @@ await test("CIP-30: a fake extension wallet connects (two pages), then disconnec
   await shot("wallet-cip30");
   await use("channels");
   await waitFor(
-    `document.querySelector('#conn').textContent.includes('Fake')`,
+    `[...document.querySelectorAll('#conn button.conn')].some((b) => b.title.includes('Fake'))`,
     "header shows the wallet",
   );
   await settings("wallet");
@@ -1525,7 +1795,7 @@ await test("the selected wallet persists: a reload reconnects the embedded key (
   );
   await goto0(SITE);
   await waitFor(
-    `document.querySelector('#conn').textContent.includes('Embedded wallet')`,
+    `[...document.querySelectorAll('#conn button.conn')].some((b) => b.title.includes('Embedded wallet'))`,
     "embedded reconnected on reload",
   );
   await settings("wallet");
@@ -1534,7 +1804,7 @@ await test("the selected wallet persists: a reload reconnects the embedded key (
   await new Promise((r) => setTimeout(r, 800));
   expect(
     await evaluate(
-      `!document.querySelector('#conn').textContent.includes('Embedded wallet')`,
+      `![...document.querySelectorAll('#conn button.conn')].some((b) => b.title.includes('Embedded wallet'))`,
     ),
     "Disconnect is remembered too",
   );
@@ -1555,7 +1825,7 @@ await test("CIP-30: the connected extension is remembered; a reload reconnects (
     );
     await goto0(SITE);
     await waitFor(
-      `document.querySelector('#conn').textContent.includes('Fake')`,
+      `[...document.querySelectorAll('#conn button.conn')].some((b) => b.title.includes('Fake'))`,
       "reconnected on reload, without touching Settings",
     );
     await settings("wallet");
@@ -1570,7 +1840,7 @@ await test("CIP-30: the connected extension is remembered; a reload reconnects (
     await new Promise((r) => setTimeout(r, 1500));
     expect(
       await evaluate(
-        `!document.querySelector('#conn').textContent.includes('Fake')`,
+        `![...document.querySelectorAll('#conn button.conn')].some((b) => b.title.includes('Fake'))`,
       ),
       "after Disconnect a reload does not reconnect",
     );
@@ -1641,14 +1911,9 @@ await test("icons only: every label goes, in the navbar, settings strip and butt
     );
   await use("channels");
   expect((await labels()).shown, "labels shown by default");
-  await settings("mode");
-  await sec("Mode", `T.click(s, 'Edit')`);
-  await sec("Edit mode", `T.check(s, 'icons only', true)`);
-  await press("Edit mode", "Save");
-  await waitFor(
-    `T.sec('Mode').textContent.includes('icons only')`,
-    "read view reflects it",
-  );
+  await settings("display");
+  await sec("Display", `T.check(s, 'icons only', true)`);
+  await waitFor(`${checked("icons only")}`, "the setting took");
   const l = await labels();
   expect(
     !l.shown && l.aria === "Channels" && l.title === "Channels",
@@ -1673,18 +1938,13 @@ await test("icons only: every label goes, in the navbar, settings strip and butt
     e2.shown === 0 && e2.anon === 0,
     `same on Channels (Refresh, New channel): ${JSON.stringify(e2)}`,
   );
-  await settings("mode");
+  await settings("display");
   await shot("navbar-icons");
   await goto(SITE);
   expect(!(await labels()).shown, "preference survives a reload");
-  await settings("mode");
-  await sec("Mode", `T.click(s, 'Edit')`);
-  await sec("Edit mode", `T.check(s, 'icons only', false)`);
-  await press("Edit mode", "Save");
-  await waitFor(
-    `T.sec('Mode').textContent.includes('icons and text')`,
-    "back to icons and text",
-  );
+  await settings("display");
+  await sec("Display", `T.check(s, 'icons only', false)`);
+  await waitFor(`!${checked("icons only")}`, "back to icons and text");
   expect(
     (await labels()).shown && (await everywhere()).shown > 8,
     "labels back, everywhere",
@@ -1761,7 +2021,7 @@ await test("setup wizard: new path is one page, all optional but the Floe; a pro
   );
   expect(
     await evaluate(
-      `document.querySelector('#conn').textContent.includes('127.0.0.1:${mockPort}')`,
+      `[...document.querySelectorAll('#conn button.conn')].some((b) => b.title.includes('127.0.0.1:${mockPort}'))`,
     ),
     "Floe from the wizard applied",
   );
@@ -1956,19 +2216,21 @@ const wantReal =
 if (wantReal) {
   await test(`real Floe (${REAL_FLOE}): refresh lists real channels`, async () => {
     await goto(SITE);
-    await settings("floe");
-    await sec("Floe", `T.click(s, 'Edit')`);
+    await settings("connections");
+    await sec("Connections", `T.click(s, 'Edit')`);
     await sec(
-      "Edit Floe",
+      "Edit connections",
       `T.set(s, 'floe.example.com', ${JSON.stringify(REAL_FLOE)});`,
     );
-    await press("Edit Floe", "Save");
+    await press("Edit connections", "Save");
     await use("channels");
     await evaluate(`T.click(T.sec('Channels'), 'Refresh')`);
     await waitFor(
       `T.sec('Channels').textContent.includes('hidden)')`,
       "unknown channels hidden by default",
-      60000,
+      // A first Floe-mode sync reads the validator's whole history; on
+      // preprod that is thousands of channels (about 100 s in Nov 2026).
+      240000,
     );
     expect(
       (await evaluate(
@@ -1988,50 +2250,76 @@ if (wantReal) {
     const sample = await evaluate(
       `T.sec('Channels').querySelector('tbody tr').innerText`,
     );
-    expect(/Opened|Closed|Settled/.test(sample), `a real state: ${sample}`);
+    expect(
+      /Opened|Closed|Settled|Ended|Elapsed|Terminated/.test(sample),
+      `a real state: ${sample}`,
+    );
     console.log(
       `     ${n} real channels; first row: ${sample.replace(/\s+/g, " ")}`,
     );
     // Channels are listed as channels, each with its lines -- never one row per line.
     const ofN = await evaluate(
-      `(T.sec('Channels').textContent.match(/showing \\d+ of (\\d+)/) || [])[1]`,
+      `(T.sec('Channels').textContent.match(/(\\d+) of (\\d+)\\s*·/) || [])[2]`,
     );
     expect(Number(ofN) > 50, `a long list is paged: ${ofN}`);
-    await sec("Channels", `T.click(s, 'Show all')`);
+    await sec("Channels", `T.click(s, 'more')`);
     await waitFor(
-      `T.sec('Channels').querySelectorAll('tbody').length === ${ofN}`,
-      "one group per channel once everything is shown",
+      `T.sec('Channels').querySelectorAll('tbody').length === ${Math.min(100, Number(ofN))}`,
+      "more shows another page",
     );
-    expect(
-      await sec(
-        "Channels",
-        `return !T.btn(s, 'Show all') && !!T.btn(s, 'Show fewer')`,
-      ),
-      "after Show all: Show fewer, no Show all",
+    // Every view change is a route: "all" is undone by Back, and "fewer" too.
+    await sec("Channels", `T.click(s, 'all')`);
+    await waitFor(`location.hash.includes('n=all')`, "all is in the route");
+    await waitFor(
+      `T.sec('Channels').querySelectorAll('tbody').length >= ${ofN}`,
+      "all shown",
+      60000,
     );
-    await sec("Channels", `T.click(s, 'Show fewer')`);
+    await evaluate(`history.back()`);
+    await waitFor(
+      `!location.hash.includes('n=all') && T.sec('Channels').querySelectorAll('tbody').length === ${Math.min(100, Number(ofN))}`,
+      "Back undoes all",
+    );
+    await sec("Channels", `T.click(s, 'fewer')`);
     await waitFor(
       `T.sec('Channels').querySelectorAll('tbody').length === 50`,
-      "back to one page",
+      "fewer: one page again",
     );
-    await sec("Channels", `T.click(s, 'Show all')`);
+    // The page size is a display setting; 0 lists everything.
+    const setPage = async (n) => {
+      await settings("display");
+      await sec(
+        "Display",
+        `const i = [...s.querySelectorAll('label')].find((l) => l.textContent.includes('Per page')).querySelector('input'); i.value = '${n}'; i.dispatchEvent(new Event('change', { bubbles: true }))`,
+      );
+      await use("channels");
+    };
+    await setPage(0);
+    // Leaving the page resets its filters: show unknown channels again.
+    await sec("Channels", `T.check(s, 'unknown')`);
+    // Everything listed: no "more", one group per channel (the canary may
+    // add channels meanwhile, so compare with the count shown now).
     await waitFor(
-      `T.sec('Channels').querySelectorAll('tbody').length === ${ofN}`,
-      "all again",
+      `!T.btn(T.sec('Channels'), 'more') && T.sec('Channels').querySelectorAll('tbody').length >= ${ofN}`,
+      "one group per channel once everything is shown",
+      60000,
     );
-    const earlier = await evaluate(
-      `[...T.sec('Channels').querySelectorAll('button')].filter((b) => /earlier line/.test(b.textContent)).length`,
-    );
+    // A reopened channel is one row; its details list every line.
+    const reopened = `[...T.sec('Channels').querySelectorAll('tbody[data-lines]')].find((t) => Number(t.dataset.lines) > 1)`;
     expect(
-      earlier > 0,
-      "channels that were reopened carry their earlier lines",
+      await evaluate(`!!${reopened}`),
+      "channels that were reopened are one row, with their lines",
     );
-    await evaluate(
-      `[...T.sec('Channels').querySelectorAll('button')].find((b) => /show \\d+ earlier/.test(b.textContent)).click()`,
-    );
+    await evaluate(`${reopened}.querySelector('[data-details]').click()`);
     await waitFor(
-      `T.sec('Channels').querySelector('tr.subline')`,
-      "earlier lines expand under their channel",
+      `document.querySelector('section.channel-page')?.innerText.includes('Line 2') && document.querySelectorAll('section.channel-page section.line ol.tl').length >= 2`,
+      "details list every line",
+    );
+    await shot("real-floe-details");
+    await evaluate(`history.back()`);
+    await waitFor(
+      `location.hash.startsWith('#/channels')`,
+      "Back returns to the list",
     );
     await shot("real-floe");
   });

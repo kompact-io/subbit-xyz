@@ -2,14 +2,13 @@
 //! (plan-subbit-console.md section J): whether a lineage item has
 //! reached a matched Terms' own `confirmation_depth` yet. "Supposedly"
 //! final, not actually final -- this is a depth heuristic Console
-//! computes itself from `subbit_index_dto::Point::height`s, not a
+//! computes itself from `subbit_index_dto_http::Point::height`s, not a
 //! protocol guarantee. Frontend-agnostic core (no `wasm_bindgen`), same
 //! as the rest of this crate -- `wasm::is_final` just forwards to it.
 
-/// `tip_height` and `item_height` are both `subbit_index_dto::Point::
-/// height` (the reconstructed lineage's own chain-tip and per-item
-/// creation height -- see `subbit_index::lineage::reconstruct`'s
-/// `Output`). `confirmation_depth` is the matched `Terms`' own field.
+/// `tip_height` and `item_height` are both `subbit_index_dto_http::Point::
+/// height` (the index lineage's own chain-tip and per-item
+/// creation height -- see `subbit_index_dto_http::Channels`). `confirmation_depth` is the matched `Terms`' own field.
 pub fn is_final(tip_height: u64, item_height: u64, confirmation_depth: u32) -> bool {
     tip_height.saturating_sub(item_height) >= u64::from(confirmation_depth)
 }

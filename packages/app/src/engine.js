@@ -1,15 +1,23 @@
 // The single seam between the UI and the wasm engine (`JsConsole`).
-// All logic lives in the engine; this module only owns the handle, the few
-// bits of host state (wallet session, last refresh, event log) and `run`,
+// All logic lives in the engine; this module only owns the handles, the few
+// bits of host state (wallet session, sync progress, event log) and `run`,
 // which every action goes through: it catches errors into a toast,
 // drains the engine's logs, saves the store, and bumps `tick` so every
 // `view(...)` re-reads from the engine.
+//
+// No engine call is ever awaited while it holds the console: `JsConsole` has
+// no async methods. The lineage sync runs in a Web Worker (sync.worker.js) and
+// its batches are merged here in short synchronous calls; the wallet is a
+// separate `JsWallet` whose ops run one at a time (`serial`).
 
 import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { toast, clear as clearToasts } from "./toast.js";
+import { defineCheck, reachable, report } from "./health.js";
 import init, {
   JsConsole,
+  JsWallet,
   decodeAddressVkh,
+  fetchProviderTerms,
   fmtShort,
 } from "../pkg/subbit_console.js";
 
@@ -60,13 +68,31 @@ const firstRun = !usable || (!problem && !JsConsole.exists());
 export const store = shallowRef(initial);
 const tick = ref(0);
 
+// When the last sync finished, kept across reloads so a restored view can say
+// how old it is. Cleared with the store or a change of source.
+const LAST_KEY = "subbit-console.lastRefresh";
+function readLastRefresh() {
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST_KEY) ?? "null");
+    return v?.ms ? v : null;
+  } catch {
+    return null;
+  }
+}
+export function setLastRefresh(v) {
+  host.lastRefresh = v;
+  try {
+    if (v) localStorage.setItem(LAST_KEY, JSON.stringify(v));
+    else localStorage.removeItem(LAST_KEY);
+  } catch {}
+}
 export const host = reactive({
   walletInfo: null, // what the connected wallet holds (see refreshWalletInfo)
   walletInfoAt: "",
   walletBusy: 0, // wallet operations in flight (see `serial`)
   session: null, // { backend: "cip30" | "embedded", vkh, name } -- this tab's submit wallet
-  fetched: false, // has `refresh` run for the current store?
-  lastRefresh: null, // { at, txos }
+  fetched: false, // does the current store have a lineage view to show?
+  lastRefresh: readLastRefresh(), // { ms, txos } -- the last sync that finished (kept across reloads)
   devStore: false, // is a dev-store.json served next to the page?
   firstRun, // no store existed at startup: the setup wizard runs, exclusively
   problem, // null | "blocked" (storage unusable) | "corrupt" (stored data unreadable)
@@ -78,8 +104,11 @@ export const host = reactive({
 });
 
 export const nav = reactive({
-  tab: "channels", // channels | queue | log | settings
-  section: "floe", // within settings
+  tab: "channels", // channels | channel | queue | log | settings
+  section: "connections", // within settings
+  list: {}, // the channels list's filters, order and page size (the route's query)
+  channel: null, // the keytag on the channel page
+  pick: null, // which channel, when several share that keytag (a row id)
   dialog: null, // { kind: "open" | "topup", row? }
 });
 
@@ -87,6 +116,10 @@ export const nav = reactive({
 export const update = reactive({ ready: false, apply: null });
 
 export const logs = ref([]);
+
+// Where the background sync is: { syncing, progress, error }. `progress` is the
+// engine's `Progress` (phase, pages, channels, done, total, tip_height, txos).
+export const sync = reactive({ syncing: false, progress: null, error: "" });
 
 // App-level preferences ("app meta"): how the app presents itself, not
 // engine data. Kept in this browser only, as one JSON object.
@@ -110,6 +143,12 @@ try {
 export const prefs = reactive({
   showLogs: saved.showLogs === true, // the Log tab (off by default)
   iconsOnly: (saved.iconsOnly ?? saved.hideNavText) === true, // icons only, everywhere
+  hideStart: saved.hideStart === true, // the "Getting started" card, dismissed
+  expandHelp: saved.expandHelp !== false, // help text shown by default (newcomers)
+  // Connection checks (Settings → Connections): a round at startup, and an
+  // optional timer in minutes (0: only after a failure).
+  probeOnStart: saved.probeOnStart !== false,
+  probeEveryMin: Number(saved.probeEveryMin) || 0,
 });
 watch(prefs, (p) => {
   if (host.firstRun) return; // a fresh start keeps no prefs either
@@ -148,19 +187,38 @@ export async function run(fn, onErr) {
     onErr?.(msg);
     note(msg, true);
   }
+  drainLogs();
+  persist();
+  tick.value++;
+  return ok;
+}
+
+function drainLogs() {
   for (const entry of J(store.value.logsEntriesJson()))
     note(entry.message, entry.level === "Error");
   store.value.logsClear();
-  // Nothing is saved before setup finishes, in a session without storage, or
-  // while an unreadable stored store has not been dealt with.
+}
+
+// Nothing is saved before setup finishes, in a session without storage, or
+// while an unreadable stored store has not been dealt with.
+function persist() {
   if (!host.firstRun && !host.sessionOnly && !host.problem)
     try {
       store.value.save();
     } catch (e) {
       note(`could not save: ${e}`, true);
     }
-  tick.value++;
-  return ok;
+}
+
+// Views re-read at most this often while batches stream in, so a sync of
+// thousands of channels re-renders a few times a second, not per batch.
+const TICK_MS = 250;
+let tickTimer = null;
+function tickSoon() {
+  tickTimer ??= setTimeout(() => {
+    tickTimer = null;
+    tick.value++;
+  }, TICK_MS);
 }
 
 // Which wallet signs, remembered across reloads: the active backend, and the
@@ -186,9 +244,12 @@ const saveChoice = () => {
   } catch {}
 };
 
-// Wallet operations run one at a time: the engine's async methods hold the
-// store for their whole duration, so a second one starting meanwhile (a double
-// click, a reload racing a click) would be refused as a recursive borrow.
+// This tab's submit wallet (a `JsWallet`), or null. Its operations run one at a
+// time: each holds the wallet for its whole duration (a submit waits for its
+// txs to land), so a second one starting meanwhile (a double click, a reload
+// racing a click) would be refused as a recursive borrow. The console is never
+// part of that wait.
+let wallet = null;
 let walletChain = Promise.resolve();
 const serial = (fn) => {
   host.walletBusy++;
@@ -200,13 +261,14 @@ const serial = (fn) => {
 // What the connected wallet holds: { backend, address, lovelace, utxos, assets }.
 export const refreshWalletInfo = () => serial(readWalletInfo);
 async function readWalletInfo() {
-  if (!host.session) return (host.walletInfo = null);
+  if (!host.session || !wallet) return (host.walletInfo = null);
   try {
-    const j = await store.value.walletInfoJson();
-    host.walletInfo = j ? J(j) : null;
+    host.walletInfo = J(await wallet.infoJson());
     host.walletInfoAt = new Date().toLocaleTimeString();
+    report("wallet", true);
   } catch (e) {
     host.walletInfo = null;
+    report("wallet", false, e?.message ?? e);
     note(`could not read the wallet: ${e?.message ?? e}`, true);
   }
 }
@@ -226,7 +288,9 @@ async function doConnectCip30(key) {
     (await api.getUsedAddresses())[0] ?? (await api.getUnusedAddresses())[0];
   if (!addr) throw new Error("wallet has no addresses");
   const vkh = decodeAddressVkh(addr);
-  await store.value.connectCip30(api, vkh);
+  const s = store.value;
+  setWallet(await JsWallet.connect(s.connectCip30Begin(api)));
+  s.setSigner("cip30", vkh);
   host.session = { backend: "cip30", vkh, name: ext.name ?? key, key };
   choice.active = "cip30";
   choice.cip30 = key;
@@ -238,7 +302,9 @@ async function doConnectCip30(key) {
 // Connect the stored embedded key as this tab's submit wallet.
 export const connectEmbedded = () => serial(doConnectEmbedded);
 async function doConnectEmbedded() {
-  await store.value.connectEmbedded();
+  const s = store.value;
+  setWallet(await JsWallet.connect(s.connectEmbeddedBegin()));
+  s.setSigner("embedded");
   host.session = { backend: "embedded", name: "Embedded wallet" };
   choice.active = "embedded";
   saveChoice();
@@ -246,11 +312,52 @@ async function doConnectEmbedded() {
   await readWalletInfo();
 }
 
+// Swaps the held wallet, freeing the old one.
+function setWallet(w) {
+  wallet?.free();
+  wallet = w;
+}
+
+// Runs `fn(wallet)` as a wallet operation (one at a time).
+export const withWallet = (fn) =>
+  serial(() => {
+    if (!wallet) throw new Error("no wallet connected");
+    return fn(wallet);
+  });
+
+// Submits the queue: a working copy goes to the wallet, which builds, signs,
+// submits and waits for landing; the result is folded back. Queue edits are
+// refused meanwhile (the engine says so); everything else stays usable.
+export const submitQueue = () =>
+  withWallet(async (w) => {
+    const s = store.value;
+    const job = await w.submit(s.submitBegin());
+    try {
+      return s.submitFinish(job);
+    } finally {
+      tick.value++;
+    }
+  });
+
+// Fetches a provider's terms (no engine involved) and saves them.
+export async function fetchProvider(label, baseUrl, s = store.value) {
+  let body;
+  try {
+    body = await fetchProviderTerms(baseUrl);
+  } catch (e) {
+    report("providers", false, `${label}: ${e?.message ?? e}`);
+    throw e;
+  }
+  report("providers", true);
+  s.providersIngest(label, baseUrl, body);
+}
+
 // Drop the connected wallet: nothing signs until one is chosen. The extension
 // last used is still remembered.
 export const disconnectWallet = () =>
   serial(async () => {
-    store.value.disconnectWallet();
+    setWallet(null);
+    store.value.clearSigner();
     host.session = null;
     host.walletInfo = null;
     choice.active = null;
@@ -300,7 +407,7 @@ export function startOver() {
   clearToasts();
   secret.value = null;
   nav.tab = "channels";
-  nav.section = "floe";
+  nav.section = "connections";
   nav.dialog = null;
   host.firstRun = true;
   host.problem = null;
@@ -360,14 +467,103 @@ export function replaceStore(s) {
   host.session = null;
   host.walletInfo = null;
   host.fetched = false;
-  host.lastRefresh = null;
+  setLastRefresh(null);
+  // The wallet belonged to the old store's session; free it once any
+  // operation on it has ended.
+  const old = wallet;
+  wallet = null;
+  serial(() => old?.free());
+  warmKeys(s);
+  attachSync();
 }
 
-export async function refreshChannels() {
-  const n = await store.value.refresh();
-  host.fetched = true;
-  host.lastRefresh = { at: new Date().toLocaleTimeString(), txos: n };
-  note(`${n} live txo(s)`);
+// --- Lineage sync -------------------------------------------------------------
+//
+// The sync is a service of its own (sync.worker.js, with its own engine). This
+// side only sends it the console's sync config and merges what comes back.
+// Merging is short and synchronous; a sync is never awaited. Saved sync state
+// is the worker's (IndexedDB), so a reload shows the kept view at once and the
+// next refresh fetches a delta.
+let worker = null;
+function startWorker() {
+  try {
+    worker = new Worker(new URL("./sync.worker.js", import.meta.url), {
+      type: "module",
+    });
+  } catch (e) {
+    sync.error = `sync worker unavailable: ${e?.message ?? e}`;
+    return;
+  }
+  worker.onmessage = ({ data }) => onSyncMessage(data);
+  worker.onerror = (e) => {
+    sync.syncing = false;
+    sync.error = `sync worker failed: ${e.message ?? e}`;
+    note(sync.error, true);
+  };
+}
+
+function postSync(refresh) {
+  if (!worker) startWorker();
+  if (!worker) return;
+  const s = store.value;
+  if (refresh) {
+    sync.syncing = true;
+    sync.error = "";
+  }
+  worker.postMessage({
+    type: "sync",
+    config: s.syncConfigJson(),
+    full: !s.syncHasView(),
+    refresh,
+  });
+}
+
+function onSyncMessage(m) {
+  const s = store.value;
+  for (const bytes of m.batches ?? []) {
+    try {
+      s.syncMerge(bytes); // ignored when it is for another setup
+    } catch (e) {
+      note(`sync: ${e?.message ?? e}`, true);
+    }
+  }
+  if (m.batches?.length) {
+    host.fetched = s.syncHasView();
+    tickSoon();
+  }
+  if (m.progress) sync.progress = m.progress;
+  if (m.type === "done") {
+    sync.syncing = false;
+    const c = J(s.configJson());
+    report("floe", true); // the live set always comes from Floe
+    if (c.index_url) report("index", true);
+    const txos = m.progress?.txos ?? 0;
+    setLastRefresh({ ms: Date.now(), txos });
+    note(`${txos} live txo(s)`);
+    persist(); // the live set lands in the queue
+    tickSoon();
+  } else if (m.type === "error") {
+    sync.syncing = false;
+    sync.error = m.message;
+    // Which connection failed: the index if one is set and named, else Floe.
+    const c = J(s.configJson());
+    const index = c.index_url && /index|search-channels/i.test(m.message);
+    report(index ? "index" : "floe", false, m.message);
+    note(m.message, true);
+    tickSoon();
+  }
+}
+
+// Shows what the worker kept for this store's setup, without fetching.
+export function attachSync() {
+  if (host.firstRun || host.problem) return;
+  postSync(false);
+}
+
+// Starts a sync, or joins the one running (the worker folds them). Returns at
+// once: progress and rows arrive as they come.
+export function refreshChannels() {
+  postSync(true);
 }
 
 export const goSettings = (section) => {
@@ -396,5 +592,49 @@ fetch("./dev-store.json", { method: "HEAD" })
 
 if (!J(initial.configJson()).floe_url) {
   nav.tab = "settings";
-  nav.section = "floe";
+  nav.section = "connections";
 }
+
+// The keyring's public keys are derived once each (an ed25519 multiplication;
+// a canary store holds hundreds): a slice per task, ahead of the first render,
+// so no single task pays for them all.
+function warmKeys(s = store.value) {
+  if (store.value === s && !s.warmKeys(64)) setTimeout(() => warmKeys(s), 0);
+}
+warmKeys();
+
+// A returning user's kept view shows at once, before any refresh.
+attachSync();
+
+// --- connection checks (see health.js) ---------------------------------------
+const cfgNow = () => J(store.value.configJson());
+defineCheck("floe", {
+  configured: () => !!cfgNow().floe_url,
+  probe: () => reachable(cfgNow().floe_url),
+});
+defineCheck("index", {
+  configured: () => !!cfgNow().index_url,
+  probe: () =>
+    reachable(cfgNow().index_url.replace(/\/$/, "") + "/query/search-channels"),
+});
+defineCheck("providers", {
+  configured: () => J(store.value.providersJson()).length > 0,
+  probe: async () => {
+    for (const [label, e] of J(store.value.providersJson()))
+      await reachable(e.base_url).catch((err) => {
+        throw new Error(`${label}: ${err.message}`);
+      });
+  },
+});
+defineCheck("wallet", {
+  configured: () => !!host.session,
+  probe: async () => {
+    if (!wallet) throw new Error("not connected");
+    const key = host.session?.key;
+    if (host.session.backend === "cip30" && key) {
+      const on = await window.cardano?.[key]?.isEnabled?.();
+      if (on === false)
+        throw new Error("the extension no longer allows this site");
+    }
+  },
+});

@@ -40,6 +40,11 @@ pub enum BuildError {
     Fuel(#[from] fuel::SelectError),
     #[error("cannot balance tx: {0}")]
     Balancing(String),
+    /// The batch runs a script but no plain utxo of at least `min` lovelace is free to back
+    /// it. Usually transient: the wallet's only big-enough utxo is locked by one of its own
+    /// in-flight txs and comes back (as change) once that tx lands.
+    #[error("no collateral: no free plain utxo of at least {min} lovelace")]
+    NoCollateral { min: u64 },
     #[error("nothing eligible to pick")]
     Empty,
     #[error("a pick is already pending -- build or unpick it first")]
@@ -77,6 +82,13 @@ pub const MAX_TX_SIZE: usize = 16_384;
 /// deliberately generous rather than exact, same spirit as the witness margin itself.
 const EXTRA_MARGIN: usize = 150;
 
+/// Lovelace fuel selection reserves for the change output on top of `fee_buffer`. Every
+/// build has one change output, and an ada-only output's min-UTxO is about 0.98 ADA, so
+/// `fee_buffer` alone is not enough once the real fee approaches it: a saturated script
+/// batch (near the ExUnits ceiling) cost about 2.02 ADA live (canary stage 4) and left
+/// 977,980 lovelace of change against a 978,370 minimum, failing the build.
+const MIN_CHANGE: Lovelace = 1_000_000;
+
 pub fn default_max_tx_size() -> usize {
     MAX_TX_SIZE - step::vkey_witness_bytes() - EXTRA_MARGIN
 }
@@ -95,7 +107,7 @@ impl Default for BuildConfig {
 
 impl BuildConfig {
     /// Selects fuel inputs to cover whatever `produced` needs beyond
-    /// `spent`, plus `fee_buffer`.
+    /// `spent`, plus `fee_buffer`, plus `MIN_CHANGE` for the change output.
     fn select_fuel(
         &self,
         fuel: &Utxos,
@@ -104,28 +116,32 @@ impl BuildConfig {
     ) -> Result<Vec<Input>, BuildError> {
         let usable = usable_fuel(fuel);
         let mut required = produced.clone();
-        required.with_lovelace(required.lovelace() + self.fee_buffer);
+        required.with_lovelace(required.lovelace() + self.fee_buffer + MIN_CHANGE);
         let target = fuel::saturating_sub_value(&required, spent);
         Ok(fuel::select(&usable, &target)?)
     }
 
     /// One plain utxo of at least `min_collateral_value` -- `[]` when
-    /// no script runs at all (a pure `Open` batch).
-    fn select_collateral(&self, has_wills: bool, fuel: &Utxos) -> Vec<Input> {
+    /// no script runs at all (a pure `Open` batch), `NoCollateral` when
+    /// a script runs and nothing qualifies.
+    fn select_collateral(&self, has_wills: bool, fuel: &Utxos) -> Result<Vec<Input>, BuildError> {
         if !has_wills {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         collateral_candidates(fuel)
             .into_iter()
             .find(|(_, output)| output.value().lovelace() >= self.min_collateral_value)
             .map(|(input, _)| vec![input])
-            .unwrap_or_default()
+            .ok_or(BuildError::NoCollateral {
+                min: self.min_collateral_value,
+            })
     }
 }
 
 /// The slow-changing part of a `Queue`: network, policy, reference
-/// script, change address. Survives many pick/build cycles, unlike
-/// `utxos`/`channels`/the staged batches, which cycle every refresh.
+/// script, change address. A `Queue` lives as long as its owner: only what the chain
+/// showed (`utxos`/`channels`) is ever replaced, by `Queue::replace_utxos`. The staged and
+/// in-flight batches are the queue's own record of what has been asked and sent.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Settings {
@@ -147,6 +163,10 @@ impl Settings {
 
     pub fn network_parameters(&self) -> &NetworkParameters {
         &self.network_parameters
+    }
+
+    pub fn set_network_parameters(&mut self, network_parameters: NetworkParameters) {
+        self.network_parameters = network_parameters;
     }
 
     pub fn build_config(&self) -> &BuildConfig {
@@ -286,12 +306,24 @@ impl Queue {
     }
 
     pub fn add_utxos(&mut self, utxos: BTreeMap<Input, Output>) -> Result<(), Error> {
-        let channels: BTreeMap<Input, Channel> = utxos
-            .iter()
-            .map(|(input, output)| Ok((input.clone(), Channel::try_from(output)?)))
-            .collect::<Result<_, FromOutputError>>()?;
+        let channels = channels_of(&utxos)?;
         self.channels.extend(channels);
         self.utxos.extend(utxos);
+        Ok(())
+    }
+
+    /// Replaces what the chain showed: the utxo set, and the channels derived from it. This
+    /// is how a refresh reaches a long-lived queue. Everything the queue holds on its own
+    /// account is left alone: staged `Open`s and wants, what is in flight, the settings. A
+    /// want whose utxo is gone stays staged: `pick` skips it and `evict_invalid` removes it.
+    /// Anything picked but not yet built goes back to staged first.
+    ///
+    /// All or nothing: if an output is not a channel, the previous view is kept.
+    pub fn replace_utxos(&mut self, utxos: BTreeMap<Input, Output>) -> Result<(), Error> {
+        let channels = channels_of(&utxos)?;
+        self.unpick();
+        self.channels = channels;
+        self.utxos = utxos;
         Ok(())
     }
 
@@ -441,14 +473,6 @@ impl Queue {
         dead.into_iter()
             .filter_map(|r| self.batch.wants.remove(&r).map(|want| (r, want)))
             .collect()
-    }
-
-    /// Everything currently staged (not yet picked), handed to the
-    /// caller so it can be re-proposed (via `propose_ref`) against a
-    /// freshly rebuilt `Queue` without losing each want's `Ref` kind
-    /// -- `Ctx::queue_refresh_txos`'s own use case.
-    pub fn drain_wants(&mut self) -> BTreeMap<Ref, Want> {
-        std::mem::take(&mut self.batch.wants)
     }
 
     pub fn opens(&self) -> &BTreeMap<String, Open> {
@@ -682,7 +706,7 @@ impl Queue {
         let fuel = &fuel;
         let build_config = self.settings.build_config();
         let fuel_inputs = build_config.select_fuel(fuel, &spent, &produced)?;
-        let collaterals = build_config.select_collateral(!self.picked.wills.is_empty(), fuel);
+        let collaterals = build_config.select_collateral(!self.picked.wills.is_empty(), fuel)?;
 
         let inputs: Vec<_> = self
             .tx_inputs()
@@ -1051,6 +1075,13 @@ fn wills_for(
 /// own `iou_key`+`tag` identity currently matches -- first match wins,
 /// same tolerance `propose_by_id`'s predecessor had (a `keytag` is
 /// expected unique per provider in practice).
+fn channels_of(utxos: &BTreeMap<Input, Output>) -> Result<BTreeMap<Input, Channel>, Error> {
+    Ok(utxos
+        .iter()
+        .map(|(input, output)| Ok((input.clone(), Channel::try_from(output)?)))
+        .collect::<Result<_, FromOutputError>>()?)
+}
+
 fn resolve_ref<'a>(
     r: &Ref,
     channels: &'a BTreeMap<Input, Channel>,
@@ -1720,6 +1751,81 @@ mod tests {
         );
     }
 
+    /// Fuel covers `fee_buffer` *and* a change output's min-UTxO: a utxo that covers
+    /// `produced + fee_buffer` exactly is no longer enough on its own, since a fee near
+    /// `fee_buffer` would leave change under min-UTxO.
+    #[test]
+    fn fuel_selection_reserves_room_for_the_change_output() {
+        let config = BuildConfig::default();
+        let big = Input::new(Hash::<32>::from([50u8; 32]), 0);
+        let small = Input::new(Hash::<32>::from([51u8; 32]), 0);
+        let fuel: Utxos = BTreeMap::from([
+            (
+                big.clone(),
+                Output::new(
+                    change_address(),
+                    Value::new(1_000_000 + FEE_BUFFER + 200_000),
+                ),
+            ),
+            (
+                small.clone(),
+                Output::new(change_address(), Value::new(2_000_000)),
+            ),
+        ]);
+        let selected = config
+            .select_fuel(&fuel, &Value::new(0), &Value::new(1_000_000))
+            .unwrap();
+        assert!(selected.contains(&big) && selected.contains(&small));
+    }
+
+    /// A will batch whose fuel covers the fee but holds no plain utxo of at least
+    /// `min_collateral_value` fails with the typed `NoCollateral`, not the builder's opaque
+    /// balancing message. This is what `subbit-claim` hit live right after a mid-run sweep
+    /// left its wallet one big-enough utxo, locked by its own in-flight batch.
+    #[test]
+    fn will_batch_without_a_collateral_sized_utxo_is_no_collateral() {
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue.settings_mut().set_change_address(change_address());
+        queue
+            .settings_mut()
+            .set_reference_utxo(
+                Input::new(Hash::<32>::from([99u8; 32]), 0),
+                Output::new(change_address(), Value::new(5_000_000))
+                    .with_plutus_script(crate::VALIDATOR.script.clone()),
+            )
+            .unwrap();
+        let validator_address: Address<kind::Any> =
+            validator::address(network_parameters().network_id, None).into();
+        let input = Input::new(Hash::<32>::from([1u8; 32]), 0);
+        queue
+            .add_utxos(BTreeMap::from([(
+                input.clone(),
+                channel_output(&validator_address, &opened_channel(1)),
+            )]))
+            .unwrap();
+        queue
+            .propose(input, Want::Add { amount: 1_000_000 })
+            .unwrap();
+        queue.pick(Bounds::default()).unwrap();
+
+        // Plenty of fuel in total, but every utxo is under the 4 ADA collateral floor.
+        let small_fuel: Utxos = (0..4u8)
+            .map(|i| {
+                (
+                    Input::new(Hash::<32>::from([40 + i; 32]), 0),
+                    Output::new(change_address(), Value::new(3_500_000)),
+                )
+            })
+            .collect();
+        assert!(matches!(
+            queue.build(&small_fuel),
+            Err(BuildError::NoCollateral { min: 4_000_000 })
+        ));
+
+        // The same batch builds once one big-enough utxo is free.
+        assert!(queue.build(&fuel()).is_ok());
+    }
+
     fn channel_output(validator_address: &Address<kind::Any>, channel: &Channel) -> Output {
         Output::new(validator_address.clone(), channel.buffered_value())
             .with_datum(to_plutus_data(channel.datum()))
@@ -1761,28 +1867,128 @@ mod tests {
         // a `ByInput` want against the same channel in practice.
         assert_eq!(queue.batch.wants.len(), 2, "both wants are staged");
 
-        // Simulate the channel's utxo moving -- same shape as
-        // `Ctx::queue_refresh_txos`: drain, rebuild against the new
-        // utxo set, re-propose each drained want by its original `Ref`.
-        let wants = queue.drain_wants();
-        let mut refreshed = Queue::new(network_parameters(), BuildConfig::default());
-        refreshed
-            .add_utxos(BTreeMap::from([(
+        // The channel's utxo moves: the queue replaces its utxo set in place, as a refresh does.
+        queue
+            .replace_utxos(BTreeMap::from([(
                 new_input.clone(),
                 channel_output(&validator_address, &channel),
             )]))
             .unwrap();
-        for (r, want) in wants {
-            let _ = refreshed.propose_ref(r, want);
-        }
 
-        let survivors = refreshed.wills();
-        assert_eq!(
-            survivors.len(),
-            1,
-            "only the by-id want should survive the utxo move"
-        );
+        // Both wants are still staged; only the by-id one still resolves to a utxo.
+        assert_eq!(queue.batch.wants.len(), 2, "a refresh discards nothing");
+        let survivors = queue.wills();
+        assert_eq!(survivors.len(), 1, "only the by-id want still resolves");
         assert!(survivors.contains_key(&new_input));
+        // The stale one is removed by `evict_invalid`, which says what it removed.
+        let evicted = queue.evict_invalid();
+        assert_eq!(evicted.len(), 1);
+        assert!(evicted.contains_key(&Ref::ByInput(old_input)));
+        assert_eq!(queue.batch.wants.len(), 1);
+    }
+
+    /// The queue is a long-lived service: a refresh replaces what the chain showed and
+    /// nothing it holds on its own account. A batch that is in flight stays in flight, so a
+    /// verdict that arrives later still finds it.
+    #[test]
+    fn replacing_utxos_leaves_staged_picked_and_in_flight_state_alone() {
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue.settings_mut().set_change_address(change_address());
+        let open = |n| {
+            Open::new(
+                Channel::new(
+                    constants(n),
+                    Variables::new(5_000_000, Stage::Opened { subbed: 0 }),
+                ),
+                None,
+            )
+        };
+        queue.add_open(open(1));
+        let sent = queue
+            .pick_and_build(Bounds::default(), &fuel())
+            .expect("a single Open should build");
+        queue.add_open(open(2));
+        assert!(queue.in_flight());
+        assert_eq!(queue.opens().len(), 1);
+
+        queue.replace_utxos(BTreeMap::new()).unwrap();
+
+        assert_eq!(queue.in_flight_ids().collect::<Vec<_>>(), vec![sent.id()]);
+        assert_eq!(queue.opens().len(), 1, "the staged Open is untouched");
+        assert!(queue.settings().change_address().is_some());
+        // A verdict that arrives after the refresh still resolves the batch.
+        assert!(queue.rollback(sent.id()));
+        assert_eq!(queue.opens().len(), 2);
+    }
+
+    #[test]
+    fn replacing_utxos_restages_anything_picked_but_not_built() {
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue.add_open(Open::new(
+            Channel::new(
+                constants(1),
+                Variables::new(5_000_000, Stage::Opened { subbed: 0 }),
+            ),
+            None,
+        ));
+        queue.pick(Bounds::default()).unwrap();
+        assert_eq!(queue.opens().len(), 0);
+
+        queue.replace_utxos(BTreeMap::new()).unwrap();
+
+        assert_eq!(queue.opens().len(), 1);
+        assert!(queue.picked_opens().is_empty());
+    }
+
+    #[test]
+    fn replacing_utxos_with_a_non_channel_output_keeps_the_previous_view() {
+        let validator_address: Address<kind::Any> =
+            validator::address(network_parameters().network_id, None).into();
+        let channel = opened_channel(1);
+        let input = Input::new(Hash::<32>::from([1u8; 32]), 0);
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue
+            .add_utxos(BTreeMap::from([(
+                input.clone(),
+                channel_output(&validator_address, &channel),
+            )]))
+            .unwrap();
+
+        let junk = Input::new(Hash::<32>::from([9u8; 32]), 0);
+        let not_a_channel = Output::new(validator_address, cardano_sdk::Value::new(2_000_000));
+        assert!(
+            queue
+                .replace_utxos(BTreeMap::from([(junk, not_a_channel)]))
+                .is_err()
+        );
+        assert!(queue.channels().contains_key(&input));
+    }
+
+    /// A staged `Close` has no concrete `Will` until `pick` supplies bounds, so `wills()` does
+    /// not show it, but it is still an intent against its channel's input and must be
+    /// droppable by that input: a dead tx is recovered from by dropping what spent it.
+    #[test]
+    fn drop_intent_finds_a_close_that_wills_cannot_show() {
+        let validator_address: Address<kind::Any> =
+            validator::address(network_parameters().network_id, None).into();
+        let channel = opened_channel(1);
+        let input = Input::new(Hash::<32>::from([1u8; 32]), 0);
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue
+            .add_utxos(BTreeMap::from([(
+                input.clone(),
+                channel_output(&validator_address, &channel),
+            )]))
+            .unwrap();
+        queue.propose(input.clone(), Want::Close).unwrap();
+
+        assert!(
+            queue.wills().is_empty(),
+            "a Close has no will before bounds"
+        );
+        assert!(queue.has_staged());
+        assert_eq!(queue.drop_intent(&input), Some(Want::Close));
+        assert!(!queue.has_staged());
     }
 
     /// `drop_intent` (the stale-input recovery path `console::submit`

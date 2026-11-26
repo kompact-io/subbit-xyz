@@ -1,4 +1,5 @@
 <script setup>
+import Help from "../components/Help.vue";
 import { computed, ref } from "vue";
 import {
   JsConsole,
@@ -69,9 +70,9 @@ import Info from "../components/Info.vue";
     @cancel="editing = null"
   >
     <template #file>
-      <p class="dim">
+      <Help>
         A file made by Export, or by <code>subbit-console export</code>.
-      </p>
+      </Help>
       <input type="file" @change="file = $event.target.files[0]" />
       <p class="err">
         This replaces everything here, including keys. Export first if you need
@@ -101,10 +102,6 @@ import Info from "../components/Info.vue";
         text="Settings and keys are stored in this browser only. Export to back them up; the file contains your keys."
       />
     </h2>
-    <p class="dim">
-      Everything lives in this browser's storage. Export to back it up (keys
-      included).
-    </p>
     <dl class="kv">
       <dt>Storage</dt>
       <dd>

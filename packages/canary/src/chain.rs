@@ -1,19 +1,14 @@
 //! Consumer-side L1 actions via `subbit_console::Ctx` + `submit`/`upload_reference_script`/
 //! `send_payment` over a `subbit_wallet::Embedded` wallet.
 
-use anyhow::Context;
 use subbit_console::{Ctx, SigningKeyHex, Status};
-use subbit_core::Hash28;
-use subbit_tx::{
-    VALIDATOR,
-    step::{Can, Want},
-};
+use subbit_tx::{VALIDATOR, step::Want};
 use subbit_wallet::{Clock, Embedded, Mule, Policy, Resolution};
 
 type Backend = floe_client::grpc::Client;
 
-/// A wallet whose submissions are tracked to landing. Canary is not latency-sensitive, so
-/// it uses the patient policy.
+/// A wallet whose submissions are tracked to landing, under `Policy::DEFAULT` like
+/// every other caller.
 type TrackedWallet = Mule<Embedded<Backend>, Backend>;
 
 async fn tracked(
@@ -30,7 +25,7 @@ async fn tracked(
     Ok(Mule::new(
         wallet,
         Backend::connect(floe_endpoint).await?,
-        Policy::PATIENT,
+        Policy::DEFAULT,
         Clock::tokio(),
     ))
 }
@@ -59,7 +54,7 @@ const DISCOVERY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_sec
 /// `$call` is an *un-awaited* future: this macro awaits it inside a
 /// `tokio::time::timeout`, so a hang gets the same retry/backoff as an `Err` -- without
 /// this, `Chain::refresh` could hang indefinitely (confirmed live: ~20min, no output).
-/// Budgeted by elapsed time (`$give_up_after`), not attempt count: duration of a lag has
+/// Budgeted by elapsed time (`$give_up_after`), not attempt count: how long a call hangs has
 /// no relation to how many iterations a backoff curve produces in that time.
 macro_rules! retry_transient {
     ($call_timeout:expr, $give_up_after:expr, $call:expr) => {{
@@ -117,6 +112,15 @@ pub struct Chain {
     network: &'static str,
     network_id: cardano_sdk::NetworkId,
     settings: Settings,
+    /// See [`Chain::mirror_store`].
+    store_mirror: Option<StoreMirror>,
+}
+
+/// Where, and with which browser-reachable Floe URL, to mirror the console store.
+pub struct StoreMirror {
+    pub path: std::path::PathBuf,
+    /// HTTP Floe URL for the app (the canary itself talks gRPC).
+    pub floe_url: String,
 }
 
 impl Chain {
@@ -132,14 +136,19 @@ impl Chain {
             subbit_wallet::wallet::embedded::credential_of(signing_key_typed.to_verification_key());
         let wallet = tracked(&floe_endpoint, signing_key_typed, network_id).await?;
         let discovery = Backend::connect(&floe_endpoint).await?;
+        // Provider mode is what lets `tidy` force a `Settle` (an admin action) instead of waiting
+        // out `Elapse`. Canary is both sides of every channel, so it is always on.
+        let mut ctx = Ctx::default();
+        ctx.config_set_provider_mode(true);
         let mut chain = Self {
-            ctx: Ctx::default(),
+            ctx,
             wallet,
             funding_credential,
             discovery,
             network: "preprod",
             network_id,
             settings,
+            store_mirror: None,
         };
         chain.refresh().await?;
         if chain.ctx.queue_reference_utxo().is_none() {
@@ -156,6 +165,44 @@ impl Chain {
             );
         }
         Ok(chain)
+    }
+
+    /// Points the consumers' `Ctx` at the index the canary spawned for the gate, so a
+    /// lineage read goes to that same instance.
+    pub fn set_index_url(&mut self, url: String) {
+        self.ctx.config_set_index(url);
+        self.mirror_store();
+    }
+
+    /// From now on, rewrite the console store to `mirror.path` whenever the keyring or the
+    /// index URL changes, so subbit-app can load it ("Load test store") and watch the run.
+    pub fn set_store_mirror(&mut self, mirror: StoreMirror) {
+        self.store_mirror = Some(mirror);
+        self.mirror_store();
+    }
+
+    /// Best effort: a failed write only warns, it never stops the run. Holds signing keys in
+    /// the clear -- dev only.
+    fn mirror_store(&self) {
+        let Some(mirror) = &self.store_mirror else {
+            return;
+        };
+        let write = || -> anyhow::Result<()> {
+            let mut ctx = self.ctx.clone();
+            ctx.config_set_floe(mirror.floe_url.clone(), self.network.to_string())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let json = serde_json::to_string(&ctx)?;
+            let tmp = mirror.path.with_extension("json.tmp");
+            std::fs::write(&tmp, json)?;
+            std::fs::rename(&tmp, &mirror.path)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            tracing::warn!(
+                "mirroring console store to {}: {e:#}",
+                mirror.path.display()
+            );
+        }
     }
 
     /// Registers `seed`'s derived identity as a keyring entry under `label`, flagged
@@ -179,7 +226,9 @@ impl Chain {
                 false,
                 is_provider,
             )
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.mirror_store();
+        Ok(())
     }
 
     /// Admin-only: stages a `Settle` for `keytag` using an already-signed `iou` -- the one
@@ -206,6 +255,11 @@ impl Chain {
             subbit_floe::search_live(&mut self.discovery, pay_hash, None)
         );
         self.ctx.queue_refresh_txos(self.network, items);
+        // A want whose utxo moved or whose channel ended is dead; say so, then forget it.
+        let evicted = self.ctx.queue_evict_invalid();
+        if !evicted.is_empty() {
+            tracing::debug!(count = evicted.len(), "evicted stale wants after a refresh");
+        }
 
         let funding_pay_hash = credential_hash28(&self.funding_credential);
         let funding_utxos = retry_transient!(
@@ -281,38 +335,14 @@ impl Chain {
         .await?)
     }
 
-    /// Every channel currently known, as seen by `can_for_consumer`/`index`
-    /// below -- computed once per call so a caller scanning many consumers (`check`,
-    /// `open_pending`, `run_until_done`'s own round loop) doesn't recompute the whole
+    /// Every channel currently known, as seen by `index` below -- computed once per
+    /// call so a caller scanning many consumers doesn't recompute the whole
     /// dashboard (which re-derives `is_mine` against every registered consumer/iou-key)
     /// once per consumer. That used to make those scans O(consumers^2 * channels);
     /// computing it once up front and filtering the same `Vec` per consumer is
     /// O(consumers * channels).
     pub fn dashboard(&self) -> Vec<Status> {
         self.ctx.dashboard()
-    }
-
-    /// The one channel matching `(iou_key, tag, consumer)` exactly, within an
-    /// already-fetched `dashboard` (see `Self::dashboard`).
-    pub fn can_for_consumer(
-        dashboard: &[Status],
-        iou_key: &subbit_core::VerifyingKey,
-        tag: &[u8],
-        consumer: &Hash28,
-    ) -> anyhow::Result<Option<(cardano_sdk::Input, Vec<Can>)>> {
-        let matches: Vec<_> = dashboard
-            .iter()
-            .filter(|s| {
-                s.constants.iou_key() == iou_key
-                    && s.constants.tag().as_ref() == tag
-                    && s.constants.consumer() == consumer
-            })
-            .collect();
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(Some((matches[0].input.clone(), matches[0].can.clone()))),
-            _ => anyhow::bail!("more than one channel matches this exact (iou_key, tag, consumer)"),
-        }
     }
 
     /// `dashboard` rows grouped by channel identity (`Constants::keytag`), so a
@@ -344,90 +374,15 @@ impl Chain {
         if !self.ctx.queue_has_staged() {
             return Ok(());
         }
-        // Snapshot what this flush is about to target *before* `submit` consumes/rolls
-        // back the queue -- a Will's existing channel input, or (for an Open) the
-        // consumer identity its new channel would be keyed by, since there's no input
-        // to pin on yet. `submit`'s own internal landing wait only ever watches the one
-        // hash it itself submitted -- it has no way to notice a genuinely contending tx
-        // (for a Will: most likely `subbit-claim`'s own concurrent `Sub`/`Settle` on the
-        // same channel, expected to happen, not a bug to prevent; for an Open: this
-        // flush's own earlier sub-tx in the same batch, since `submit`'s drain loop
-        // fires several sub-txs back-to-back before waiting on any of them) landing the
-        // *effect* under a different hash entirely. `subbit-claim` already handles this
-        // for its own submissions via `subbit_wallet::Mule`'s dead-input detection
-        // (`packages/claim/src/pending.rs`) -- this mirrors that: report, drop the now-
-        // stale intent (nothing more to do -- `submit` already rolled back its own
-        // attempt on error), and let the *next* flush's fresh `refresh`/`want` re-pick
-        // and resubmit, rather than treating "my tx didn't land under its own hash" as
-        // proof the operation never happened.
-        let targeted_channel_inputs: std::collections::BTreeSet<cardano_sdk::Input> =
-            self.ctx.queue_wills().keys().cloned().collect();
-        let targeted_opens: Vec<(String, subbit_core::VerifyingKey, subbit_core::Tag, Hash28)> =
-            self.ctx
-                .queue_opens()
-                .iter()
-                .map(|(keytag, open)| {
-                    let c = open.channel().constants();
-                    (keytag.clone(), *c.iou_key(), c.tag().clone(), *c.consumer())
-                })
-                .collect();
         // `NothingStaged` can surface *mid-submit* too, not just from the empty-queue
-        // check above: a staged want can turn out stale (its channel moved under it,
-        // racing a concurrent step) and get dropped once `submit` is already underway,
-        // leaving nothing left to actually send. That's the race resolving itself, not
-        // a failure -- same as the precondition above, just discovered later.
-        if let Err(e) = subbit_console::submit(&mut self.wallet, &mut self.ctx).await
-            && !matches!(e, subbit_console::Error::NothingStaged)
-        {
-            self.refresh()
-                .await
-                .context("refreshing to check for contention after a lifecycle-step error")?;
-            let live = self.channels();
-            let contended: Vec<cardano_sdk::Input> = targeted_channel_inputs
-                .iter()
-                .filter(|i| !live.contains_key(i))
-                .cloned()
-                .collect();
-            let dashboard = self.dashboard();
-            let landed_opens: Vec<String> = targeted_opens
-                .iter()
-                .filter(|(_, iou_key, tag, consumer)| {
-                    Self::can_for_consumer(&dashboard, iou_key, tag.as_ref(), consumer)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                })
-                .map(|(keytag, ..)| keytag.clone())
-                .collect();
-            if contended.is_empty() && landed_opens.is_empty() {
-                return Err(e.into());
-            }
-            println!(
-                "canary: a lifecycle step didn't confirm landing under its own tx, but \
-                     {}/{} targeted channel input(s) were already spent by something else, and \
-                     {}/{} targeted Open(s) already exist on-chain under some other tx \
-                     (most likely this flush's own earlier sub-tx, or subbit-claim's own \
-                     concurrent activity) -- treating this step's effect as resolved rather \
-                     than erroring ({e:#})",
-                contended.len(),
-                targeted_channel_inputs.len(),
-                landed_opens.len(),
-                targeted_opens.len(),
-            );
-            // `submit` errored out before ever calling `ctx.queue_finalize` for this
-            // attempt, so these wants/opens are still sitting in the queue, now stale
-            // (their own input is confirmed gone, or the channel they'd create already
-            // exists). Left alone, the *next* `flush` would re-pick them and
-            // `Queue::pick`/`build` would legitimately find nothing eligible, or try to
-            // open a channel that already exists -- drop them explicitly, same as
-            // `submit`'s own stale-intent-drop branch does for a rejection caught before
-            // the landing wait.
-            for input in &contended {
-                self.ctx.queue_drop_intent(input);
-            }
-            for keytag in &landed_opens {
-                self.ctx.queue_drop_open(keytag);
-            }
+        // check above: a staged want can turn out stale (its channel was spent by a
+        // concurrent step, `subbit-claim`'s say) and be dropped once `submit` is already
+        // underway, leaving nothing to send. That is the race resolving itself, not a
+        // failure. Whether a submitted tx can still land is `submit`'s to settle, from the
+        // chain: nothing here second-guesses it.
+        match subbit_console::submit(&mut self.wallet, &mut self.ctx).await {
+            Ok(_) | Err(subbit_console::Error::NothingStaged) => {}
+            Err(e) => return Err(e.into()),
         }
         self.refresh().await
     }

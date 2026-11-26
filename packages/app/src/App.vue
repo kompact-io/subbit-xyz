@@ -5,7 +5,9 @@ import Channels from "./views/Channels.vue";
 import Queue from "./views/Queue.vue";
 import Log from "./views/Log.vue";
 import Floe from "./settings/Floe.vue";
+import { health } from "./health.js";
 import Mode from "./settings/Mode.vue";
+import Display from "./settings/Display.vue";
 import Wallet from "./settings/Wallet.vue";
 import Providers from "./settings/Providers.vue";
 import Assets from "./settings/Assets.vue";
@@ -19,6 +21,7 @@ import Confirm from "./components/Confirm.vue";
 import SetupWizard from "./views/SetupWizard.vue";
 import NewChannel from "./views/NewChannel.vue";
 import TopUp from "./views/TopUp.vue";
+import ChannelPage from "./views/ChannelPage.vue";
 
 const tabs = computed(() => [
   "channels",
@@ -31,18 +34,20 @@ const icons = {
   channels: "list",
   queue: "inbox",
   log: "log",
-  floe: "globe",
+  connections: "globe",
   mode: "sliders",
   wallet: "wallet",
   providers: "server",
   assets: "coin",
   keys: "key",
   validators: "shield",
+  display: "eye",
   data: "database",
 };
 const sections = {
-  floe: Floe,
+  connections: Floe,
   mode: Mode,
+  display: Display,
   wallet: Wallet,
   providers: Providers,
   assets: Assets,
@@ -50,7 +55,12 @@ const sections = {
   validators: Validators,
   data: Data,
 };
-const useViews = { channels: Channels, queue: Queue, log: Log };
+const useViews = {
+  channels: Channels,
+  channel: ChannelPage,
+  queue: Queue,
+  log: Log,
+};
 
 const cfg = view((s) => J(s.configJson()));
 const queued = view((s) => {
@@ -63,6 +73,49 @@ const hostName = computed(() => {
   } catch {
     return cfg.value.floe_url;
   }
+});
+const STATE = {
+  none: "not configured",
+  checking: "checking…",
+  ok: "ok",
+  ko: "failing",
+};
+const since = (at) => (at ? ` (${new Date(at).toLocaleTimeString()})` : "");
+const conns = computed(() => {
+  const c = cfg.value;
+  const t = (name, what) => {
+    const h = health[name];
+    return `${what}: ${STATE[h.state]}${since(h.at)}${h.msg ? " — " + h.msg : ""}`;
+  };
+  return [
+    {
+      name: "floe",
+      icon: "globe",
+      go: "connections",
+      title: t("floe", `Floe ${hostName.value || ""} (${c.network})`),
+    },
+    {
+      name: "index",
+      icon: "database",
+      go: "connections",
+      title: t("index", "Index"),
+    },
+    {
+      name: "providers",
+      icon: "server",
+      go: "providers",
+      title: t("providers", "Providers"),
+    },
+    {
+      name: "wallet",
+      icon: "wallet",
+      go: "wallet",
+      title: t(
+        "wallet",
+        `Wallet${host.session ? " " + (host.session.name ?? host.session.backend) : ""}`,
+      ),
+    },
+  ];
 });
 const current = computed(() =>
   nav.tab === "settings" ? sections[nav.section] : useViews[nav.tab],
@@ -132,11 +185,20 @@ const cap = (n) => n[0].toUpperCase() + n.slice(1);
       <a class="brand" href="./"
         ><img src="/favicon.png" alt="" /> Subbit console</a
       >
-      <span id="conn" class="dim">
-        {{ hostName || "no floe" }} · {{ cfg.network
-        }}<template v-if="host.session">
-          · {{ host.session.name ?? host.session.backend }}</template
+      <!-- One icon per connection, coloured by how it is doing (health.js). -->
+      <span id="conn" aria-label="Connections">
+        <button
+          v-for="c in conns"
+          :key="c.name"
+          type="button"
+          class="conn"
+          :class="health[c.name].state"
+          :title="c.title"
+          :aria-label="c.title"
+          @click="goSettings(c.go)"
         >
+          <Icon :name="c.icon" />
+        </button>
       </span>
     </header>
     <hr />
@@ -144,7 +206,9 @@ const cap = (n) => n[0].toUpperCase() + n.slice(1);
       <button
         v-for="n in tabs"
         :key="n"
-        :class="{ on: nav.tab === n }"
+        :class="{
+          on: nav.tab === n || (n === 'channels' && nav.tab === 'channel'),
+        }"
         :aria-current="nav.tab === n ? 'page' : undefined"
         :aria-label="cap(n)"
         :title="cap(n)"

@@ -43,7 +43,7 @@ async fn echo_claim(body: axum::body::Bytes) -> axum::response::Response {
     );
     let mut resp = body.into_response();
     resp.headers_mut().insert(
-        subbit_l2_dto::CLAIM_COST_HEADER,
+        subbit_gate_dto::COST_HEADER,
         HeaderValue::from_str(&claimed.to_string()).expect("digits are valid header bytes"),
     );
     resp

@@ -12,15 +12,14 @@
 
 mod search;
 
-pub use search::{search_history, search_live};
+pub use search::{SearchError, search_history, search_live, search_since};
 
 #[cfg(feature = "submit")]
 mod submit;
 #[cfg(feature = "submit")]
 pub use submit::{
-    OutRef, OutputError, Rejection, classify, classify_message, find_ref_script, is_duplicate,
-    live_map, missing_input, out_ref_to_input, parse_u64_after, to_input, to_input_output,
-    to_output, to_txo_ref,
+    OutRef, OutputError, Rejection, classify, classify_message, classify_other, find_ref_script,
+    live_map, out_ref_to_input, to_input, to_input_output, to_output, to_txo_ref,
 };
 
 #[cfg(feature = "subbit")]

@@ -12,7 +12,7 @@ use subbit_stamp::local::{Config, Local};
 #[command(
     name = "subbit-stamp",
     about = "Manage client side L2 ops",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    version = subbit_build_info::version_line!(),
 )]
 struct Cli {
     #[command(flatten)]

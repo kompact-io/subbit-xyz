@@ -70,7 +70,7 @@ impl Backend for Spent {
     async fn search_utxos(
         &mut self,
         _: SearchUtxosRequest,
-    ) -> floe_client::Result<SearchUtxosResponse> {
+    ) -> floe_client::Result<SearchUtxosResponse, floe_client::search_utxos::Error> {
         unimplemented!("testing::Spent only answers read_utxos")
     }
     async fn read_data(
@@ -82,7 +82,10 @@ impl Backend for Spent {
     async fn read_tx(&mut self, _: ReadTxRequest) -> floe_client::Result<Option<ReadTxResponse>> {
         unimplemented!()
     }
-    async fn submit_tx(&mut self, _: Vec<u8>) -> floe_client::Result<SubmitTxResponse> {
+    async fn submit_tx(
+        &mut self,
+        _: Vec<u8>,
+    ) -> floe_client::Result<SubmitTxResponse, floe_client::submit_tx::Error> {
         unimplemented!()
     }
     async fn get_health(&mut self) -> floe_client::Result<HealthResponse> {

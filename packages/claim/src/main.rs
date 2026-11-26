@@ -30,7 +30,7 @@ type ClaimMule = Mule<Embedded<FloeClient>, FloeClient>;
 #[command(
     name = "subbit-claim",
     about = "Provider tx service: Sub/Settle against this provider's own channels",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    version = subbit_build_info::version_line!(),
 )]
 struct Cli {
     #[command(flatten)]
@@ -190,19 +190,32 @@ impl Claimer {
                 ),
             }
         }
-        for (id, resolution) in report.resolved {
+        self.report_resolved(&report.resolved);
+    }
+
+    /// Turns what the submitter resolved into metrics and logs. The one reading of a
+    /// [`Resolution`], whether it came from a tick or straight from a submit.
+    fn report_resolved(&self, resolved: &[(Hash<32>, Resolution)]) {
+        for (id, resolution) in resolved {
             match resolution {
                 Resolution::Landed => {
                     self.metrics.landed();
                     info!(%id, "in-flight claim batch confirmed");
                 }
-                Resolution::Dead | Resolution::TimedOut => {
+                Resolution::Dead { .. } | Resolution::TimedOut => {
                     self.metrics.dead();
                     warn!(
                         %id, ?resolution,
-                        "in-flight claim batch can no longer land -- one of its inputs \
-                         (channel or fuel) was spent by another tx; freeing its inputs \
-                         for a fresh attempt"
+                        "claim batch can no longer land -- one of its inputs (channel or \
+                         fuel) was spent by another tx; freeing its inputs for a fresh \
+                         attempt"
+                    );
+                }
+                Resolution::Oversize { .. } | Resolution::Refused(_) => {
+                    self.metrics.dead();
+                    warn!(
+                        %id, ?resolution,
+                        "claim batch was refused as built; it is staged again next tick"
                     );
                 }
             }
@@ -240,6 +253,18 @@ impl Claimer {
 
             let mut built = match queue.build(&fuel) {
                 Ok(tx) => tx,
+                // Backpressure, not a fault: the wallet's collateral-sized utxo(s) are locked
+                // by our own in-flight batches (typically right after a sweep left just one)
+                // and come back as change when those land.
+                Err(BuildError::NoCollateral { min }) => {
+                    info!(
+                        min,
+                        pending = self.sub.tracker().len(),
+                        "no free collateral utxo -- waiting for an in-flight batch to land"
+                    );
+                    queue.unpick();
+                    break;
+                }
                 Err(e) => {
                     warn!(error = ?e, "building claim batch failed, will retry next tick");
                     queue.unpick();
@@ -264,6 +289,18 @@ impl Claimer {
 
             match self.sub.submit(&built).await {
                 Ok(submitted) => {
+                    // The first attempt is classified like every later one, so it may
+                    // already have resolved: a batch that can never land goes back, not
+                    // forward.
+                    let resolved = self.sub.take_resolved();
+                    self.report_resolved(&resolved);
+                    if resolved
+                        .iter()
+                        .any(|(rid, r)| *rid == submitted && !matches!(r, Resolution::Landed))
+                    {
+                        queue.rollback(id);
+                        break;
+                    }
                     self.metrics.submitted();
                     info!(%submitted, "claim batch submitted; tracking until it lands");
                     queue.finalize(submitted);
@@ -359,9 +396,10 @@ impl Cli {
                 max_age: poll_interval * 2,
             };
             let render_metrics = Arc::clone(&metrics);
-            let router = subbit_telemetry::health_router(ready).merge(
-                subbit_telemetry::metrics_router(move || render_metrics.render()),
-            );
+            let router = subbit_telemetry::health_router(ready, subbit_build_info::version_line!())
+                .merge(subbit_telemetry::metrics_router(move || {
+                    render_metrics.render()
+                }));
             tokio::spawn(async move {
                 if let Err(e) = subbit_telemetry::serve(listen, router).await {
                     tracing::error!(error = %e, "telemetry listener exited");

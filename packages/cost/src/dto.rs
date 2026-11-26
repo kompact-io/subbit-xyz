@@ -64,14 +64,6 @@ impl Cost {
     }
 }
 
-/// `ByClaim`'s own header names, application to proxy to
-/// `subbit-gate` and back, unchanged at every hop: fixed, not
-/// provider-configurable, so every hop agrees on them without being
-/// told.
-/// TODO :: This is not for clients; its for the gated application.
-pub const CLAIM_BUDGET_HEADER: &str = "SUBBIT_BUDGET";
-pub const CLAIM_COST_HEADER: &str = "SUBBIT_COST";
-
 /// A breakdown of resources available from a provider: each entry
 /// pairs a matchit path pattern with the full `ResourceInfo` it
 /// resolves to. There is no separate "default" field -- a provider

@@ -18,6 +18,7 @@ name = "subbit-claim"
 path = "src/main.rs"
 
 [dependencies]
+subbit-build-info.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 hex.workspace = true
@@ -33,7 +34,7 @@ url.workspace = true
 subbit-config = { workspace = true, features = ["clap"] }
 subbit-telemetry = { workspace = true, features = ["http"] }
 subbit-core = { workspace = true }
-subbit-index-dto = { workspace = true }
+subbit-index-dto-http = { workspace = true }
 subbit-l1-dto = { workspace = true }
 subbit-tx = { workspace = true, features = ["serde"] }
 subbit-floe = { workspace = true, features = ["submit", "subbit"] }

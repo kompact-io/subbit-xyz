@@ -1,7 +1,9 @@
 //! Tags are user-chosen bytes. People think of them as hex (what the
-//! stamp/gate configs and keytags use) or as a name; the choice a user
-//! made is remembered per channel (`channels::meta::ChannelMeta::
-//! is_tag_unicode`) purely to decide how to *show* the bytes.
+//! stamp/gate configs and keytags use) or as a name. How to *show* the
+//! bytes is a display choice only: a global default
+//! (`config::Display::tags_as_text`) that a channel can override
+//! (`channels::meta::Extras::tag_as_text`), resolved by
+//! `Ctx::tag_as_text`.
 
 use subbit_core::Tag;
 
@@ -39,13 +41,28 @@ pub fn parse(input: &str, force_unicode: Option<bool>) -> Result<(Tag, bool), Er
     }
 }
 
-/// How to show `tag`: as text when the user said it is text (and it
-/// really is printable UTF-8), otherwise hex.
-pub fn display(tag: &Tag, is_unicode: bool) -> String {
-    match std::str::from_utf8(tag.as_ref()) {
-        Ok(s) if is_unicode && !s.is_empty() && !s.chars().any(char::is_control) => s.to_string(),
-        _ => tag.to_string(),
+/// How to show `tag`: exact hex, or (`as_text`) text, best effort.
+///
+/// Text is lossy but always readable and always one line: bytes that are
+/// not UTF-8 become U+FFFD, and control characters (newlines, tabs,
+/// escapes, ...) are written `\u{..}`, so a tag can never break a table
+/// or a terminal. Hex is the only exact form; an empty tag is shown as
+/// its (empty) hex either way.
+pub fn display(tag: &Tag, as_text: bool) -> String {
+    let bytes = tag.as_ref();
+    if !as_text || bytes.is_empty() {
+        return tag.to_string();
     }
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\u{{{:x}}}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -83,11 +100,25 @@ mod tests {
     }
 
     #[test]
-    fn display_shows_text_only_when_asked_and_printable() {
+    fn display_shows_text_only_when_asked() {
         let (t, _) = parse("hello", Some(true)).unwrap();
         assert_eq!(display(&t, true), "hello");
         assert_eq!(display(&t, false), hex::encode("hello"));
-        let binary = Tag::from(vec![0xff, 0x00]);
-        assert_eq!(display(&binary, true), "ff00");
+        assert_eq!(display(&Tag::from(vec![]), true), "");
+    }
+
+    #[test]
+    fn text_is_lossy_but_always_one_readable_line() {
+        // Invalid UTF-8 becomes U+FFFD; the valid parts survive.
+        let mixed = Tag::from(vec![b'a', 0xff, b'b', 0xc3]);
+        assert_eq!(display(&mixed, true), "a\u{fffd}b\u{fffd}");
+        // Control characters are escaped, never emitted raw.
+        let ctl = Tag::from(b"x\ny\t\x00\x1b".to_vec());
+        assert_eq!(display(&ctl, true), "x\\u{a}y\\u{9}\\u{0}\\u{1b}");
+        assert!(!display(&ctl, true).chars().any(char::is_control));
+        // Non-ASCII text is kept as is; hex stays exact.
+        let uni = Tag::from("café ✓".as_bytes().to_vec());
+        assert_eq!(display(&uni, true), "café ✓");
+        assert_eq!(display(&mixed, false), "61ff62c3");
     }
 }

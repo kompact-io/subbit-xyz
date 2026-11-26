@@ -62,26 +62,17 @@ const fn secs(s: u64) -> Duration {
 }
 
 impl Policy {
-    /// Patient enough for ordinary preprod variance (~18 minutes).
+    /// How long a tx is worth waiting for. Preprod blocks come about every 20 seconds, so a
+    /// tx still unconfirmed after three minutes (roughly nine blocks) is already abnormal:
+    /// something is wrong, and the caller is better placed to rebuild than to keep waiting.
+    /// The one policy for anything that blocks on a tx; only a long-lived service, which
+    /// must not stop, uses [`service`](Self::service) instead.
     pub const DEFAULT: Self = Self {
         poll: Backoff::doubling(secs(2), secs(30)),
         resubmit: Backoff::fixed(secs(20)),
-        already_known: Backoff::doubling(secs(20), secs(640)),
+        already_known: Backoff::fixed(secs(20)),
         dead_after: 2,
-        give_up_after: Some(secs(18 * 60)),
-    };
-
-    /// For cleanup paths with nothing else to do (~38 minutes).
-    pub const PATIENT: Self = Self {
-        give_up_after: Some(secs(38 * 60)),
-        ..Self::DEFAULT
-    };
-
-    /// For a request handler or round loop blocked on one tx: minutes, not a
-    /// quarter hour.
-    pub const QUICK: Self = Self {
         give_up_after: Some(secs(3 * 60)),
-        ..Self::DEFAULT
     };
 
     /// A long-lived service: never gives up on its own.

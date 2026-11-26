@@ -3,24 +3,16 @@
 //! `"http-json"`'s wasm32 `gloo-net` substitute) and any future native
 //! transport (same `Client`, via `reqwest`) both just work.
 //!
-//! Just `discover_history`, reusing `subbit_index::cardano::
-//! search_history` per whitelisted validator (plan section K), not a
-//! port. No separate live-only fetch: every live-only need (the
-//! queue's own live-txo cache, `queueBuild`'s reference-script
-//! lookup) is a strict subset of what `discover_history` already
-//! returns -- `Utxo::spent_by == None` picks out exactly the live ones
-//! (see `subbit_index::cardano::search_history`'s own doc: "unlike
-//! `search_all`, this includes `spent_by` items"). One Floe round-trip
-//! backs the Channels tab's lineage view, the live-txo cache, *and*
-//! submit's reference-script lookup -- `ui::wasm`/`app.js` filter the
-//! one response rather than this crate fetching live/history
-//! separately.
+//! Just `discover_live`: every live txo at each whitelisted validator
+//! (plan section K). It backs the queue's live-txo cache and submit's
+//! reference-script lookup. Channel lineage is not built here: it is
+//! computed by `Ctx::refresh_lineage` (from `subbit-index`, or from Floe directly).
 
 use std::collections::BTreeSet;
 
 use cardano_sdk::Hash;
 use floe_client::Backend;
-use floe_dto_http::query::{ChainPoint, Utxo};
+use floe_dto_http::query::Utxo;
 
 /// Where the queue's reference script came from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -31,36 +23,26 @@ pub enum ReferenceSource {
     SelfHosted,
 }
 
-/// Every TxO (live or spent) at any whitelisted validator's payment
-/// credential (any stake credential), far back as Floe's retention
-/// goes -- feeds the lineage view (`subbit_index::lineage::
-/// reconstruct`'s own input) directly, and (filtered to `spent_by ==
-/// None`) every live-only need too. Ledger tip is merged by taking the
-/// tallest height across validators. A Floe-side error for one
-/// validator doesn't abort the rest, matching `Queue::
-/// from_floe_utxos`'s own permissive construction.
-pub async fn discover_history(
+/// Every live TxO at any whitelisted validator's payment credential
+/// (any stake credential). A Floe-side error for any validator aborts
+/// the fetch.
+pub async fn discover_live(
     backend: &mut impl Backend,
     validators: &BTreeSet<Hash<28>>,
-) -> floe_client::Result<(Vec<Utxo>, ChainPoint)> {
+) -> floe_client::Result<Vec<Utxo>> {
     let mut items = Vec::new();
-    let mut tip = ChainPoint::default();
     for validator in validators {
         let pay_hash: [u8; 28] = (*validator).into();
-        let (validator_items, validator_tip) =
-            subbit_floe::search_history(backend, pay_hash, None).await?;
-        items.extend(validator_items);
-        if validator_tip.height > tip.height {
-            tip = validator_tip;
-        }
+        items.extend(subbit_floe::search_live(backend, pay_hash, None).await?);
     }
-    Ok((items, tip))
+    Ok(items)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use floe_dto_http::health::{HealthResponse, MetricsResponse};
+    use floe_dto_http::query::ChainPoint;
     use floe_dto_http::query::{
         ReadDataRequest, ReadDataResponse, ReadTxRequest, ReadTxResponse, ReadUtxosRequest,
         ReadUtxosResponse, SearchUtxosRequest, SearchUtxosResponse, TxoRef,
@@ -81,7 +63,7 @@ mod tests {
         async fn search_utxos(
             &mut self,
             req: SearchUtxosRequest,
-        ) -> floe_client::Result<SearchUtxosResponse> {
+        ) -> floe_client::Result<SearchUtxosResponse, floe_client::search_utxos::Error> {
             Ok(self
                 .0
                 .get(&req.pay_hash.unwrap())
@@ -104,7 +86,10 @@ mod tests {
         ) -> floe_client::Result<Option<ReadTxResponse>> {
             unimplemented!()
         }
-        async fn submit_tx(&mut self, _: Vec<u8>) -> floe_client::Result<SubmitTxResponse> {
+        async fn submit_tx(
+            &mut self,
+            _: Vec<u8>,
+        ) -> floe_client::Result<SubmitTxResponse, floe_client::submit_tx::Error> {
             unimplemented!()
         }
         async fn get_health(&mut self) -> floe_client::Result<HealthResponse> {
@@ -135,7 +120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merges_history_and_takes_tallest_tip() {
+    async fn merges_live_across_validators() {
         let v1 = Hash::<28>::from([1u8; 28]);
         let v2 = Hash::<28>::from([2u8; 28]);
         let mut backend = MockBackend(std::collections::BTreeMap::from([
@@ -163,10 +148,9 @@ mod tests {
             ),
         ]));
 
-        let (items, tip) = discover_history(&mut backend, &BTreeSet::from([v1, v2]))
+        let items = discover_live(&mut backend, &BTreeSet::from([v1, v2]))
             .await
             .unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(tip.height, 20);
     }
 }

@@ -18,7 +18,7 @@ pub mod wallet;
 pub mod whitelist;
 
 pub use assets::{AssetClass, Assets};
-pub use floe::{ReferenceSource, discover_history};
+pub use floe::{ReferenceSource, discover_live};
 pub use keys::{Consumers, IouKeys, Keyring, SigningKeyHex};
 pub use providers::{ManualTerms, ProviderEntry, Providers};
 pub use wallet::View as WalletView;

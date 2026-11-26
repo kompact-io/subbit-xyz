@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
                 None,
             ),
             Client::connect(&endpoint).await?,
-            Policy::PATIENT,
+            Policy::DEFAULT,
             Clock::tokio(),
         );
         let hash =
@@ -86,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
                 None,
             ),
             Client::connect(&endpoint).await?,
-            Policy::PATIENT,
+            Policy::DEFAULT,
             Clock::tokio(),
         );
         let own = main.change_address().await?;

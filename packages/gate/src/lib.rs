@@ -35,6 +35,8 @@ pub mod channel_ops;
 
 pub mod index_output;
 
+pub mod index_pull;
+
 pub mod metrics;
 pub use metrics::Metrics;
 

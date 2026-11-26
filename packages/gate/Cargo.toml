@@ -20,6 +20,7 @@ main = [
   "dep:subbit-config",
   "subbit-l2-dto/serde",
   "subbit-telemetry/http",
+  "subbit-index-client/http-cbor",
 ]
 # Inherit dialect support straight from `subbit-l2-dto`: the features
 # have the same names and the same meaning here as there, on purpose.
@@ -32,6 +33,7 @@ x402 = ["subbit-l2-dto/x402"]
 console = ["main", "dep:console-subscriber"]
 
 [dependencies]
+subbit-build-info.workspace = true
 anyhow = { workspace = true, optional = true }
 axum = { workspace = true, optional = true, features = ["macros"] }
 base64.workspace = true
@@ -54,8 +56,10 @@ serde.workspace = true
 serde_json.workspace = true
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-cost = { workspace = true }
-subbit-index-dto = { workspace = true, features = ["std", "serde"] }
+subbit-index-dto-http = { workspace = true, features = ["std", "json", "cbor"] }
+subbit-index-client = { workspace = true }
 subbit-l1-dto = { workspace = true, features = ["serde"] }
+subbit-gate-dto = { workspace = true, features = ["serde"] }
 subbit-l2-dto = { workspace = true, default-features = false }
 thiserror.workspace = true
 toml = { workspace = true, optional = true }

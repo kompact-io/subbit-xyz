@@ -217,23 +217,46 @@ mod http {
     }
 
     /// `GET /health/live` (200 while the process serves) and
-    /// `GET /health/ready` (200, or 503 with a one-line reason).
-    /// Public: the bodies carry nothing but `ok` or that reason.
-    pub fn health_router<R: Ready + Clone>(ready: R) -> Router {
+    /// `GET /health/ready` (200, or 503 with a one-line reason), both
+    /// JSON: `{"status":"ok","build":..}`, or
+    /// `{"status":"unready","reason":..,"build":..}`. `build` is the
+    /// caller's `subbit_build_info::version_line!()`. Public: the bodies
+    /// carry nothing but the status, that reason and the build.
+    pub fn health_router<R: Ready + Clone>(ready: R, build: &'static str) -> Router {
         Router::new()
-            .route("/health/live", get(|| async { "ok" }))
+            .route(
+                "/health/live",
+                get(move || async move { health(StatusCode::OK, build, None) }),
+            )
             .route(
                 "/health/ready",
                 get(move || {
                     let ready = ready.clone();
                     async move {
                         match ready.ready() {
-                            Ok(()) => (StatusCode::OK, "ok".to_string()),
-                            Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason),
+                            Ok(()) => health(StatusCode::OK, build, None),
+                            Err(reason) => {
+                                health(StatusCode::SERVICE_UNAVAILABLE, build, Some(reason))
+                            }
                         }
                     }
                 }),
             )
+    }
+
+    fn health(status: StatusCode, build: &str, reason: Option<String>) -> Response {
+        let body = match reason {
+            None => serde_json::json!({ "status": "ok", "build": build }),
+            Some(reason) => {
+                serde_json::json!({ "status": "unready", "reason": reason, "build": build })
+            }
+        };
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response()
     }
 
     /// `GET /metrics`, rendered by `render` on every scrape. Private:
@@ -304,5 +327,57 @@ mod tests {
                 .is_some_and(|age| age < Duration::from_secs(1))
         );
         assert!(heartbeat.check("tick", Duration::from_secs(1)).is_ok());
+    }
+
+    #[cfg(feature = "http")]
+    mod health {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone)]
+        struct Fixed(Result<(), String>);
+        impl Ready for Fixed {
+            fn ready(&self) -> Result<(), String> {
+                self.0.clone()
+            }
+        }
+
+        /// Status line and body of `GET path`, over a real socket.
+        async fn get(ready: Fixed, path: &str) -> (String, serde_json::Value) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = health_router(ready, "1.2.3 (abc1234)");
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            let status = head.lines().next().unwrap().to_string();
+            (status, serde_json::from_str(body).unwrap())
+        }
+
+        #[tokio::test]
+        async fn live_and_ready_report_the_build() {
+            for path in ["/health/live", "/health/ready"] {
+                let (status, body) = get(Fixed(Ok(())), path).await;
+                assert!(status.contains("200"), "{path}: {status}");
+                assert_eq!(
+                    body,
+                    serde_json::json!({ "status": "ok", "build": "1.2.3 (abc1234)" })
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn unready_gives_the_reason_and_the_build() {
+            let (status, body) = get(Fixed(Err("stale".into())), "/health/ready").await;
+            assert!(status.contains("503"), "{status}");
+            assert_eq!(
+                body,
+                serde_json::json!({ "status": "unready", "reason": "stale", "build": "1.2.3 (abc1234)" })
+            );
+        }
     }
 }

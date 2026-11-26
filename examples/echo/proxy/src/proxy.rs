@@ -83,6 +83,9 @@ mod with_subbit {
         /// `subbit-gate`'s own reply header(s) to the spend call,
         /// relayed onto the real response.
         relay_headers: http::HeaderMap,
+        /// The gate's word on whether this route's price depends on what
+        /// is served, so the response must be reported back to it.
+        reconcile: bool,
     }
 
     #[async_trait]
@@ -111,18 +114,20 @@ mod with_subbit {
                     .await?;
                 return Ok(true);
             }
-            let (auth_headers, outcome) = subbit::check(client, session).await;
-            match outcome {
-                subbit::Outcome::Ok(reply_headers) => {
+            let (auth_headers, admitted) = subbit::check(client, session).await;
+            match admitted {
+                Ok(admitted) => {
                     ctx.auth_headers = auth_headers;
-                    ctx.relay_headers = subbit::relay_headers(&reply_headers);
+                    ctx.relay_headers = subbit::relay_headers(&admitted.headers);
+                    ctx.reconcile = admitted.spent.reconcile;
                     Ok(false)
                 }
-                subbit::Outcome::Ko {
-                    status,
-                    headers,
-                    body,
-                } => {
+                Err(refused) => {
+                    let subbit::Refused {
+                        status,
+                        headers,
+                        body,
+                    } = *refused;
                     let mut resp = ResponseHeader::build(status, None)?;
                     for (name, value) in &subbit::relay_headers(&headers) {
                         resp.insert_header(name.clone(), value.clone())?;
@@ -158,24 +163,19 @@ mod with_subbit {
             for (name, value) in &ctx.relay_headers {
                 resp.insert_header(name.clone(), value.clone())?;
             }
-            if let Some(client) = &self.subbit {
+            if let Some(client) = &self.subbit
+                && let Some(report) = subbit_gate_client::report(
+                    &ctx.auth_headers,
+                    ctx.reconcile,
+                    resp.status.is_success(),
+                    &resp.headers,
+                )
+            {
                 let path = session.req_header().uri.path().to_string();
-                let mut settle_headers = ctx.auth_headers.clone();
-                if let Some(len) = resp.headers.get(http::header::CONTENT_LENGTH) {
-                    settle_headers.insert(http::header::CONTENT_LENGTH, len.clone());
-                }
-                if let Some(cost) = resp.headers.get(subbit_l2_dto::CLAIM_COST_HEADER) {
-                    settle_headers.insert(
-                        subbit_l2_dto::CLAIM_COST_HEADER
-                            .parse::<http::HeaderName>()
-                            .expect("valid header name"),
-                        cost.clone(),
-                    );
-                }
                 // Fire-and-forget: a failed refund never blocks or fails
                 // the response already being served to the consumer.
-                if let subbit::Outcome::Ko { status, .. } =
-                    client.refund(&path, &settle_headers).await
+                if let subbit_gate_client::Outcome::Ko { status, .. } =
+                    client.refund(&path, &report).await
                 {
                     tracing::warn!(status, "refund call failed");
                 }

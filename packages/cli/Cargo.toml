@@ -10,6 +10,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+subbit-build-info.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true

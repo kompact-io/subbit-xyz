@@ -59,6 +59,50 @@ pub struct Config {
     #[n(8)]
     #[serde(default)]
     pub health: HealthConfig,
+
+    /// Where to pull channel lineage from (a `subbit-index` server).
+    /// Absent: nothing is pulled and the gate does not wait for an
+    /// index (backings then arrive only through the deprecated naive
+    /// `/v1/a/backings` route). Present: the gate refuses spends and
+    /// reports not-ready until the first successful pull, and again
+    /// whenever the last successful pull is older than
+    /// `health.max_index_staleness` (or the index retains less history
+    /// than `finality_depth`).
+    #[n(9)]
+    #[serde(default)]
+    pub index: Option<IndexSource>,
+}
+
+/// A `subbit-index` server this gate follows.
+#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+pub struct IndexSource {
+    /// Base URL, e.g. `http://127.0.0.1:7823` (the index's `listen`).
+    #[n(0)]
+    pub url: String,
+    /// Pause between pulls. Default 5s; keep it well below
+    /// `health.max_index_staleness`.
+    #[n(1)]
+    #[serde(default = "IndexSource::default_poll_interval")]
+    pub poll_interval: std::time::Duration,
+    /// Soft page size asked of the index (it clamps to its own
+    /// maximum). Absent: the index's default.
+    #[n(2)]
+    #[serde(default)]
+    pub max_items: Option<u32>,
+}
+
+impl IndexSource {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            poll_interval: Self::default_poll_interval(),
+            max_items: None,
+        }
+    }
+
+    fn default_poll_interval() -> std::time::Duration {
+        std::time::Duration::from_secs(5)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
@@ -155,6 +199,7 @@ impl Default for Config {
             finality_depth: 10,
             metrics: None,
             health: HealthConfig::default(),
+            index: None,
         }
     }
 }

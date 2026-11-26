@@ -10,7 +10,22 @@ use subbit_core::Hash28;
 use super::render::Render;
 use crate::{Ctx, Error};
 
+#[cfg(not(feature = "grpc"))]
 pub(super) type Floe = floe_client::http::json::Client;
+#[cfg(feature = "grpc")]
+pub(super) type Floe = floe_client::grpc::Client;
+
+/// How `ReadTx` calls get concurrent clients: HTTP clients are cheap to clone.
+#[cfg(not(feature = "grpc"))]
+pub(super) fn fork() -> Option<subbit_index::ingest::Fork<Floe>> {
+    Some(Clone::clone)
+}
+
+/// The gRPC client cannot be cloned (upstream), so its `ReadTx` calls are sequential.
+#[cfg(feature = "grpc")]
+pub(super) fn fork() -> Option<subbit_index::ingest::Fork<Floe>> {
+    None
+}
 
 pub(super) fn load(path: &Path) -> Result<Ctx, Error> {
     if !path.exists() {
@@ -34,6 +49,28 @@ pub(super) fn save(ctx: &Ctx, path: &Path) -> Result<(), Error> {
         .write_all(serde_json::to_string(ctx)?.as_bytes())?;
     std::fs::rename(tmp, path)?;
     Ok(())
+}
+
+/// Where the lineage sync state is kept: next to the store.
+pub(super) fn sync_path(store: &Path) -> std::path::PathBuf {
+    store.with_extension("sync")
+}
+
+/// The saved sync state, empty if none (or unreadable: it is only a cache).
+pub(super) fn read_sync(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+/// Best effort, atomic: a cache that cannot be written is just a slower
+/// next run.
+pub(super) fn write_sync(path: &Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let tmp = path.with_extension("sync.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
 }
 
 /// One line from stdin -- how secrets come in.

@@ -27,7 +27,10 @@ try {
   createApp(App).directive("copy", vCopy).mount(app);
   startIcons(engine.prefs);
   (await import("./router.js")).startRouter();
-  if (!engine.host.firstRun && !engine.host.problem) engine.restoreSession();
+  if (!engine.host.firstRun && !engine.host.problem) {
+    engine.restoreSession();
+    (await import("./health.js")).startHealth();
+  }
 } catch (e) {
   app.innerHTML = "";
   const p = document.createElement("p");

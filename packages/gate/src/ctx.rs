@@ -1,8 +1,17 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use http::HeaderMap;
 use subbit_core::Iou;
-use subbit_l2_dto::{ChannelStatus, Commit, Error, KeyTagTtl, MacTtl, PopMacTtl, Request, Terms};
+use subbit_l2_dto::{
+    ChannelStatus, Commit, Cost, Error, KeyTagTtl, MacTtl, PopMacTtl, Request, Terms,
+};
 
 use crate::{
     Backing, Channel, ChannelSummary, Config, Db, Keytag, Metrics,
@@ -121,6 +130,15 @@ pub struct Ctx {
     /// See `Config::finality_depth`'s own doc.
     finality_depth: u64,
     metrics: Arc<Metrics>,
+    /// `Some` when this gate is fed by the index pull loop
+    /// (`Config::index`): spends and refunds are then refused unless
+    /// the index was applied within this long and nothing halted it.
+    /// `None`: no index source, nothing to wait for (the naive
+    /// `/v1/a/backings` push route).
+    index_max_staleness: Option<Duration>,
+    /// Set by the pull loop when the index cannot be trusted right now
+    /// (its `retained_depth` is below `finality_depth`).
+    index_halted: AtomicBool,
 }
 
 impl Ctx {
@@ -133,12 +151,14 @@ impl Ctx {
         // `mutual::Unsupported`'s own doc comment.
         let mutual: Arc<dyn MutualService> = Arc::new(mutual::Unsupported);
         let dialects = Self::configured_dialects(config.dialects);
+        let index_source = config.index.is_some();
+        let max_staleness = config.health.max_index_staleness;
 
         // `config.limiter` isn't consumed yet: no `Limiter` is built
         // here, and `default_channel` below never seeds a channel's
         // `Bucket` from it, so rate limiting is defined but inert.
 
-        Ok(Self::new(
+        let ctx = Self::new(
             db,
             mac,
             catalog,
@@ -147,7 +167,12 @@ impl Ctx {
             dialects,
             config.public_base_url,
             config.finality_depth,
-        ))
+        );
+        Ok(if index_source {
+            ctx.with_index_source(max_staleness)
+        } else {
+            ctx
+        })
     }
 
     /// x402 first (it wins when both headers are present, and it's
@@ -185,6 +210,9 @@ impl Ctx {
 
     /// `GET /health/ready`: O(1), no db access.
     pub fn ready(&self, max_index_staleness: Duration) -> Result<(), String> {
+        if self.index_halted.load(Ordering::Relaxed) {
+            return Err("index: retained depth below finality depth".to_string());
+        }
         self.metrics
             .index_applied
             .check("index applied", max_index_staleness)
@@ -215,7 +243,32 @@ impl Ctx {
             public_base_url,
             finality_depth,
             metrics: Arc::new(Metrics::default()),
+            index_max_staleness: None,
+            index_halted: AtomicBool::new(false),
         }
+    }
+
+    /// Mark this gate as fed by an index source: from now on it only
+    /// serves while `Self::serving` holds.
+    pub fn with_index_source(mut self, max_staleness: Duration) -> Self {
+        self.index_max_staleness = Some(max_staleness);
+        self
+    }
+
+    /// The pull loop's verdict on whether the index can be trusted
+    /// (`true` = halt serving).
+    pub fn set_index_halted(&self, halted: bool) {
+        self.index_halted.store(halted, Ordering::Relaxed);
+    }
+
+    /// May this gate serve spends right now? Always, without an index
+    /// source. With one: not while halted, not before the first applied
+    /// sync, not once the last one is older than `max_index_staleness`.
+    fn serving(&self) -> Result<(), String> {
+        let Some(max) = self.index_max_staleness else {
+            return Ok(());
+        };
+        self.ready(max)
     }
 
     /// The HTTP boundary's one entry point for a spend: select a
@@ -240,6 +293,9 @@ impl Ctx {
     }
 
     fn spend_outcome(&self, headers: &HeaderMap, url: &str) -> Outcome {
+        if let Err(reason) = self.serving() {
+            return Self::not_serving(reason);
+        }
         let Some(dialect) = self.dialect_for(headers) else {
             return Outcome::Challenge(self.fallback_challenge(url));
         };
@@ -251,10 +307,24 @@ impl Ctx {
         match self.handle_payload(&payload, quote.cost) {
             Ok((status, mac)) => {
                 let keytag = Self::keytag_of(&payload);
-                Outcome::Ok(dialect.spend_ok(quote, &keytag, status, mac))
+                let wire = dialect.spend_ok(quote, &keytag, status.clone(), mac);
+                let reconcile = !matches!(self.resource_info(url).cost, Cost::ByRequest(_));
+                Outcome::Ok(crate::wire::with_spent(
+                    wire, &keytag, &status, reconcile, headers,
+                ))
             }
             Err(err) => self.dialect_error(dialect, err, quote, &payload),
         }
+    }
+
+    /// 503: the index source is not trustworthy right now, so no
+    /// backing can be vouched for.
+    fn not_serving(reason: String) -> Outcome {
+        tracing::warn!(%reason, "refusing request: index not serving");
+        Outcome::Failed(Wire::text(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            format!("index unavailable: {reason}"),
+        ))
     }
 
     /// Record `outcome` on the current span and the metrics, then hand
@@ -293,6 +363,9 @@ impl Ctx {
     }
 
     fn refund_outcome(&self, headers: &HeaderMap, url: &str) -> Outcome {
+        if let Err(reason) = self.serving() {
+            return Self::not_serving(reason);
+        }
         let Some(dialect) = self.dialect_for(headers) else {
             return Outcome::Challenge(self.fallback_challenge(url));
         };
@@ -532,42 +605,57 @@ impl Ctx {
         Ok(())
     }
 
-    /// The real entry point for the index service's lineage report:
-    /// an `Output` may be provider-agnostic (every channel at the
-    /// subbit validator, from any provider), so filtering down to
-    /// this provider's own (`index_output::ProviderFilter`, off
-    /// `self.terms`) is this server's job, same as the actual
-    /// `Backing`/`safe_to_settle` choosing
-    /// (`index_output::choose_backings`, this server's own
-    /// "Downstream" responsibility -- see that module's doc).
-    ///
-    /// Reads each matching channel's current cumulative IOU off the db
-    /// first -- `choose_backings` needs it to weigh claimable funds. A
-    /// channel this `Output` reports may not have a row here yet at
-    /// all (or one with no IOU committed yet), which is not an error,
-    /// just nothing to add to the map.
-    pub fn apply_output(&self, output: subbit_index_dto::Channels) -> Result<(), db::Error> {
-        tracing::debug!(
-            tip_slot = output.tip.slot,
-            tip_height = output.tip.height,
-            channels_in_output = output.channels.len(),
-            finality_depth = self.finality_depth,
-            "lineage report received"
-        );
-        let filter = index_output::ProviderFilter {
+    /// This provider's own identity as `index_output` filters on it,
+    /// read off `self.terms`.
+    pub fn provider_filter(&self) -> index_output::ProviderFilter {
+        index_output::ProviderFilter {
             provider: self.terms.provider,
             asset: self.terms.asset.clone(),
             close_period: self.terms.close_period,
-        };
-        let mut cumulative_owed = BTreeMap::new();
-        for channel in &output.channels {
-            let keytag = index_output::keytag_of(&channel.constants_ext.constants);
-            if let Some(owed) = self.db.get(&keytag)?.and_then(|c| c.committed()) {
-                cumulative_owed.insert(keytag, owed);
-            }
         }
-        let decisions =
-            index_output::choose_backings(&output, &filter, self.finality_depth, &cumulative_owed);
+    }
+
+    /// See `Config::finality_depth`.
+    pub fn finality_depth(&self) -> u64 {
+        self.finality_depth
+    }
+
+    /// Decide and store the `Backing`/`safe_to_settle` of each given
+    /// keytag. Each group is *every* index channel of the view sharing
+    /// that keytag (see `index_output::choose_backings` for why there can
+    /// be several); an empty group (all its channels left the view)
+    /// decides `None`/`[]`. The caller filters groups down to this
+    /// provider's own (`Self::provider_filter`) and decides which
+    /// keytags are worth recomputing; the choosing itself is
+    /// `index_output::choose_for_keytag`, this server's own "Downstream"
+    /// responsibility.
+    ///
+    /// Reads each keytag's current cumulative IOU off the db first --
+    /// `choose_for_keytag` needs it to weigh claimable funds. A keytag
+    /// may not have a row here yet (or one with no IOU committed yet),
+    /// which is not an error, just nothing to add.
+    ///
+    /// Beats the index heartbeat on success: reaching here means a sync
+    /// succeeded and its result is applied.
+    pub fn apply_decisions(
+        &self,
+        tip_height: u64,
+        groups: &[(Keytag, Vec<&subbit_index_dto_http::Channel>)],
+    ) -> Result<(), db::Error> {
+        tracing::debug!(
+            tip_height,
+            keytags = groups.len(),
+            finality_depth = self.finality_depth,
+            "applying index decisions"
+        );
+        let mut decisions = Vec::with_capacity(groups.len());
+        for (keytag, channels) in groups {
+            let owed = self.db.get(keytag)?.and_then(|c| c.committed());
+            decisions.push((
+                keytag.clone(),
+                index_output::choose_for_keytag(channels, tip_height, self.finality_depth, owed),
+            ));
+        }
         // Diagnostic: log every backing transition. Costs a db read per
         // decision, so only when someone is listening.
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -581,7 +669,7 @@ impl Ctx {
                 if previous.as_ref() != decision.backing.as_ref() {
                     tracing::debug!(
                         ?keytag,
-                        tip_height = output.tip.height,
+                        tip_height,
                         previous_backing = ?previous,
                         new_backing = ?decision.backing,
                         "backing changed"

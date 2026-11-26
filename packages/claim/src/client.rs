@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use subbit_index_dto::OutputReference;
+use subbit_index_dto_http::OutputReference;
 use url::Url;
 
 use crate::keytag::Keytag;
