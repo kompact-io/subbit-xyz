@@ -77,9 +77,11 @@ struct Claimer {
     client: Client,
     keyring: Keyring,
     sub: ClaimMule,
+    /// Where change goes, Sub/Settle proceeds included: `Config::change_address`, or
+    /// this service's own wallet.
     change_address: Address<kind::Any>,
-    /// Where Sub/Settle proceeds go; unset, they come back as change.
-    payout_address: Option<Address<kind::Any>>,
+    /// This service's own wallet, kept topped up with fuel utxos.
+    fuel_address: Address<kind::Any>,
     ref_script: (Input, Output),
     network_parameters: NetworkParameters,
     build_config: BuildConfig,
@@ -138,9 +140,9 @@ impl Claimer {
         queue
             .settings_mut()
             .set_change_address(self.change_address.clone());
-        if let Some(payout) = &self.payout_address {
-            queue.settings_mut().set_payout_address(payout.clone());
-        }
+        queue
+            .settings_mut()
+            .set_fuel_address(self.fuel_address.clone());
         queue
             .settings_mut()
             .set_reference_utxo(self.ref_script.0.clone(), self.ref_script.1.clone())
@@ -376,7 +378,12 @@ impl Cli {
             network_id,
             None,
         );
-        let change_address = wallet.change_address().await?;
+        let fuel_address = wallet.change_address().await?;
+        let change_address = config
+            .change_address
+            .clone()
+            .map(Into::into)
+            .unwrap_or_else(|| fuel_address.clone());
         let sub = Mule::new(
             wallet,
             config.floe.connect().await.context("connecting to Floe")?,
@@ -424,7 +431,7 @@ impl Cli {
             keyring,
             sub,
             change_address,
-            payout_address: config.payout_address.clone().map(Into::into),
+            fuel_address,
             ref_script,
             network_parameters,
             build_config: config.build_config.clone(),

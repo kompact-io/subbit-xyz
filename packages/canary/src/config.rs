@@ -238,7 +238,7 @@ impl Config {
             provider_identity,
             claim_wallet,
             ref_script_host: main_wallet.clone(),
-            payout_address: main_wallet,
+            claim_change_address: main_wallet,
             unit_cost: self.unit_cost,
             close_period: Duration::from_secs(self.close_period_secs),
             finality_depth: self.finality_depth,

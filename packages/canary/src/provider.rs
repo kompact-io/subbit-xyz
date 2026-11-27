@@ -16,9 +16,9 @@ pub struct Config {
     pub(crate) provider_identity: Identity,
     pub(crate) claim_wallet: Identity,
     pub(crate) ref_script_host: Address<kind::Shelley>,
-    /// Where `subbit-claim` pays Sub/Settle proceeds, so its own wallet only ever holds its
-    /// fee fuel (nothing to sweep back mid-run).
-    pub(crate) payout_address: Address<kind::Shelley>,
+    /// Where `subbit-claim` sends its change, Sub/Settle proceeds included. Its own wallet
+    /// keeps only the fuel utxos it pays itself (nothing to sweep back mid-run).
+    pub(crate) claim_change_address: Address<kind::Shelley>,
     pub(crate) unit_cost: u64,
     pub(crate) close_period: Duration,
     pub(crate) finality_depth: u64,
@@ -87,7 +87,7 @@ impl Config {
             network: cardano_sdk::Network::Preprod,
             wallet_key: subbit_claim::keyring::KeyHex::from(self.claim_wallet.seed()),
             ref_script_host: Some(self.ref_script_host.clone()),
-            payout_address: Some(self.payout_address.clone()),
+            change_address: Some(self.claim_change_address.clone()),
             keyring: subbit_claim::keyring::Config { keys },
             server_endpoint: format!("{base_url}/v1/a/channels").parse()?,
             // Short poll + generous waits -- the scenario, not a

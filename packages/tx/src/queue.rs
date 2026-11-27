@@ -66,23 +66,21 @@ pub struct BuildConfig {
     pub shrink_factor: u8,
     /// How many times `build` will shrink-and-retry (via `backoff`)
     pub retries: u8,
-    /// How many fuel utxos the paying wallet should keep. Each tx in flight locks the
-    /// fuel it spends until it lands, so a wallet with one utxo can have one tx in flight
-    /// at a time. While the fuel a build leaves behind (plus its change) is under this,
-    /// the change is split into several outputs, each big enough to fuel a later build
-    /// and be its collateral. 1 (the default) never splits: a wallet that already holds
-    /// many utxos (a console user's) has no use for it; a service paying all its own
-    /// fees from one float (`subbit-claim`) does.
+    /// How many fuel utxos the wallet at `Settings::fuel_address` keeps. A fuel utxo is
+    /// a plain one of at least `fuel_lovelace`: enough to fuel a build and be its
+    /// collateral. Each tx in flight locks the fuel it spends until it lands, so this is
+    /// how many txs that wallet can have in flight at once.
     ///
-    /// Counted against the fuel passed to `build`, which leaves out what is in flight,
-    /// so while txs are in flight the wallet can end up a few utxos over.
-    #[cfg_attr(feature = "serde", serde(default = "one"))]
+    /// While the fuel passed to `build` holds fewer, the tx pays the wallet new ones out
+    /// of what its channel inputs release (a `Sub`'s gain, a `Settle`'s payout), one
+    /// `fuel_lovelace` each. Once it holds enough, it stops: everything else goes to the
+    /// change address. A tx never spends fuel to make fuel, and one that releases nothing
+    /// (an `Open`, an `Add`) pays nothing. 0 (the default) never tops up.
+    ///
+    /// The fuel passed to `build` leaves out what is in flight, so while txs are in
+    /// flight the wallet can end up a few over.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub fuel_utxos: usize,
-}
-
-#[cfg(feature = "serde")]
-fn one() -> usize {
-    1
 }
 
 /// Cardano's protocol-wide `maxTxSize` -- unchanged since Alonzo,
@@ -118,7 +116,7 @@ impl Default for BuildConfig {
             fee_buffer: FEE_BUFFER,
             shrink_factor: 244,
             retries: 10,
-            fuel_utxos: 1,
+            fuel_utxos: 0,
         }
     }
 }
@@ -139,36 +137,25 @@ impl BuildConfig {
         Ok(fuel::select(&usable, &target)?)
     }
 
-    /// The change, split so the wallet keeps `fuel_utxos` utxos: lovelace for each extra
-    /// change output (the last change output is the builder's own, and takes the rest).
-    /// Empty when the wallet already has enough, or the surplus can't fund another piece
-    /// of at least a fuel's worth (`min_collateral_value`, and a fee and change on top).
-    fn split_change(
-        &self,
-        fuel: &Utxos,
-        fuel_inputs: &[Input],
-        spent: &Value<u64>,
-        produced: &Value<u64>,
-    ) -> Vec<Lovelace> {
-        let left = fuel.len().saturating_sub(fuel_inputs.len());
-        let wanted = self.fuel_utxos.saturating_sub(left);
-        if wanted <= 1 {
-            return Vec::new();
-        }
-        let selected: Lovelace = fuel_inputs
-            .iter()
-            .filter_map(|input| fuel.get(input))
-            .map(|output| output.value().lovelace())
-            .sum();
-        // What the change will hold beyond the fee reserve, before the fee.
-        let surplus = (selected + spent.lovelace())
-            .saturating_sub(produced.lovelace() + self.fee_buffer + MIN_CHANGE);
-        let piece = self.min_collateral_value.max(self.fee_buffer + MIN_CHANGE);
-        let parts = wanted.min((surplus / piece) as usize);
-        if parts <= 1 {
-            return Vec::new();
-        }
-        vec![surplus / parts as u64; parts - 1]
+    /// One fuel utxo's worth: enough to be collateral, and to cover a fee and the change
+    /// output when it is spent as fuel.
+    pub fn fuel_lovelace(&self) -> Lovelace {
+        self.min_collateral_value.max(self.fee_buffer + MIN_CHANGE)
+    }
+
+    /// How many fuel utxos a tx should pay the fuel wallet: what `fuel` is short of
+    /// `fuel_utxos`, capped by what `released` (the lovelace the channel inputs give up,
+    /// net of the channel outputs) can fund beyond the fee reserve.
+    fn fuel_top_up(&self, fuel: &Utxos, released: Lovelace) -> usize {
+        let piece = self.fuel_lovelace();
+        let have = collateral_candidates(fuel)
+            .values()
+            .filter(|output| output.value().lovelace() >= piece)
+            .count();
+        let affordable = released.saturating_sub(self.fee_buffer + MIN_CHANGE) / piece;
+        self.fuel_utxos
+            .saturating_sub(have)
+            .min(affordable as usize)
     }
 
     /// One plain utxo of at least `min_collateral_value` -- `[]` when
@@ -199,12 +186,12 @@ pub struct Settings {
     build_config: BuildConfig,
     reference_utxo: Option<(Input, Output)>,
     change_address: Option<Address<kind::Any>>,
-    /// Where a tx's net channel proceeds go: what its channel inputs held beyond what its
-    /// channel outputs keep (a `Sub`'s gain, a `Settle`'s payout). Unset, they come back
-    /// as change. Set, the change address keeps only the fee change, so a service paying
-    /// its own fees (`subbit-claim`) holds on to its fuel while the proceeds go elsewhere.
+    /// The paying wallet's own address, which `BuildConfig::fuel_utxos` keeps topped up
+    /// with fuel utxos. Only needed when the change goes somewhere else (`subbit-claim`
+    /// sends its change, proceeds included, to the provider's main wallet). Unset, no tx
+    /// tops anything up.
     #[cfg_attr(feature = "serde", serde(default))]
-    payout_address: Option<Address<kind::Any>>,
+    fuel_address: Option<Address<kind::Any>>,
 }
 
 impl Settings {
@@ -214,7 +201,7 @@ impl Settings {
             build_config,
             reference_utxo: None,
             change_address: None,
-            payout_address: None,
+            fuel_address: None,
         }
     }
 
@@ -262,12 +249,12 @@ impl Settings {
         self.change_address = None;
     }
 
-    pub fn set_payout_address(&mut self, payout_address: Address<kind::Any>) {
-        self.payout_address = Some(payout_address);
+    pub fn set_fuel_address(&mut self, fuel_address: Address<kind::Any>) {
+        self.fuel_address = Some(fuel_address);
     }
 
-    pub fn payout_address(&self) -> Option<&Address<kind::Any>> {
-        self.payout_address.as_ref()
+    pub fn fuel_address(&self) -> Option<&Address<kind::Any>> {
+        self.fuel_address.as_ref()
     }
 }
 
@@ -809,12 +796,6 @@ impl Queue {
             return Err(BuildError::MissingReference);
         }
 
-        let mut outputs = self.tx_outputs();
-        let spent = self.picked.spent(&self.utxos);
-        let produced = outputs.iter().fold(Value::new(0), |mut acc, output| {
-            acc.add(output.value());
-            acc
-        });
         // `usable_fuel` deliberately allows a script-bearing utxo as fuel -- but the
         // reference-script utxo itself is already going in as a reference input above, and
         // amaru rejects a tx that spends the very utxo it also references. Only relevant
@@ -829,15 +810,28 @@ impl Queue {
         };
         let fuel = &fuel;
         let build_config = self.settings.build_config();
+
+        let mut outputs = self.tx_outputs();
+        let spent = self.picked.spent(&self.utxos);
+        let channel_lovelace: Lovelace = outputs.iter().map(|o| o.value().lovelace()).sum();
+        // Fuel for later builds, paid out of what the channel inputs release (see
+        // `BuildConfig::fuel_utxos`); the rest of that goes to the change address.
+        if let Some(fuel_address) = self.settings.fuel_address() {
+            let released = spent.lovelace().saturating_sub(channel_lovelace);
+            let top_up = build_config.fuel_top_up(fuel, released);
+            outputs.extend((0..top_up).map(|_| {
+                Output::new(
+                    fuel_address.clone(),
+                    Value::new(build_config.fuel_lovelace()),
+                )
+            }));
+        }
+        let produced = outputs.iter().fold(Value::new(0), |mut acc, output| {
+            acc.add(output.value());
+            acc
+        });
         let fuel_inputs = build_config.select_fuel(fuel, &spent, &produced)?;
         let collaterals = build_config.select_collateral(!self.picked.wills.is_empty(), fuel)?;
-        // Paid out of the surplus fuel selection already covers, so it needs no more fuel.
-        outputs.extend(
-            build_config
-                .split_change(fuel, &fuel_inputs, &spent, &produced)
-                .into_iter()
-                .map(|lovelace| Output::new(change_address.clone(), Value::new(lovelace))),
-        );
 
         let inputs: Vec<_> = self
             .tx_inputs()
@@ -1055,24 +1049,7 @@ impl Queue {
             )
             .with_datum(to_plutus_data(open.channel().datum()))
         });
-        let mut outputs: Vec<Output> = cont.chain(opens).collect();
-        if let Some(payout) = self.payout(&outputs) {
-            outputs.push(payout);
-        }
-        outputs
-    }
-
-    /// The payout output: when a payout address is set and the picked steps release at
-    /// least `MIN_ADA_BUFFER` net of what their channel outputs keep. Less than that, or a
-    /// batch that locks funds (an `Open`, an `Add`), leaves it all to the change.
-    fn payout(&self, channel_outputs: &[Output]) -> Option<Output> {
-        let address = self.settings.payout_address()?;
-        let mut proceeds = self.picked.spent(&self.utxos);
-        for output in channel_outputs {
-            proceeds.checked_sub(output.value()).ok()?;
-        }
-        (proceeds.lovelace() >= validator::MIN_ADA_BUFFER)
-            .then(|| Output::new(address.clone(), proceeds))
+        cont.chain(opens).collect()
     }
 
     fn tx_inputs(&self) -> Vec<(Input, PlutusData<'static>)> {
@@ -1992,80 +1969,24 @@ mod tests {
         assert!(queue.picked_wills().contains_key(&successor));
     }
 
-    /// A wallet down to one fuel utxo gets its change back split, so it can have several
-    /// txs in flight; one that already holds enough utxos does not.
+    /// A tx that releases funds tops the fuel wallet up to `fuel_utxos` fuel-sized utxos
+    /// and sends the rest to the change address; once the wallet holds enough, it stops.
+    /// A tx that locks funds (an `Add`) never pays for fuel.
     #[test]
-    fn change_is_split_until_the_wallet_holds_its_fuel_utxos() {
-        let config = BuildConfig {
-            fuel_utxos: 4,
-            ..BuildConfig::default()
-        };
-        let address = change_address();
-        let one_utxo: Utxos = BTreeMap::from([(
-            Input::new(Hash::<32>::from([4u8; 32]), 0),
-            Output::new(address.clone(), Value::new(100_000_000)),
-        )]);
-        let selected: Vec<Input> = one_utxo.keys().cloned().collect();
-        let nothing = Value::new(0);
-        let pieces = config.split_change(&one_utxo, &selected, &nothing, &nothing);
-        assert_eq!(
-            pieces.len(),
-            3,
-            "three extra outputs, plus the change: four"
-        );
-        assert!(pieces.iter().all(|p| *p >= config.min_collateral_value));
-
-        let many: Utxos = (0..4u64)
-            .map(|n| {
-                (
-                    Input::new(Hash::<32>::from([5u8; 32]), n),
-                    Output::new(address.clone(), Value::new(100_000_000)),
-                )
-            })
-            .collect();
-        let selected = vec![many.keys().next().unwrap().clone()];
-        assert!(
-            config
-                .split_change(&many, &selected, &nothing, &nothing)
-                .is_empty()
-        );
-
-        // Too little surplus for even one more fuel-sized piece: no split.
-        let small: Utxos = BTreeMap::from([(
-            Input::new(Hash::<32>::from([6u8; 32]), 0),
-            Output::new(address, Value::new(6_000_000)),
-        )]);
-        let selected: Vec<Input> = small.keys().cloned().collect();
-        assert!(
-            config
-                .split_change(&small, &selected, &nothing, &nothing)
-                .is_empty()
-        );
-        assert!(
-            BuildConfig::default()
-                .split_change(
-                    &one_utxo,
-                    &one_utxo.keys().cloned().collect::<Vec<_>>(),
-                    &nothing,
-                    &nothing
-                )
-                .is_empty(),
-            "the default never splits"
-        );
-    }
-
-    /// What the channel inputs release goes to the payout address, not the change; a
-    /// step that locks funds instead (an `Add`) pays nothing out.
-    #[test]
-    fn released_funds_go_to_the_payout_address() {
-        let payout: Address<kind::Any> = cardano_sdk::Address::new(
+    fn released_funds_top_up_the_fuel_wallet_then_go_to_change() {
+        let fuel_address: Address<kind::Any> = cardano_sdk::Address::new(
             network_parameters().network_id,
             Credential::from_key(Hash::<28>::from([7u8; 28])),
         )
         .into();
-        let mut base = Queue::new(network_parameters(), BuildConfig::default());
+        let config = BuildConfig {
+            fuel_utxos: 4,
+            ..BuildConfig::default()
+        };
+        let piece = config.fuel_lovelace();
+        let mut base = Queue::new(network_parameters(), config);
         base.settings_mut().set_change_address(change_address());
-        base.settings_mut().set_payout_address(payout.clone());
+        base.settings_mut().set_fuel_address(fuel_address.clone());
         base.settings_mut()
             .set_reference_utxo(
                 Input::new(Hash::<32>::from([99u8; 32]), 0),
@@ -2076,7 +1997,14 @@ mod tests {
         let validator_address: Address<kind::Any> =
             validator::address(network_parameters().network_id, None).into();
         let input = Input::new(Hash::<32>::from([1u8; 32]), 0);
-        let paid_out = |channel: Channel, want: Want| -> Vec<u64> {
+        let fuel_utxo = |n: u64, lovelace: u64| {
+            (
+                Input::new(Hash::<32>::from([5u8; 32]), n),
+                Output::new(fuel_address.clone(), Value::new(lovelace)),
+            )
+        };
+        // Outputs to the fuel wallet, for `want` on `channel` with `fuel` to spend.
+        let topped_up = |channel: Channel, want: Want, fuel: &Utxos| -> Vec<u64> {
             let mut queue = base.clone();
             let output = Output::new(validator_address.clone(), channel.buffered_value())
                 .with_datum(to_plutus_data(channel.datum()));
@@ -2086,20 +2014,31 @@ mod tests {
             queue.propose(input.clone(), want).unwrap();
             queue.pick(Bounds::default()).unwrap();
             queue
-                .build(&fuel())
+                .build(fuel)
                 .unwrap()
                 .outputs()
-                .filter(|o| *o.address() == payout)
+                .filter(|o| *o.address() == fuel_address)
                 .map(|o| o.value().lovelace())
                 .collect()
         };
+        // An `End` releases the whole channel: 50 ADA, plenty for three pieces.
+        let settled = Channel::new(constants(1), Variables::new(50_000_000, Stage::Settled));
 
-        let settled = Channel::new(constants(1), Variables::new(5_000_000, Stage::Settled));
+        // One fuel utxo (plus dust that can't be collateral): three more.
+        let short: Utxos = [fuel_utxo(0, 20_000_000), fuel_utxo(1, 2_500_000)]
+            .into_iter()
+            .collect();
         assert_eq!(
-            paid_out(settled.clone(), Want::End),
-            vec![settled.buffered_value().lovelace()]
+            topped_up(settled.clone(), Want::End, &short),
+            vec![piece; 3]
         );
-        assert!(paid_out(opened_channel(1), Want::Add { amount: 1_000_000 }).is_empty());
+
+        // Already four: nothing for the fuel wallet.
+        let enough: Utxos = (0..4).map(|n| fuel_utxo(n, 20_000_000)).collect();
+        assert!(topped_up(settled, Want::End, &enough).is_empty());
+
+        // An `Add` releases nothing, so it never pays for fuel.
+        assert!(topped_up(opened_channel(1), Want::Add { amount: 1_000_000 }, &short).is_empty());
     }
 
     /// Fuel covers `fee_buffer` *and* a change output's min-UTxO: a utxo that covers

@@ -199,15 +199,25 @@ policy: preprod blocks come about every 20 seconds, so that is already abnormal)
 ### Claim wallet
 
 `subbit-claim` pays its own fees and collateral from a derived wallet, funded at start with
-`claim_fee_lovelace`. What it claims (Sub gains, Settle payouts) goes straight to the canary
-wallet through its `payout_address`, so the claim wallet only ever holds fee fuel and its
-change: nothing accumulates there and nothing is swept mid-run. (A periodic sweep used to
-return the proceeds, and in r7 it took the fuel with them: claiming stopped once the wallet
-fell under the 4 ADA minimum collateral.) Size `claim_fee_lovelace` for the run's whole fee
-bill. `subbit-claim` keeps that float spread over `FUEL_UTXOS` (4) utxos by splitting its
-change (`BuildConfig::fuel_utxos`): each batch in flight locks the fuel it spends until it
-lands, so a float in one utxo meant one batch at a time (r8: 130 `Fuel(Uncovered)` ticks).
-`run` leaves the float in the claim wallet for the next run; the `tidy` subcommand sweeps it
+`claim_fee_lovelace`. Its change goes to the canary wallet (claim's `change_address`):
+everything a batch does not keep, Sub gains and Settle payouts included. The claim wallet
+keeps only `FUEL_UTXOS` (4) fuel utxos, each big enough to fuel a batch and be its
+collateral (`BuildConfig::fuel_lovelace`, 4 ADA). While it holds fewer, a batch pays it new
+ones out of what that batch claims, then stops (`BuildConfig::fuel_utxos`). Each batch in
+flight locks the fuel it spends until it lands, so 4 fuel utxos means up to 4 batches in
+flight. Nothing accumulates in the claim wallet and nothing is swept mid-run, so
+`claim_fee_lovelace` only has to start it off.
+
+How it got here:
+
+- r7: a periodic sweep took the fuel along with the proceeds. Claiming stopped once the
+  wallet fell under the 4 ADA minimum collateral.
+- r8: proceeds paid out, fuel left in one utxo, so one batch at a time (130
+  `Fuel(Uncovered)` ticks).
+- r9 and pilot re-run: the change was split into pieces, but each batch's fee wore its piece
+  below 4 ADA. The wallet filled with unusable leftovers and was back to one batch at a time.
+
+`run` leaves the fuel in the claim wallet for the next run; the `tidy` subcommand sweeps it
 back. The sweep's landing signal is its inputs being spent (`wait_for_spent_with`): it
 creates no output at the source wallet, so waiting for the sweep tx to appear there never
 returns.
