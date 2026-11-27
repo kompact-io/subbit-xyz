@@ -77,9 +77,22 @@ impl Config {
     /// (see `Stamp::set_catalog`) -- the one place that used to hand
     /// back a separate `(Stamp, Catalog)` pair for a caller to wire
     /// up itself.
+    ///
+    /// Requests the persisted cache lists as outstanding are settled as unknown: they
+    /// belong to a process that is gone (see `Stamp::from_parts`).
     pub fn build(&self) -> Result<Stamp, Error> {
+        self.build_with(Stamp::from_parts)
+    }
+
+    /// As `build`, but keeps outstanding requests, for a driver that sends and receives
+    /// in separate processes (see `Stamp::resume`).
+    pub fn build_resuming(&self) -> Result<Stamp, Error> {
+        self.build_with(Stamp::resume)
+    }
+
+    fn build_with(&self, make: fn(crate::Config, Cache) -> Stamp) -> Result<Stamp, Error> {
         let cache = read_cache(&self.cache).unwrap_or_default();
-        let mut stamp = Stamp::from_parts(self.stamp.clone(), cache);
+        let mut stamp = make(self.stamp.clone(), cache);
         stamp.set_catalog(self.catalog.clone())?;
         Ok(stamp)
     }
@@ -117,7 +130,7 @@ pub struct Local {
 
 impl Local {
     pub fn build(config: &Config) -> Result<Self, Error> {
-        let stamp = config.build()?;
+        let stamp = config.build_resuming()?;
         Ok(Self {
             stamp,
             cache_path: config.cache.clone(),

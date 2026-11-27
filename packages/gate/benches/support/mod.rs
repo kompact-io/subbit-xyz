@@ -67,7 +67,16 @@ fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path, addr: &Sock
     // bench runs stay exactly as before.
     let inherit_log = std::env::var("FIREHOSE_GATE_LOG").is_ok_and(|v| v == "1");
     let command = |bin: &Path| {
-        let mut cmd = Command::new(bin);
+        // `FIREHOSE_GATE_TASKSET=<cpu list>` pins the server: `taskset -c <list> <bin>`
+        // (taskset execs, so the child pid is the gate pid).
+        let mut cmd = match std::env::var("FIREHOSE_GATE_TASKSET") {
+            Ok(list) if !list.is_empty() => {
+                let mut c = Command::new("taskset");
+                c.arg("-c").arg(list).arg(bin);
+                c
+            }
+            _ => Command::new(bin),
+        };
         cmd.arg("--config")
             .arg(config_path)
             .arg("serve")
@@ -105,11 +114,17 @@ fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path, addr: &Sock
 /// port, backed by a fresh on-disk db in its own tempdir.
 pub struct Server {
     _child: Child,
+    pid: u32,
     _dir: tempfile::TempDir,
     addr: SocketAddr,
 }
 
 impl Server {
+    /// OS pid of the gate process (for /proc cpu accounting).
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -135,6 +150,7 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Self {
+            pid: child.id().expect("child pid"),
             _child: child,
             _dir: dir,
             addr,

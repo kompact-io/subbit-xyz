@@ -2,8 +2,13 @@
 //! on tokio's worker threads caps `subbit-gate`'s real-world
 //! throughput -- not write-transaction contention, which
 //! `l2_throughput.rs`'s own buffered-vs-unbuffered comparison already
-//! rules out. Test B's result is why `app::handle_spend` now runs on
-//! `spawn_blocking` instead of calling `Ctx::handle_spend` inline.
+//! rules out.
+//!
+//! Every request here carries a fresh `Pop`, so each pays an ed25519
+//! verify: this is all-signature traffic, the worst case for inline.
+//! Test B once motivated running spends on `spawn_blocking`. On the
+//! current, mostly cached-MAC traffic, inline measured faster, and it is
+//! what `app` does now; see `notes/results-gate-inline.md`.
 //!
 //! Mounts the real, unmodified `subbit_gate::app::router` in
 //! process (no canary/preprod dependency) and drives it over real

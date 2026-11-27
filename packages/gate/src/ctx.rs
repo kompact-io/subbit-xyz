@@ -17,7 +17,9 @@ use crate::{
     Backing, Channel, ChannelSummary, Config, Db, Keytag, Metrics,
     catalog::{self, ResourceInfo},
     channel,
-    channel_ops::{apply_backing, apply_index_decision, apply_iou, apply_refund, apply_spend},
+    channel_ops::{
+        IouSpend, apply_backing, apply_index_decision, apply_iou_and_spend, apply_refund,
+    },
     crypto::mac,
     db,
     dialect::{Dialect, Quote},
@@ -712,22 +714,25 @@ impl Ctx {
         iou: Option<Iou>,
         cost: u64,
     ) -> Result<ChannelStatus, Error> {
-        if let Some(iou) = iou {
+        if let Some(iou) = &iou {
             let (key, tag) = keytag.clone().split();
-            if !subbit_core::crypto::verify_iou(&key, &tag, &iou) {
+            if !subbit_core::crypto::verify_iou(&key, &tag, iou) {
                 return Err(Error::InvalidIou);
             }
-            let (_, delta) = self
-                .db
-                .update_exposed(keytag, apply_iou(iou))
-                .map_err(Error::from)?;
-            self.metrics.iou(delta);
         }
 
+        // One merge: the IOU's runway can't be taken by a concurrent
+        // spend on the same channel before this request is charged.
+        let mut report = None;
         let (channel, _) = self
             .db
-            .update_exposed(keytag, apply_spend(cost))
+            .update_exposed(keytag, apply_iou_and_spend(iou, cost, &mut report))
             .map_err(Error::from)?;
+        let IouSpend { delta, spend } = report.expect("set by every successful merge");
+        if delta > 0 {
+            self.metrics.iou(delta);
+        }
+        spend?;
         self.metrics.spent(cost);
         Self::channel_status(&channel)
     }
@@ -831,3 +836,6 @@ impl Ctx {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod pipelining_tests;

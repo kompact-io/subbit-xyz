@@ -29,6 +29,10 @@ pub struct Config {
     /// Where the subbit validator's reference script lives, if not at
     /// the wallet's own address (the default assumption).
     pub ref_script_host: Option<cardano_sdk::Address<kind::Shelley>>,
+    /// Where Sub/Settle proceeds are paid. Absent, they come back to the wallet as
+    /// change, mixed with its fee fuel. Set, the wallet keeps only its fee change.
+    #[serde(default)]
+    pub payout_address: Option<cardano_sdk::Address<kind::Shelley>>,
     pub keyring: crate::keyring::Config,
     /// `subbit-gate`'s `GET /v1/a/channels` endpoint.
     pub server_endpoint: Url,
@@ -42,8 +46,10 @@ pub struct Config {
     /// accounting::Accounting`), not the flat per-kind headcount this
     /// used to be (`step_chunk: usize`, matching `Basket::
     /// MAX_OPENS_PER_TX`'s old reasoning). Also carries collateral/
-    /// fee-buffer policy -- see `subbit_tx::queue::BuildConfig`.
-    #[serde(default)]
+    /// fee-buffer policy -- see `subbit_tx::queue::BuildConfig`. Defaults to
+    /// [`build_config`]: this service pays every fee from one float, so it keeps that
+    /// float spread over several utxos and can have that many batches in flight.
+    #[serde(default = "build_config")]
     pub build_config: subbit_tx::queue::BuildConfig,
     /// How long between rebroadcasts of a submitted-but-unconfirmed tx.
     /// `subbit-claim` tracks its own in-flight submissions across ticks and
@@ -71,6 +77,7 @@ impl Default for Config {
             network: Network::Preprod,
             wallet_key: [0; 32].into(),
             ref_script_host: None,
+            payout_address: None,
             keyring: Default::default(),
             server_endpoint: Url::parse("http://127.0.0.1:7822/v1/a/channels")
                 .expect("static URL always parses"),
@@ -78,7 +85,7 @@ impl Default for Config {
             min_total: 1_000_000,
             min_single: 100_000,
             panic_settle_ms: 5 * 60 * 1000,
-            build_config: Default::default(),
+            build_config: build_config(),
             wait_interval_secs: 10,
             telemetry: None,
         }
@@ -115,5 +122,18 @@ impl Config {
             network_id: NetworkId::from(self.network),
             protocol_parameters: ProtocolParameters::from(self.network),
         }
+    }
+}
+
+/// How many claim batches can be in flight at once: each locks the fuel utxo it spends
+/// until it lands, so the wallet keeps its float spread over this many.
+pub const FUEL_UTXOS: usize = 4;
+
+/// `subbit-claim`'s batching and fuel policy: the shared defaults, with the fee float kept
+/// spread over [`FUEL_UTXOS`] utxos.
+pub fn build_config() -> subbit_tx::queue::BuildConfig {
+    subbit_tx::queue::BuildConfig {
+        fuel_utxos: FUEL_UTXOS,
+        ..Default::default()
     }
 }

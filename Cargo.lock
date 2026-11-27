@@ -5539,12 +5539,16 @@ name = "subbit-canary"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "blake3",
  "cardano-sdk",
  "clap",
  "ed25519-dalek 3.0.0",
  "floe-client",
+ "futures-util",
  "hex",
+ "http",
+ "minicbor 2.3.0",
  "rand 0.10.2",
  "reqwest 0.13.5",
  "reqwest-middleware",
@@ -5669,6 +5673,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "cryptoxide 0.5.3",
+ "ed25519-dalek 3.0.0",
  "hex",
  "minicbor 2.3.0",
  "proptest",
@@ -6007,6 +6012,7 @@ dependencies = [
  "subbit-cost",
  "subbit-l2-dto",
  "thiserror 2.0.20",
+ "tokio",
  "toml 1.1.5+spec-1.1.0",
  "wasm-bindgen",
  "web-time",

@@ -20,6 +20,7 @@ clap = { workspace = true, features = ["derive"] }
 ed25519-dalek = { workspace = true, default-features = false, features = [
   "rand_core",
 ] }
+futures-util.workspace = true
 hex.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -62,4 +63,7 @@ subbit-gate = { workspace = true, features = ["main", "vanilla", "x402"] }
 subbit-tx = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+async-trait.workspace = true
+http.workspace = true
+minicbor = { workspace = true, features = ["alloc"] }
 subbit-cost = { workspace = true }

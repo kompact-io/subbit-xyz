@@ -128,6 +128,7 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
                     }
                     Rejection::Refused => Outcome::Terminal(Resolution::Refused(message.clone())),
                     Rejection::Unavailable => Outcome::Unavailable,
+                    Rejection::Busy => Outcome::Busy,
                 };
                 let event = match rejection {
                     Rejection::AlreadyKnown => Event::AlreadyKnown(id),

@@ -28,3 +28,6 @@ pub mod local;
 
 #[cfg(feature = "wasm")]
 pub mod wasm;
+
+#[cfg(test)]
+mod pipeline_tests;

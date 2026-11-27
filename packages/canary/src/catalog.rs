@@ -9,7 +9,7 @@
 //!
 //! Registered twice per level, under both path shapes the system actually uses:
 //! gate's own internal lookup strips the `/v1/spend` prefix before matching
-//! (`packages/gate/src/app.rs`'s `run_spend_blocking`: `format!("/{path}")`), while
+//! (`packages/gate/src/app.rs`'s `matchit_path`: `format!("/{path}")`), while
 //! `subbit_stamp`'s client middleware matches against the full request path it's about
 //! to send (`req.url().path()`, e.g. `/v1/spend/roman/i`) -- so a route only resolves
 //! correctly on both sides if both shapes are in the catalog. The previous single

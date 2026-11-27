@@ -1,19 +1,20 @@
 //! A consumer's on-chain life as a state machine: open, live, done. It asks for what the
-//! chain step should do each round and holds no L2, no clock, no I/O -- so it is tested
-//! on its own.
+//! chain step should do and holds no L2, no clock, no I/O -- so it is tested on its own.
+//!
+//! It is only asked while it has nothing in the chain queue, so being asked with no channel
+//! in view means its `Open` disappeared (dropped, or rolled back) and it asks again.
 
 use subbit_l1_dto::{Asset, Constants};
 
-use super::l1::L1;
+use super::l1::{L1, Seen, Spend};
 use super::{OpenSpec, Request, Settings, Terms, View};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// `Open` requested, channel not yet seen. Re-requested every round until one lands;
-    /// after that, only once `open_patience_rounds` pass with still no channel in view.
-    Opening { landed: Option<u64> },
-    /// Channel seen; `since` is the round the `Add` schedule counts from.
-    Live { since: u64 },
+    /// Channel not yet seen: `Open` is asked for whenever this consumer is asked.
+    Opening,
+    /// Channel seen and not yet concluded.
+    Live,
     /// Channel concluded.
     Done,
 }
@@ -31,52 +32,37 @@ impl Lifecycle {
             settings,
             terms,
             l1,
-            state: State::Opening { landed: None },
+            state: State::Opening,
         }
     }
 
-    /// This consumer's request for `round`, given what the chain shows for it. `Open` is
-    /// only ever asked for with no channel; `Want`s only with one.
-    pub(super) fn run(&mut self, round: u64, view: View<'_>) -> Option<Request> {
+    /// This consumer's request, given what the chain shows for it and what its L2 loop has
+    /// spent. `Open` is only ever asked for with no channel; `Want`s only with one.
+    pub(super) fn run(&mut self, view: View<'_>, spend: Spend) -> Option<Request> {
         match view {
             View::NoChannel => match self.state {
-                State::Live { .. } => {
+                State::Live => {
                     self.state = State::Done;
                     None
                 }
-                State::Opening { landed } => {
-                    let waiting = landed
-                        .is_some_and(|l| round < l.saturating_add(self.terms.open_patience_rounds));
-                    (!waiting).then(|| Request::Open(self.open_spec()))
-                }
+                State::Opening => Some(Request::Open(self.open_spec())),
                 State::Done => None,
             },
-            View::Channel(can) => {
-                if matches!(self.state, State::Opening { .. }) {
-                    self.state = State::Live { since: round };
+            View::Channel { can, funded } => {
+                if self.state == State::Opening {
+                    self.state = State::Live;
                 }
                 match self.state {
-                    State::Live { since } => self
-                        .l1
-                        .want(round.saturating_sub(since), can)
-                        .map(Request::Want),
+                    State::Live => self.l1.want(Seen { can, funded }, spend).map(Request::Want),
                     _ => None,
                 }
             }
         }
     }
 
-    /// The orchestrator's flush carrying this consumer's `Open` landed in `round`. Until the
-    /// channel shows up, the `Open` is not asked for again (see `Terms::open_patience_rounds`).
-    pub(super) fn open_landed(&mut self, round: u64) {
-        if let State::Opening { landed } = &mut self.state {
-            *landed = Some(round);
-        }
-    }
-
     /// The channel has been seen and not yet concluded.
     pub(super) fn is_live(&self) -> bool {
-        matches!(self.state, State::Live { .. })
+        self.state == State::Live
     }
 
     /// Channel concluded: nothing more to ask of the chain.
@@ -108,31 +94,41 @@ mod tests {
     use super::super::{Dialect, Identity};
     use super::*;
 
+    const IDLE: Spend = Spend {
+        spent: 0,
+        stopped: false,
+    };
+
     fn lifecycle(add_amounts: Vec<u64>) -> Lifecycle {
         Lifecycle::new(
             Settings {
                 index: 0,
                 identity: Identity::derive([1u8; 32], Tag::from(b"t".to_vec())),
-                deposit: 0,
+                deposit: 100,
                 dialect: Dialect::Vanilla,
             },
             Terms {
                 provider: Hash28::from([7u8; 28]),
                 close_period: Duration::from_secs(60),
-                open_patience_rounds: 5,
             },
-            L1::new(add_amounts),
+            L1::new(100, add_amounts, 10),
         )
     }
 
+    fn channel(can: &[Can], funded: u64) -> View<'_> {
+        View::Channel { can, funded }
+    }
+
     #[test]
-    fn opening_is_re_requested_until_a_channel_appears() {
+    fn opening_is_asked_for_until_a_channel_appears() {
         let mut c = lifecycle(Vec::new());
-        for r in 0..3 {
-            assert!(matches!(c.run(r, View::NoChannel), Some(Request::Open(_))));
+        for _ in 0..3 {
+            assert!(matches!(
+                c.run(View::NoChannel, IDLE),
+                Some(Request::Open(_))
+            ));
         }
-        let can = [Can::Add];
-        assert!(c.run(3, View::Channel(&can)).is_none());
+        assert!(c.run(channel(&[Can::Add], 100), IDLE).is_none());
         assert!(c.is_live());
         assert!(!c.is_concluded());
     }
@@ -140,45 +136,23 @@ mod tests {
     #[test]
     fn a_live_consumer_with_no_channel_is_done() {
         let mut c = lifecycle(Vec::new());
-        c.run(0, View::Channel(&[Can::End]));
+        c.run(channel(&[Can::End], 0), IDLE);
         assert!(!c.is_concluded());
-        assert!(c.run(2, View::NoChannel).is_none());
+        assert!(c.run(View::NoChannel, IDLE).is_none());
         assert!(c.is_concluded());
-        assert!(c.run(3, View::NoChannel).is_none());
+        assert!(c.run(View::NoChannel, IDLE).is_none());
     }
 
     #[test]
-    fn the_add_schedule_counts_from_when_the_channel_landed() {
-        let mut c = lifecycle(vec![10]);
-        // Landed in round 5: add #0 fires then, not at round 0.
-        let can = [Can::Add];
+    fn a_live_channel_adds_once_its_balance_runs_low() {
+        let mut c = lifecycle(vec![50]);
+        let low = Spend {
+            spent: 95,
+            stopped: false,
+        };
         assert!(matches!(
-            c.run(5, View::Channel(&can)),
-            Some(Request::Want(Want::Add { amount: 10 }))
+            c.run(channel(&[Can::Add], 100), low),
+            Some(Request::Want(Want::Add { amount: 50 }))
         ));
-    }
-
-    /// The view of the chain lags, so a consumer whose `Open` landed must not ask again
-    /// straight away: that would open a second channel. It asks again only after the
-    /// patience runs out, and a flush that did not land is retried at once.
-    #[test]
-    fn a_landed_open_is_not_re_requested_until_patience_runs_out() {
-        let mut c = lifecycle(Vec::new()); // `open_patience_rounds: 5`
-        let asks =
-            |c: &mut Lifecycle, r: u64| matches!(c.run(r, View::NoChannel), Some(Request::Open(_)));
-        // Not landed (a failed flush): asked for again every round.
-        assert!(asks(&mut c, 0));
-        assert!(asks(&mut c, 1));
-        // Landed in round 1: quiet through round 5, asks again from round 6.
-        c.open_landed(1);
-        for r in 2..=5 {
-            assert!(!asks(&mut c, r), "round {r}");
-        }
-        assert!(asks(&mut c, 6));
-        // And once its channel is in view the wait no longer matters.
-        let can = [Can::Add];
-        c.open_landed(6);
-        assert!(c.run(7, View::Channel(&can)).is_none());
-        assert!(!c.is_concluded());
     }
 }

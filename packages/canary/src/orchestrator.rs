@@ -36,8 +36,6 @@ pub struct Limits {
     pub max_loop_time: StdDuration,
     /// Bound on a single chain step (a batched `Open`, or one round's `flush`).
     pub chain_step_timeout: StdDuration,
-    /// How often an active run sweeps the claim wallet's leftover balance back.
-    pub claim_refund_interval: StdDuration,
     /// Rounds of no accepted spends, with a consumer spending, that fail the run (0 = off).
     pub l2_flat_rounds: u64,
 }
@@ -87,6 +85,53 @@ pub struct Orchestrator {
     steps: StepCounts,
     /// Dead-L2 detector (see `reconcile::FlatGuard`).
     flat: FlatGuard,
+}
+
+/// Everything ever paid into a channel: its on-chain `amount` plus what has been subbed
+/// out of it. Only an `Add` raises it.
+fn funded(variables: &subbit_tx::Variables) -> u64 {
+    use subbit_l1_dto::Stage;
+    let subbed = match variables.stage() {
+        Stage::Opened { subbed } | Stage::Closed { subbed, .. } => *subbed,
+        Stage::Settled => 0,
+    };
+    variables.amount().saturating_add(subbed)
+}
+
+/// What the step counts read off one live channel row: its `funded` and whether it is
+/// closed.
+type Seen = (u64, bool);
+
+fn seen(variables: &subbit_tx::Variables) -> Seen {
+    use subbit_l1_dto::Stage;
+    let closed = !matches!(variables.stage(), Stage::Opened { .. });
+    (funded(variables), closed)
+}
+
+/// `keytag`'s live channel rows in `index`, as the step counts read them.
+fn seen_of(
+    index: &std::collections::HashMap<String, Vec<&subbit_console::Status>>,
+    keytag: &str,
+) -> Vec<Seen> {
+    index
+        .get(keytag)
+        .map(|rows| rows.iter().map(|r| seen(&r.variables)).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a step of `kind` shows on chain, from the consumer's live channel rows before
+/// and after the flush. Leaving the queue is not enough: a step dropped as stale (its
+/// channel moved, or its tx died) leaves it too, and the consumer is asked again.
+fn took_effect(kind: &str, before: &[Seen], after: &[Seen]) -> bool {
+    let top = |rows: &[Seen]| rows.iter().map(|r| r.0).max();
+    match kind {
+        "Open" => !after.is_empty(),
+        "Add" => top(after) > top(before),
+        "Close" => after.is_empty() || after.iter().all(|r| r.1),
+        "End" | "Elapse" => after.is_empty(),
+        // Sub/Settle are `subbit-claim`'s, never a consumer's.
+        _ => true,
+    }
 }
 
 /// The `Can`s a consumer may act on now: an `Elapse` is withheld until it is legal, so a
@@ -225,8 +270,10 @@ impl Orchestrator {
         let start = StdInstant::now();
         let mut round = 0u64;
         let mut elapse_staged = 0u64;
-        let mut last_refund = StdInstant::now();
         let mut next_round_at: Option<tokio::time::Instant> = None;
+        // Staged steps not yet judged landed or dropped: (keytag, kind, the channel as
+        // seen when the step was staged).
+        let mut awaiting: Vec<(String, &'static str, Vec<Seen>)> = Vec::new();
 
         loop {
             anyhow::ensure!(
@@ -256,26 +303,59 @@ impl Orchestrator {
             let rows_of = |keytag: &str| index.get(keytag).map(Vec::as_slice).unwrap_or(&[]);
 
             // Every consumer decides for itself: an `Open` when it has no channel yet, a
-            // `Want` against each channel it has.
+            // `Want` against each channel it has. A consumer with a step still in the queue
+            // (left over from an earlier flush: unpicked, rolled back, or in flight) is
+            // skipped: the queue resubmits it, and asking again could only duplicate it.
+            let pending = self.chain.pending();
+
+            // For the step counts only: a step from an earlier flush is judged once it has
+            // left the queue, against this round's fresh view rather than the refresh at the
+            // end of its flush (Floe's search can trail the landing the wallet saw by a few
+            // seconds). It landed if it shows on chain; otherwise it was dropped as stale,
+            // and its consumer is asked again.
+            let (settled, still): (Vec<_>, Vec<_>) = std::mem::take(&mut awaiting)
+                .into_iter()
+                .partition(|(keytag, _, _)| !pending.contains(keytag));
+            awaiting = still;
+            let (landed, dropped): (Vec<_>, Vec<_>) =
+                settled.into_iter().partition(|(keytag, kind, before)| {
+                    took_effect(kind, before, &seen_of(&index, keytag))
+                });
+            self.steps
+                .landed(&landed.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>());
+            if !dropped.is_empty() {
+                println!(
+                    "canary: round {round}: {} step(s) left the queue without showing on chain \
+                     (stale; asked again)",
+                    dropped.len()
+                );
+            }
+
             let now = crate::time::now();
             let mut wants = Vec::new();
-            let mut opens = 0usize;
-            let mut open_idxs = Vec::new();
-            for (idx, consumer) in self.consumers.iter_mut().enumerate() {
+            // This round's newly staged steps: (keytag, kind).
+            let mut staged: Vec<(String, &'static str)> = Vec::new();
+            for consumer in self.consumers.iter_mut() {
                 let keytag = consumer.settings().identity.keytag();
+                if pending.contains(&keytag) {
+                    continue;
+                }
                 let rows = rows_of(&keytag);
                 if rows.is_empty() {
-                    if let Some(Request::Open(spec)) = consumer.run(round, View::NoChannel) {
+                    if let Some(Request::Open(spec)) = consumer.run(View::NoChannel) {
                         self.chain.stage_open(&spec.constants, spec.deposit);
-                        open_idxs.push(idx);
-                        opens += 1;
+                        staged.push((keytag, "Open"));
                     }
                     continue;
                 }
                 for row in rows {
                     let can = offered(&row.can, now, limits.elapse_margin);
-                    if let Some(Request::Want(want)) = consumer.run(round, View::Channel(&can)) {
-                        wants.push((row.input.clone(), keytag.clone(), want));
+                    let view = View::Channel {
+                        can: &can,
+                        funded: funded(&row.variables),
+                    };
+                    if let Some(Request::Want(want)) = consumer.run(view) {
+                        wants.push((keytag.clone(), want));
                     }
                 }
             }
@@ -288,37 +368,31 @@ impl Orchestrator {
             }
 
             let chain_start = StdInstant::now();
-            let mut submitted = opens;
-            let mut staged_kinds: Vec<&'static str> = vec!["Open"; opens];
-            for (input, keytag, want) in wants {
+            for (keytag, want) in wants {
                 let kind = want.label();
                 if matches!(&want, Want::Elapse) {
                     elapse_staged += 1;
                 }
-                // An `Add` is staged by the channel's own identity, not a
-                // frozen input -- robust to that channel's own utxo moving
-                // underneath it between this round's refresh and this
-                // flush/submit (e.g. a concurrent `subbit-claim` Sub/Settle
-                // landing on the same channel). Everything else keeps the
-                // exact-input pairing it always had.
-                let accepted = if matches!(want, Want::Add { .. }) {
-                    self.chain.want_by_id(keytag, want)
-                } else {
-                    self.chain.want(input.clone(), want)
-                };
-                if accepted {
-                    submitted += 1;
-                    staged_kinds.push(kind);
+                // A consumer's want is about its channel, not the utxo it saw: staged by
+                // the channel's identity, it follows the channel when a concurrent
+                // `subbit-claim` Sub/Settle moves it, before this flush or while its tx is
+                // in flight (see `Queue::forget_spent`).
+                if self.chain.want_by_id(keytag.clone(), want) {
+                    staged.push((keytag, kind));
                 }
             }
-            if submitted > 0 {
-                // A failed `Open` is re-requested by its consumer next round, so only a
-                // round with nothing but wants treats a flush failure as fatal.
+            let submitted = staged.len();
+            if self.chain.has_staged() {
+                // A failed submit puts its steps back in the queue and the next flush
+                // retries them, so only a flush with no `Open` in it is fatal.
+                let opens = self.chain.staged_opens();
+                let carried = pending.len();
                 println!(
-                    "canary: round {round}: flush start ({opens} open(s), {} want(s))",
-                    submitted - opens
+                    "canary: round {round}: flush start ({submitted} new step(s), {opens} \
+                     open(s) queued, {carried} channel(s) carried over)"
                 );
-                self.steps.staged(&staged_kinds);
+                let kinds: Vec<&'static str> = staged.iter().map(|s| s.1).collect();
+                self.steps.staged(&kinds);
                 let flush_started = StdInstant::now();
                 let flushed = {
                     let flush = tokio::time::timeout(limits.chain_step_timeout, self.chain.flush());
@@ -346,24 +420,25 @@ impl Orchestrator {
                         limits.chain_step_timeout
                     ),
                     Err(_) => println!(
-                        "canary: round {round}: flush timed out after {:?} (Opens will be \
-                         re-requested)",
+                        "canary: round {round}: flush timed out after {:?} (queued steps \
+                         carry over)",
                         limits.chain_step_timeout
                     ),
-                    Ok(Ok(())) => {
-                        self.steps.landed(&staged_kinds);
-                        for &idx in &open_idxs {
-                            self.consumers[idx].open_landed(round);
-                        }
-                    }
+                    Ok(Ok(())) => {}
                     Ok(Err(e)) if opens == 0 => {
                         return Err(e).context("batched lifecycle step");
                     }
                     Ok(Err(e)) => println!(
-                        "canary: round {round}: batched lifecycle step failed ({opens} \
-                         Open(s) to re-request): {e:#}"
+                        "canary: round {round}: batched lifecycle step failed (queued steps \
+                         carry over): {e:#}"
                     ),
                 }
+                // Judged at a later round's refresh (see `awaiting` above).
+                awaiting.extend(
+                    staged
+                        .iter()
+                        .map(|(keytag, kind)| (keytag.clone(), *kind, seen_of(&index, keytag))),
+                );
             }
             let chain_elapsed = chain_start.elapsed();
 
@@ -384,18 +459,6 @@ impl Orchestrator {
                 println!(
                     "canary: L2 FLAT: accepted spends stuck at {cumulative_ious} for {flat} \n                     round(s) while a consumer is spending -- is gate still accepting \n                     (index feed, 413s)?"
                 );
-            }
-
-            // `tidy` gets its own unconditional reclaim at the end. A failed sweep is
-            // logged, not propagated.
-            if last_refund.elapsed() >= limits.claim_refund_interval {
-                last_refund = StdInstant::now();
-                if let Err(e) = self.reclaim_claim_wallet().await {
-                    println!(
-                        "canary: periodic claim-wallet refund failed (will retry next \
-                         interval): {e:#}"
-                    );
-                }
             }
 
             self.reap();
@@ -462,4 +525,28 @@ fn report_round(
     println!(
         "canary: round {round}: {live_ious} spend(s) by live consumers, {cumulative_ious} cumulative, {submitted} chain step(s) submitted in {chain_elapsed:?}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::took_effect;
+
+    const OPEN: (u64, bool) = (10, false);
+
+    #[test]
+    fn an_add_shows_only_as_more_funding() {
+        assert!(took_effect("Add", &[OPEN], &[(15, false)]));
+        // A concurrent Sub moves the utxo but not `funded`: the Add was dropped.
+        assert!(!took_effect("Add", &[OPEN], &[OPEN]));
+    }
+
+    #[test]
+    fn open_close_and_end_show_as_the_channel_changes_shape() {
+        assert!(took_effect("Open", &[], &[OPEN]));
+        assert!(!took_effect("Open", &[], &[]));
+        assert!(took_effect("Close", &[OPEN], &[(10, true)]));
+        assert!(!took_effect("Close", &[OPEN], &[OPEN]));
+        assert!(took_effect("End", &[(10, true)], &[]));
+        assert!(!took_effect("End", &[(10, true)], &[(10, true)]));
+    }
 }

@@ -77,23 +77,21 @@ pub struct Config {
     /// Backstop on one chain step (a batched `Open`, one round's `flush`). Waiting on a tx is
     /// the `Mule`'s, bounded by `Policy::DEFAULT`; this only catches a hang past that.
     pub chain_step_timeout_secs: u64,
-    /// How often, during a long active run, to sweep the spawned `subbit-claim`'s
-    /// leftover balance back to the canary wallet -- without this, an endurance run
-    /// (see `docs/design/canary.md`) would only ever get this at
-    /// teardown, leaving the claim wallet to accumulate (or, if `claim_fee_lovelace`
-    /// wasn't generous enough, starve) over a run that may never tear down. A flat
-    /// interval, not a balance check: `Chain` has no balance-query capability today,
-    /// and adding one was explicitly deferred -- so this is a guess, same honesty as
-    /// this struct's other unmeasured chain-timing constants. Revisit if a real run
-    /// shows the claim wallet starving or oversweeping.
-    pub claim_refund_interval_secs: u64,
     /// Rounds the cumulative accepted-spend count may stay flat while a consumer is spending
     /// before canary prints `L2 FLAT` and fails the run. 0 turns the guard off.
     pub l2_flat_rounds: u64,
 
     // --- chain / wallets ---
-    /// Lovelace fronted to the spawned `subbit-claim`'s own fee/collateral wallet.
+    /// Lovelace fronted to the spawned `subbit-claim`'s own fee/collateral wallet. Its
+    /// claims are paid to the canary wallet, never back into this one, so this is the
+    /// run's whole claim fee bill plus the collateral; the leftover is swept back by `tidy`.
     pub claim_fee_lovelace: u64,
+    /// The spawned `subbit-claim`'s `min_total`: a `Sub` batch is only proposed when the
+    /// channels in it owe at least this much in all. `Settle` ignores it.
+    pub claim_min_total_lovelace: u64,
+    /// The spawned `subbit-claim`'s `min_single`: a channel joins a `Sub` batch only when
+    /// it owes at least this much. `Settle` ignores it.
+    pub claim_min_single_lovelace: u64,
     /// Per-attempt bound on one discovery call; see `chain::retry_transient!`.
     pub discovery_call_timeout_secs: u64,
     /// Total elapsed retry budget for a discovery call before aborting the run.
@@ -151,13 +149,12 @@ impl Default for Config {
             // `Policy::DEFAULT`'s three minutes and `submit` rebuilds at most a bounded number
             // of times, so a flush still going after this means something hung.
             chain_step_timeout_secs: 400,
-            // 30 minutes. A guess (see this field's own doc) -- sized to be comfortably
-            // more frequent than `claim_fee_lovelace` realistically drains at modest L2
-            // usage, not derived from a measured drain rate.
-            claim_refund_interval_secs: 1800,
             l2_flat_rounds: 10,
 
-            claim_fee_lovelace: 5_000_000,
+            claim_fee_lovelace: 50_000_000,
+            // 10 ADA per batch, 0.7 ADA per channel: enough per tx to be worth its fee.
+            claim_min_total_lovelace: 10_000_000,
+            claim_min_single_lovelace: 700_000,
             // Confirmed live: with no bound here at all, one hung call stalled a run for
             // ~20min with zero output.
             discovery_call_timeout_secs: 60,
@@ -217,7 +214,6 @@ impl Config {
             agent_stall_timeout: std::time::Duration::from_secs(self.agent_stall_timeout_secs),
             max_loop_time: std::time::Duration::from_secs(self.max_loop_time_secs),
             chain_step_timeout: std::time::Duration::from_secs(self.chain_step_timeout_secs),
-            claim_refund_interval: std::time::Duration::from_secs(self.claim_refund_interval_secs),
             l2_flat_rounds: self.l2_flat_rounds,
         }
     }
@@ -230,21 +226,25 @@ impl Config {
         }
     }
 
-    /// Builds the provider's own config from this run's settings and identities.
+    /// Builds the provider's own config from this run's settings and identities. The main
+    /// wallet hosts the reference script and receives what `subbit-claim` claims.
     pub fn provider_config(
         &self,
         provider_identity: Identity,
         claim_wallet: Identity,
-        ref_script_host: Address<kind::Shelley>,
+        main_wallet: Address<kind::Shelley>,
     ) -> provider::Config {
         provider::Config {
             provider_identity,
             claim_wallet,
-            ref_script_host,
+            ref_script_host: main_wallet.clone(),
+            payout_address: main_wallet,
             unit_cost: self.unit_cost,
             close_period: Duration::from_secs(self.close_period_secs),
             finality_depth: self.finality_depth,
             floe_endpoint: self.floe_endpoint.clone(),
+            claim_min_total: self.claim_min_total_lovelace,
+            claim_min_single: self.claim_min_single_lovelace,
         }
     }
 }
@@ -274,6 +274,23 @@ mod tests {
         for (name, p) in &config.personas {
             p.validate(name).unwrap();
         }
+    }
+
+    /// The pipelined firehose config parses, and its personas pipeline as intended.
+    #[test]
+    fn the_pipelined_firehose_config_parses() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../_configs/canary-firehose-pipelined.toml"
+        ))
+        .unwrap();
+        let config: Config = toml::from_str(&text).unwrap();
+        for (name, p) in &config.personas {
+            p.validate(name).unwrap();
+        }
+        let window = |n: &str| config.personas[n].pipeline;
+        assert_eq!(window("pipelined_x402").1, 8);
+        assert_eq!(window("baseline_vanilla").1, 1);
     }
 
     #[test]

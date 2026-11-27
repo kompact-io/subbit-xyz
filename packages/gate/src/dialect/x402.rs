@@ -564,4 +564,45 @@ mod tests {
         let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(100 - 7));
     }
+
+    #[test]
+    fn concurrent_pop_first_requests_each_get_a_working_mac() {
+        const N: usize = 16;
+        let ctx = ctx();
+        let (sk, pk) = cryptoxide::ed25519::keypair(&[12u8; 32]);
+        let key = VerifyingKey::from(pk);
+        let tag = Tag::from(b"t".to_vec());
+        ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 1_000);
+
+        let barrier = std::sync::Barrier::new(N);
+        let macs: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..N)
+                .map(|_| {
+                    s.spawn(|| {
+                        let headers = headers_for(&pop_auth(key, &sk, tag.clone()));
+                        barrier.wait();
+                        let wire = ctx.handle_spend(&headers, "/resource");
+                        assert_eq!(wire.status, StatusCode::OK);
+                        let body = decode_settlement(&wire);
+                        subbit_l2_dto::dialect::x402::from_settlement_response(&body)
+                            .status
+                            .mac
+                            .expect("a Pop earns a Mac")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for mac in macs {
+            let payload = Payload::ByPopMac {
+                auth: PopMacTtl::Mac(mac),
+                commit: None,
+            };
+            let wire = ctx.handle_spend(&headers_for(&payload), "/resource");
+            assert_eq!(wire.status, StatusCode::OK);
+        }
+        let status = ctx.status(&Keytag::new(key, tag)).unwrap();
+        assert_eq!(status.spendable, Some(1_000 - 2 * N as u64 * 10));
+    }
 }

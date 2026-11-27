@@ -25,6 +25,10 @@ pub enum Resolution {
     Oversize { limit: Option<u64> },
     /// The backend refused it for a reason resubmitting cannot change.
     Refused(String),
+    /// The backend had no room for it on its first submit (a full mempool), so it was
+    /// never accepted and is no longer tracked. Backpressure: the caller holds it and
+    /// whatever it would have sent next until a later call.
+    Busy,
 }
 
 /// What a resubmission of a tracked tx came back as.
@@ -39,6 +43,9 @@ pub enum Outcome {
     NotYetValid(Duration),
     /// Nothing was decided (the backend could not be reached): try again.
     Unavailable,
+    /// No room at the backend (a full mempool). Ends a tx never accepted (`Resolution::Busy`);
+    /// one already accepted is just tried again later, like `Unavailable`.
+    Busy,
     /// Resubmitting cannot help: the tx is resolved now.
     Terminal(Resolution),
 }
@@ -59,6 +66,8 @@ struct Entry<T> {
     tracked_at: Duration,
     next_resubmit: Duration,
     already_known: u32,
+    /// The backend has taken it at least once (`Accepted` or `AlreadyKnown`).
+    accepted: bool,
     absent_observations: u8,
 }
 
@@ -117,6 +126,7 @@ impl<T> Tracker<T> {
                 tracked_at: at,
                 next_resubmit: at + self.policy.resubmit.delay(0),
                 already_known: 0,
+                accepted: false,
                 absent_observations: 0,
             },
         );
@@ -145,10 +155,20 @@ impl<T> Tracker<T> {
         let e = self.txs.get_mut(id)?;
         match outcome {
             Outcome::AlreadyKnown => {
+                e.accepted = true;
                 e.already_known = e.already_known.saturating_add(1);
                 e.next_resubmit = at + self.policy.already_known.delay(e.already_known);
             }
-            Outcome::Accepted | Outcome::Unavailable => {
+            Outcome::Busy if !e.accepted => {
+                self.txs.remove(id);
+                return Some(Resolution::Busy);
+            }
+            Outcome::Accepted => {
+                e.accepted = true;
+                e.already_known = 0;
+                e.next_resubmit = at + self.policy.resubmit.delay(0);
+            }
+            Outcome::Unavailable | Outcome::Busy => {
                 e.already_known = 0;
                 e.next_resubmit = at + self.policy.resubmit.delay(0);
             }
@@ -382,6 +402,25 @@ mod tests {
         let t = tracker();
         assert!(t.due_resubmits(s(19)).is_empty());
         assert_eq!(t.due_resubmits(s(20)), vec![id(1)]);
+    }
+
+    /// A full mempool ends a tx the backend never took (the caller holds it back), but
+    /// one it already took is only tried again later.
+    #[test]
+    fn busy_ends_a_tx_never_accepted_and_delays_one_that_was() {
+        let mut t = Tracker::new(Policy::DEFAULT);
+        t.track(id(1), (), BTreeSet::from([input(2, 0)]), s(0));
+        assert_eq!(
+            t.resubmitted(&id(1), Outcome::Busy, s(0)),
+            Some(Resolution::Busy)
+        );
+        assert_eq!(t.len(), 0);
+
+        t.track(id(2), (), BTreeSet::from([input(3, 0)]), s(0));
+        assert_eq!(t.resubmitted(&id(2), Outcome::Accepted, s(0)), None);
+        assert_eq!(t.resubmitted(&id(2), Outcome::Busy, s(20)), None);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.due_resubmits(s(40)), vec![id(2)]);
     }
 
     #[test]

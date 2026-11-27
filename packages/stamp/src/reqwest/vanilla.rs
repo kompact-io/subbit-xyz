@@ -2,8 +2,10 @@
 //! envelope (costed via `Stamp::resolve_charge`, see `catalog`) on
 //! the way out, applies the response envelope on the way back. Gated
 //! behind `reqwest` + `vanilla`.
-
-use std::sync::Mutex;
+//!
+//! Requests through one middleware may overlap, up to the stamp's `max_in_flight` (see
+//! `Stamp::with_max_in_flight`, default 1: a second request waits for the first). The
+//! stamp's lock is held only for short sync steps, never across a send.
 
 use http::Extensions;
 use reqwest::header::HeaderValue;
@@ -13,34 +15,37 @@ use reqwest_middleware::{Error as MwError, Middleware, Next, Result as MwResult}
 use crate::Cache;
 use crate::catalog::MissPolicy;
 use crate::dialect::vanilla::{self, HEADER};
-use crate::reqwest::{ChargeOutcome, charge_outcome};
+use crate::reqwest::{ChargeOutcome, Shared, charge_outcome};
 
 /// `reqwest_middleware::Middleware` that injects a request envelope
-/// (via `dialect::vanilla::request`, costed by `stamp`'s own catalog,
+/// (via `dialect::vanilla::try_request`, costed by `stamp`'s own catalog,
 /// see `Stamp::resolve_charge`, falling back to `policy: P` on a
 /// miss) and applies the response envelope on the way back.
+///
+/// A request that gets no protocol reply (transport error, timeout, a dropped future)
+/// settles as unknown, see `Stamp::settle_unknown`.
 pub struct Stamp<P> {
-    stamp: Mutex<crate::Stamp>,
+    shared: Shared,
     policy: P,
 }
 
 impl<P: MissPolicy> Stamp<P> {
     pub fn new(stamp: crate::Stamp, policy: P) -> Self {
         Self {
-            stamp: Mutex::new(stamp),
+            shared: Shared::new(stamp),
             policy,
         }
     }
 
     // On (before) graceful teardown, persist cache.
     pub fn cache(&self) -> Cache {
-        self.stamp.lock().unwrap().cache().clone()
+        self.shared.lock().cache().clone()
     }
 
     /// Hand back ownership, e.g. to retrieve `stamp.cache()` one last time
     /// after the client is done and dropped.
     pub fn into_stamp(self) -> crate::Stamp {
-        self.stamp.into_inner().unwrap()
+        self.shared.into_stamp()
     }
 }
 
@@ -54,7 +59,7 @@ impl<P: MissPolicy + 'static> Middleware for Stamp<P> {
     ) -> MwResult<Response> {
         // --- inject on request ---
         let charge = {
-            let mut stamp = self.stamp.lock().unwrap();
+            let mut stamp = self.shared.lock();
             stamp
                 .resolve_charge(req.url().path(), &self.policy)
                 .map_err(|e| MwError::Middleware(e.into()))?
@@ -68,10 +73,12 @@ impl<P: MissPolicy + 'static> Middleware for Stamp<P> {
             ChargeOutcome::Unpriced => return next.run(req, extensions).await,
             ChargeOutcome::Priced(cost) => cost,
         };
-        let envelope = {
-            let mut stamp = self.stamp.lock().unwrap();
-            vanilla::request(&mut stamp, cost)
-        };
+        // May wait for an outstanding request. From here the `Pending` owns the ticket:
+        // any early return, or this future being dropped, settles it as unknown.
+        let (pending, envelope) = self
+            .shared
+            .issue(|stamp| vanilla::try_request(stamp, cost))
+            .await;
         let value = HeaderValue::from_str(&envelope).map_err(|e| MwError::Middleware(e.into()))?;
         req.headers_mut().insert(HEADER, value);
         // --- send ---
@@ -83,15 +90,14 @@ impl<P: MissPolicy + 'static> Middleware for Stamp<P> {
         // it rides in the body instead (see `subbit-gate`'s `respond`),
         // so reading it means consuming and reconstructing the response.
         if resp.status().is_success() {
+            // No header: no protocol reply, so `pending` drops and settles as unknown.
             if let Some(header_value) = resp.headers().get(HEADER)
                 && let Ok(s) = header_value.to_str()
+                && let Err(e) =
+                    pending.finish(|stamp, ticket| vanilla::response_for(stamp, Some(ticket), s))
             {
-                let mut stamp = self.stamp.lock().unwrap();
-                if let Err(e) = vanilla::response(&mut stamp, s) {
-                    return Err(MwError::Middleware(e.into()));
-                }
+                return Err(MwError::Middleware(e.into()));
             }
-            // FIXME :: handle unexpect no-reply
             return Ok(resp);
         }
 
@@ -102,11 +108,10 @@ impl<P: MissPolicy + 'static> Middleware for Stamp<P> {
             .bytes()
             .await
             .map_err(|e| MwError::Middleware(e.into()))?;
-        {
-            let mut stamp = self.stamp.lock().unwrap();
-            if let Err(e) = vanilla::response_failure(&mut stamp, status.as_u16(), &bytes) {
-                return Err(MwError::Middleware(e.into()));
-            }
+        if let Err(e) = pending.finish(|stamp, ticket| {
+            vanilla::response_failure_for(stamp, Some(ticket), status.as_u16(), &bytes)
+        }) {
+            return Err(MwError::Middleware(e.into()));
         }
         let mut builder = http::Response::builder().status(status).url(url);
         *builder.headers_mut().expect("builder has no error yet") = headers;

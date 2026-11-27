@@ -24,7 +24,7 @@ use subbit_l2_dto::dialect::x402::{
 };
 
 use crate::Stamp;
-use crate::stamp::{ReplyError, ResponseError};
+use crate::stamp::{ReplyError, ResponseError, Ticket, Wait};
 
 /// What to do about a `PAYMENT-REQUIRED` challenge naming terms to
 /// pay under next -- same shape as `catalog::MissPolicy`: a plain
@@ -90,8 +90,25 @@ pub enum Error {
 /// Base64 (standard, padded) `PAYMENT-SIGNATURE` envelope committing
 /// `stamp`'s next claim under `accepted`, the terms a prior
 /// `response` call handed back (see this module's own doc comment).
+///
+/// For a caller with one request outstanding at a time: any request still outstanding
+/// is settled as unknown first (see [`Stamp::settle_unknown`]).
 pub fn request(stamp: &mut Stamp, cost: u64, accepted: SubbitAccept) -> String {
-    let payload: Payload = stamp.next_request(cost);
+    envelope(stamp.next_request(cost), accepted)
+}
+
+/// As [`request`], for a pipelining caller: the envelope with the ticket to hand back
+/// with its reply, or why it must wait (see [`Stamp::try_request`]).
+pub fn try_request(
+    stamp: &mut Stamp,
+    cost: u64,
+    accepted: SubbitAccept,
+) -> Result<(Ticket, String), Wait> {
+    let (ticket, payload) = stamp.try_request(cost)?;
+    Ok((ticket, envelope(payload, accepted)))
+}
+
+fn envelope(payload: Payload, accepted: SubbitAccept) -> String {
     let envelope = Request {
         x402_version: 2,
         resource: None,
@@ -114,6 +131,9 @@ pub fn request(stamp: &mut Stamp, cost: u64, accepted: SubbitAccept) -> String {
 /// retry with yet without a bigger top-up), but once approved, the
 /// terms it names are still exactly what the next real `request`
 /// should pay under.
+///
+/// The reply settles the oldest outstanding request: for a caller with one outstanding
+/// at a time. A pipelining caller uses [`response_for`].
 pub fn response(
     stamp: &mut Stamp,
     accepted_cache: &mut Option<SubbitAccept>,
@@ -121,13 +141,33 @@ pub fn response(
     settlement: Option<&[u8]>,
     required: Option<&[u8]>,
 ) -> Result<(), Error> {
-    if let Some(bytes) = settlement {
-        return apply_settlement(stamp, decode(bytes)?);
+    let ticket = stamp.oldest_ticket();
+    response_for(stamp, ticket, accepted_cache, terms, settlement, required)
+}
+
+/// As [`response`], for the reply to `ticket`: `None` for a request that carried no
+/// payment (the first contact, before any terms are known), so nothing is charged and
+/// nothing is handed back. A reply that is not a protocol reply (neither header, or
+/// neither decodes) settles the ticket as unknown.
+pub fn response_for(
+    stamp: &mut Stamp,
+    ticket: Option<Ticket>,
+    accepted_cache: &mut Option<SubbitAccept>,
+    terms: &dyn TermsPolicy,
+    settlement: Option<&[u8]>,
+    required: Option<&[u8]>,
+) -> Result<(), Error> {
+    let result = if let Some(bytes) = settlement {
+        decode(bytes).and_then(|r| apply_settlement(stamp, ticket, r))
+    } else if let Some(bytes) = required {
+        decode(bytes).and_then(|r| apply_required(stamp, ticket, accepted_cache, terms, r))
+    } else {
+        Err(Error::Decode)
+    };
+    if let (Err(Error::Decode), Some(ticket)) = (&result, ticket) {
+        stamp.settle_unknown(ticket);
     }
-    if let Some(bytes) = required {
-        return apply_required(stamp, accepted_cache, terms, decode(bytes)?);
-    }
-    Err(Error::Decode)
+    result
 }
 
 fn decode<T: serde::de::DeserializeOwned>(base64_json: &[u8]) -> Result<T, Error> {
@@ -139,8 +179,12 @@ fn decode<T: serde::de::DeserializeOwned>(base64_json: &[u8]) -> Result<T, Error
 
 /// A `PAYMENT-RESPONSE` body is a settlement response: read it back into
 /// Subbit's neutral `Response` and apply it exactly as vanilla does.
-fn apply_settlement(stamp: &mut Stamp, resp: Response) -> Result<(), Error> {
-    Ok(stamp.apply_reply(from_settlement_response(&resp))?)
+fn apply_settlement(
+    stamp: &mut Stamp,
+    ticket: Option<Ticket>,
+    resp: Response,
+) -> Result<(), Error> {
+    Ok(stamp.apply_reply_for(ticket, from_settlement_response(&resp))?)
 }
 
 impl From<ReplyError> for Error {
@@ -155,13 +199,14 @@ impl From<ReplyError> for Error {
 
 fn apply_required(
     stamp: &mut Stamp,
+    ticket: Option<Ticket>,
     accepted_cache: &mut Option<SubbitAccept>,
     terms: &dyn TermsPolicy,
     required: Require,
 ) -> Result<(), Error> {
     // A challenge answers a request that was not served (or a first contact that carried
     // no payment, in which case nothing was charged): hand back any charge.
-    stamp.uncharge();
+    stamp.settle_refused(ticket);
     let accept = required.accepts.into_iter().find(|a| a.scheme == SCHEME);
     if let Some(accept) = &accept
         && terms.on_terms(accept, accepted_cache.as_ref()) == TermsDecision::Accept
@@ -173,7 +218,7 @@ fn apply_required(
     // just the channel's current, factual balance, not itself a term
     // to consent to.
     if let Some(status) = accept.as_ref().and_then(channel_status) {
-        stamp.apply_status(status, None)?;
+        stamp.apply_status_for(ticket, status, None)?;
     }
     // `required.error` is the same x402 `errorReason` vocabulary a
     // `PAYMENT-RESPONSE` carries (gate sets it on a corrective challenge,
@@ -576,5 +621,43 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Protocol(_)));
         assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 0));
+    }
+
+    /// Concurrent first requests go out bare and each gets a challenge: one that carries no
+    /// ticket must not hand back the charge of a paid request still outstanding.
+    #[test]
+    fn a_challenge_without_a_ticket_leaves_other_requests_charges_alone() {
+        let mut stamp = stamp();
+        let mut accepted = None;
+        let (paid, _) = try_request(&mut stamp, 30, subbit_accept(None)).unwrap();
+        let required = Require {
+            x402_version: 2,
+            error: None,
+            resource: subbit_l2_dto::dialect::x402::spec::ResourceInfo {
+                url: "https://example.com/resource".to_string(),
+                description: None,
+                mime_type: None,
+                service_name: None,
+                tags: None,
+                icon_url: None,
+            },
+            accepts: vec![subbit_accept(None)],
+            extensions: None,
+        };
+        let body = encode(&required);
+        for _ in 0..2 {
+            response_for(
+                &mut stamp,
+                None,
+                &mut accepted,
+                &accept_always,
+                None,
+                Some(&body),
+            )
+            .unwrap_err();
+        }
+        assert!(accepted.is_some());
+        assert_eq!(stamp.spent(), 30);
+        assert_eq!(stamp.oldest_ticket(), Some(paid));
     }
 }

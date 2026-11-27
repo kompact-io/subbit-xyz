@@ -78,6 +78,8 @@ struct Claimer {
     keyring: Keyring,
     sub: ClaimMule,
     change_address: Address<kind::Any>,
+    /// Where Sub/Settle proceeds go; unset, they come back as change.
+    payout_address: Option<Address<kind::Any>>,
     ref_script: (Input, Output),
     network_parameters: NetworkParameters,
     build_config: BuildConfig,
@@ -136,6 +138,9 @@ impl Claimer {
         queue
             .settings_mut()
             .set_change_address(self.change_address.clone());
+        if let Some(payout) = &self.payout_address {
+            queue.settings_mut().set_payout_address(payout.clone());
+        }
         queue
             .settings_mut()
             .set_reference_utxo(self.ref_script.0.clone(), self.ref_script.1.clone())
@@ -218,6 +223,12 @@ impl Claimer {
                         "claim batch was refused as built; it is staged again next tick"
                     );
                 }
+                // Backpressure, not a fault: the node's mempool is full. The batch goes
+                // back to the queue and this tick submits nothing more.
+                Resolution::Busy => info!(
+                    %id,
+                    "mempool full -- holding this claim batch for a later tick"
+                ),
             }
         }
     }
@@ -413,6 +424,7 @@ impl Cli {
             keyring,
             sub,
             change_address,
+            payout_address: config.payout_address.clone().map(Into::into),
             ref_script,
             network_parameters,
             build_config: config.build_config.clone(),

@@ -13,6 +13,8 @@ mod persona;
 mod tally;
 
 pub use any_stamp::Dialect;
+#[cfg(test)]
+pub(crate) use behaviour::Span;
 pub use l2::Tuning as AgentTuning;
 pub use persona::{Persona, Plan};
 #[cfg(test)]
@@ -67,10 +69,6 @@ pub struct Settings {
 pub struct Terms {
     pub provider: Hash28,
     pub close_period: Duration,
-    /// Rounds a consumer waits before asking again for an `Open` that landed but whose
-    /// channel it cannot see yet (the view trails the chain). Asking sooner opens a second
-    /// channel. Derived from the wait policy, not chosen.
-    pub open_patience_rounds: u64,
 }
 
 /// What a consumer asks of this round's chain step.
@@ -92,7 +90,11 @@ pub struct OpenSpec {
 #[derive(Debug, Clone, Copy)]
 pub enum View<'a> {
     NoChannel,
-    Channel(&'a [Can]),
+    Channel {
+        can: &'a [Can],
+        /// Everything ever paid into the channel: on-chain `amount` plus `subbed`.
+        funded: u64,
+    },
 }
 
 /// Wall-time stall bookkeeping for the spend loop (see `Consumer::tick`).
@@ -133,6 +135,7 @@ impl Consumer {
             plan.behaviour,
             tuning,
             plan.amount_cutoff,
+            plan.window,
         )
         .await?;
         let settings = Settings {
@@ -142,7 +145,11 @@ impl Consumer {
             dialect: plan.dialect,
         };
         Ok(Self {
-            life: Lifecycle::new(settings, terms, L1::new(plan.add_amounts)),
+            life: Lifecycle::new(
+                settings,
+                terms,
+                L1::new(plan.deposit, plan.add_amounts, plan.add_below),
+            ),
             l2,
             stall: Stall::new(),
         })
@@ -152,11 +159,16 @@ impl Consumer {
         &self.life.settings
     }
 
-    /// This consumer's request for `round`, given what the chain shows for it. Spending
-    /// starts the round its channel is first seen.
-    pub fn run(&mut self, round: u64, view: View<'_>) -> Option<Request> {
+    /// This consumer's request, given what the chain shows for it. Spending starts the
+    /// round its channel is first seen. Only asked while nothing of its is in the chain
+    /// queue: being asked again means its last step disappeared.
+    pub fn run(&mut self, view: View<'_>) -> Option<Request> {
         let was_live = self.life.is_live();
-        let request = self.life.run(round, view);
+        let spend = l1::Spend {
+            spent: self.l2.tally().spent,
+            stopped: self.l2.stopped().is_some(),
+        };
+        let request = self.life.run(view, spend);
         if !was_live && self.life.is_live() {
             self.l2.start();
         }
@@ -165,11 +177,6 @@ impl Consumer {
             self.l2.close();
         }
         request
-    }
-
-    /// The orchestrator's flush carrying this consumer's `Open` landed in `round`.
-    pub fn open_landed(&mut self, round: u64) {
-        self.life.open_landed(round);
     }
 
     /// Channel concluded: nothing more to ask of the chain.

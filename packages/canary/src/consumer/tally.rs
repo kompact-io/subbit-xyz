@@ -74,7 +74,8 @@ pub enum StopReason {
     Unsupported,
     /// Too many consecutive counted failures.
     TooManyFailures,
-    /// The consumer staged its L1 `Close`: the loop stops once its in-flight request is done.
+    /// The consumer staged its L1 `Close`: the loop stops issuing and ends once its in-flight
+    /// requests are done.
     Closing,
 }
 
@@ -91,6 +92,8 @@ pub struct Tally {
     /// What the stamp believes it has spent.
     pub spent: u64,
     pub errors: BTreeMap<Reject, u64>,
+    /// The most requests seen outstanding at once. 1 for a consumer that never overlaps.
+    pub peak_in_flight: u64,
 }
 
 impl Tally {
@@ -102,6 +105,26 @@ impl Tally {
         }
         self.committed = committed;
         self.spent = spent;
+    }
+
+    /// As `record`, for a consumer with several requests in flight, where the stamp's own
+    /// `spent` is only an upper bound until it is quiet: `spent` is instead the sum of the
+    /// costs of the requests served, a fact the consumer has exactly. `committed` only grows,
+    /// whatever order replies are read in.
+    pub fn record_served(&mut self, outcome: Result<(), Reject>, committed: u64, cost: u64) {
+        match outcome {
+            Ok(()) => {
+                self.ious += 1;
+                self.spent += cost;
+            }
+            Err(reject) => *self.errors.entry(reject).or_default() += 1,
+        }
+        self.committed = self.committed.max(committed);
+    }
+
+    /// Notes `n` requests outstanding at once.
+    pub fn observe_in_flight(&mut self, n: u64) {
+        self.peak_in_flight = self.peak_in_flight.max(n);
     }
 
     /// Funds still spendable under the latest IOU.
@@ -124,6 +147,7 @@ impl Tally {
         self.ious += other.ious;
         self.committed = self.committed.saturating_add(other.committed);
         self.spent = self.spent.saturating_add(other.spent);
+        self.peak_in_flight = self.peak_in_flight.max(other.peak_in_flight);
         for (reject, n) in &other.errors {
             *self.errors.entry(*reject).or_default() += n;
         }
@@ -134,11 +158,12 @@ impl std::fmt::Display for Tally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ok={} committed={} spent={} ko={}",
+            "ok={} committed={} spent={} ko={} peak_in_flight={}",
             self.ious,
             self.committed,
             self.spent,
-            self.ko()
+            self.ko(),
+            self.peak_in_flight
         )?;
         for (reject, n) in &self.errors {
             write!(f, " {}={n}", reject.name())?;
@@ -172,6 +197,29 @@ mod tests {
         t.record(Ok(()), 100, 70);
         t.record(Err(Reject::InsufficientFunds), 100, 100);
         assert_eq!((t.committed, t.spent, t.spendable()), (100, 100, 0));
+    }
+
+    #[test]
+    fn served_costs_sum_whatever_order_replies_come_in() {
+        let mut t = Tally::default();
+        // Replies read out of order: the later IOU first.
+        t.record_served(Ok(()), 90, 10);
+        t.record_served(Err(Reject::OldIou), 60, 10);
+        t.record_served(Ok(()), 70, 10);
+        assert_eq!((t.ious, t.spent, t.committed), (2, 20, 90));
+        assert_eq!(t.errors[&Reject::OldIou], 1);
+    }
+
+    #[test]
+    fn the_peak_is_a_max_even_when_merged() {
+        let mut a = Tally::default();
+        a.observe_in_flight(3);
+        a.observe_in_flight(2);
+        let mut b = Tally::default();
+        b.observe_in_flight(8);
+        a.merge(&b);
+        assert_eq!(a.peak_in_flight, 8);
+        assert!(a.to_string().contains("peak_in_flight=8"));
     }
 
     #[test]

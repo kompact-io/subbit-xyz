@@ -380,11 +380,36 @@ impl Chain {
         // underway, leaving nothing to send. That is the race resolving itself, not a
         // failure. Whether a submitted tx can still land is `submit`'s to settle, from the
         // chain: nothing here second-guesses it.
+        // A full mempool is backpressure: what it held back stays queued for the next flush.
         match subbit_console::submit(&mut self.wallet, &mut self.ctx).await {
-            Ok(_) | Err(subbit_console::Error::NothingStaged) => {}
+            Ok(_)
+            | Err(subbit_console::Error::NothingStaged | subbit_console::Error::MempoolFull) => {}
             Err(e) => return Err(e.into()),
         }
+        // `submit` follows every tx it sent to a resolution before returning. One still in
+        // flight would hold its consumer's step in the queue for good (skipped every round):
+        // a bug in the code under test, so fail here rather than strand it.
+        anyhow::ensure!(
+            !self.ctx.queue_in_flight(),
+            "submit returned with a tx still in flight: its consumers would be skipped forever"
+        );
         self.refresh().await
+    }
+
+    /// Keytags of the channels with a step still in the queue (staged, picked or in
+    /// flight), whether staged this round or left over from an earlier flush.
+    pub fn pending(&self) -> std::collections::BTreeSet<String> {
+        self.ctx.queue_pending_keytags()
+    }
+
+    /// Anything left in the queue for the next `flush` to submit.
+    pub fn has_staged(&self) -> bool {
+        self.ctx.queue_has_staged()
+    }
+
+    /// `Open`s waiting in the queue.
+    pub fn staged_opens(&self) -> usize {
+        self.ctx.queue_opens().len()
     }
 
     /// Stages an `Open` of `amount`; submitted by the next `flush`. Staging the same

@@ -47,7 +47,6 @@ tokio = { workspace = true, optional = true, features = [
 ] }
 http.workspace = true
 blake3.workspace = true
-cryptoxide.workspace = true
 hex.workspace = true
 minicbor.workspace = true
 postcard.workspace = true
@@ -81,6 +80,7 @@ subbit-stamp = { workspace = true, default-features = false, features = [
   "reqwest",
   "vanilla",
 ] }
+cryptoxide.workspace = true
 
 [[bin]]
 name = "subbit-gate"
@@ -117,3 +117,7 @@ required-features = ["main"]
 
 [build-dependencies]
 subbit-build-info.workspace = true
+
+[[bench]]
+name = "iou_spend"
+harness = false

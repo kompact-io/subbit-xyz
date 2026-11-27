@@ -418,12 +418,25 @@ impl Ctx {
         self.queue.drop_intent(input).is_some()
     }
 
+    /// `inputs` were spent by another tx: see `Queue::forget_spent`.
+    pub fn queue_forget_spent(
+        &mut self,
+        inputs: &std::collections::BTreeSet<Input>,
+    ) -> subbit_tx::queue::Forgotten {
+        self.queue.forget_spent(inputs)
+    }
+
     pub fn queue_drop_all_intents(&mut self) {
         self.queue.drop_all_intents();
     }
 
     pub fn queue_evict_invalid(&mut self) -> BTreeMap<subbit_tx::queue::Ref, Want> {
         self.queue.evict_invalid()
+    }
+
+    /// See `Queue::pending_keytags`.
+    pub fn queue_pending_keytags(&self) -> std::collections::BTreeSet<String> {
+        self.queue.pending_keytags()
     }
 
     /// Unlike `queue_wills().is_empty()`, this doesn't require resolving
@@ -1547,6 +1560,11 @@ impl Ctx {
 
     pub fn wallet_export(&self) -> subbit_wallet::Store {
         self.wallet.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_mut(&mut self) -> &mut Queue {
+        &mut self.queue
     }
 
     #[cfg(test)]

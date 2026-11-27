@@ -19,7 +19,6 @@ use axum::{
     response::{IntoResponse, Response as AxumResponse},
     routing::{get, post},
 };
-use tokio::sync::Semaphore;
 
 use crate::{Backing, Ctx, Keytag, config::HealthConfig, wire::Wire};
 
@@ -27,31 +26,11 @@ use crate::{Backing, Ctx, Keytag, config::HealthConfig, wire::Wire};
 pub struct AppState {
     pub ctx: Arc<Ctx>,
     pub health: HealthConfig,
-    /// Caps how many `handle_spend`/`handle_refund` calls run on
-    /// `spawn_blocking` OS threads at once. Profiling (back-of-envelope
-    /// calc in `results.md`) found tokio's blocking pool otherwise
-    /// grows to 200+ OS threads at concurrency=160 on a 12-core host --
-    /// real oversubscription, measured (not theorized): CPU time
-    /// spreads almost perfectly evenly across all of them (top 5
-    /// busiest threads = ~7% of total CPU), and the same process
-    /// burns the same ~630%/700% CPU budget for roughly half the
-    /// throughput once a run's been going a while, vs. a fresh start --
-    /// a growing-thread-population cost, not a fixed per-request one.
-    /// Bounding concurrent blocking work to roughly core count is the
-    /// direct fix for that specific mechanism.
-    pub blocking_limit: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(ctx: Arc<Ctx>, health: HealthConfig) -> Self {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        Self {
-            ctx,
-            health,
-            blocking_limit: Arc::new(Semaphore::new(cores)),
-        }
+        Self { ctx, health }
     }
 }
 
@@ -112,19 +91,21 @@ pub fn router(state: AppState) -> Router {
         ))
 }
 
+/// `Ctx::handle_spend` and `Ctx::handle_refund` are synchronous and run
+/// inline on the tokio worker, not on `spawn_blocking`. A cached-MAC spend
+/// costs a few µs, less than the blocking-pool handoff, which took 76% of
+/// the gate's busy CPU when profiled. On a firehose bench with the gate
+/// pinned to 2 cores, inline served 1.3-1.6x the requests/s of
+/// `spawn_blocking` on the same CPU with 3 threads instead of ~24. With
+/// every request carrying a fresh ed25519 signature (worst case for
+/// inline), throughput is the same and p90 latency at 1024 concurrent
+/// clients is worse (~90 ms vs ~60 ms). See `notes/results-gate-inline.md`.
 async fn handle_spend(
     State(state): State<AppState>,
     Path(path): Path<String>,
     headers: HeaderMap,
 ) -> AxumResponse {
-    run_spend_blocking(
-        state,
-        path,
-        "handle_spend",
-        move |ctx, headers, path| ctx.handle_spend(headers, path),
-        headers,
-    )
-    .await
+    into_axum_response(state.ctx.handle_spend(&headers, &matchit_path(&path)))
 }
 
 async fn handle_refund(
@@ -132,51 +113,13 @@ async fn handle_refund(
     Path(path): Path<String>,
     headers: HeaderMap,
 ) -> AxumResponse {
-    run_spend_blocking(
-        state,
-        path,
-        "handle_refund",
-        move |ctx, headers, path| ctx.handle_refund(headers, path),
-        headers,
-    )
-    .await
+    into_axum_response(state.ctx.handle_refund(&headers, &matchit_path(&path)))
 }
 
-/// Run on `spawn_blocking` rather than called inline.
-///
-/// `Ctx::handle_spend`/ `Ctx::handle_refund` are synchronous and
-/// tokio's async worker pool is small and fixed (roughly core count).
-/// An inline call blocks the worker from servicing any other task for
-/// the call's duration.
-///
-/// `benches/worker_threads.rs`'s Test B measured this as a real,
-/// consistent ~40% throughput improvement. Not measured IRL.
-///
-/// but should be a "free" win.
-async fn run_spend_blocking(
-    state: AppState,
-    path: String,
-    panic_label: &'static str,
-    f: impl FnOnce(&Ctx, &HeaderMap, &str) -> Wire + Send + 'static,
-    headers: HeaderMap,
-) -> AxumResponse {
-    let permit = state
-        .blocking_limit
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("blocking_limit semaphore never closes");
-    let ctx = state.ctx;
-    // Glue axum reportde path with what matchit requires (must start with `/`)
-    let path = format!("/{path}");
-    into_axum_response(
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f(&ctx, &headers, &path)
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{panic_label} panicked")),
-    )
+/// Axum reports the wildcard path without its leading `/`; matchit
+/// (the catalog's router) requires one.
+fn matchit_path(path: &str) -> String {
+    format!("/{path}")
 }
 
 /// Plain JSON `Terms`, no headers required, no envelope: a consumer

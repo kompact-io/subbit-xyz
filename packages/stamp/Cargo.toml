@@ -45,6 +45,8 @@ reqwest = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 reqwest-middleware = { workspace = true, optional = true }
+# `Notify` only (the `sync` feature): runtime-agnostic, builds on wasm32.
+tokio = { workspace = true, features = ["sync"], optional = true }
 
 # wasm
 wasm-bindgen = { workspace = true, optional = true }
@@ -59,6 +61,7 @@ reqwest = [
   "dep:http",
   "dep:async-trait",
   "dep:reqwest-middleware",
+  "dep:tokio",
 ]
 # Inherit dialect support straight from `subbit-l2-dto`: the features
 # have the same names and the same meaning here as there, on purpose
@@ -72,3 +75,12 @@ wasm = ["dep:wasm-bindgen", "vanilla", "dep:serde_json"]
 
 [build-dependencies]
 subbit-build-info.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = [
+  "sync",
+  "rt",
+  "rt-multi-thread",
+  "macros",
+  "time",
+] }

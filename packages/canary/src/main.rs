@@ -120,13 +120,6 @@ async fn dispatch(
     let terms = Terms {
         provider: provider_identity.hash28,
         close_period: subbit_core::Duration::from_secs(config.close_period_secs),
-        // A landed `Open` can take as long to show in the view as any other wait on the chain:
-        // the one wait policy, counted in rounds.
-        open_patience_rounds: subbit_wallet::Policy::DEFAULT
-            .give_up_after
-            .expect("the default policy gives up")
-            .as_secs()
-            .div_ceil(config.round_secs.max(1)),
     };
 
     if matches!(command, Command::Tidy) {

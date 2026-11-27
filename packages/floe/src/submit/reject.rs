@@ -37,6 +37,9 @@ pub enum Rejection {
     Oversize { limit: Option<u64> },
     /// The backend refused it for a reason resubmitting the same tx cannot change.
     Refused,
+    /// The backend's mempool has no room (amaru: `Mempool is full`). Nothing is wrong with
+    /// the tx: it can go in once a block has made room. Backpressure, not a refusal.
+    Busy,
     /// Nothing was decided (the backend could not be reached or did not answer in time).
     /// Trying again is the only thing to do.
     Unavailable,
@@ -75,6 +78,8 @@ pub fn classify_other<E>(error: &floe_client::Error<E>) -> Rejection {
 pub fn classify_message(message: &str) -> Rejection {
     if is_duplicate(message) {
         Rejection::AlreadyKnown
+    } else if is_mempool_full(message) {
+        Rejection::Busy
     } else if let Some(out_ref) = missing_input(message) {
         Rejection::MissingInput(out_ref)
     } else if let Some(wait) = too_early_wait(message) {
@@ -108,6 +113,11 @@ fn is_transport_failure(message: &str) -> bool {
     ]
     .iter()
     .any(|marker| message.contains(marker))
+}
+
+/// amaru's submit API: `503 Service Unavailable`, body `Mempool is full`.
+fn is_mempool_full(message: &str) -> bool {
+    message.to_lowercase().contains("mempool is full")
 }
 
 fn is_duplicate(message: &str) -> bool {
@@ -281,6 +291,15 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn a_full_mempool_is_backpressure() {
+        assert_eq!(
+            classify_message("rejected by amaru: Mempool is full"),
+            Rejection::Busy
+        );
+        assert_eq!(classify(&rejected("Mempool is full")), Rejection::Busy);
     }
 
     fn rejected(reason: &str) -> floe_client::Error<submit_tx::Error> {

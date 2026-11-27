@@ -2,14 +2,14 @@
 //!
 //! TODO: Consider upstreaming this into `subbit_stamp`, at least the core.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Error as MwError};
 use subbit_core::Tag;
-use subbit_l2_dto::Terms;
 use subbit_l2_dto::dialect::x402::SubbitAccept;
+use subbit_l2_dto::{Catalog, Cost, Terms};
 use subbit_stamp::catalog;
 use subbit_stamp::dialect::vanilla as vanilla_dialect;
 use subbit_stamp::dialect::x402::{self as x402_dialect, TermsDecision};
@@ -39,13 +39,17 @@ pub enum AnyStamp {
         middleware: Arc<VanillaMiddleware<Policy>>,
         client: ClientWithMiddleware,
         base_url: String,
+        costs: BTreeMap<char, u64>,
     },
     X402 {
         middleware: Arc<X402Middleware<Policy, AcceptPolicy>>,
         client: ClientWithMiddleware,
         base_url: String,
-        /// Whether the first request, the one that learns the server's terms, has been sent.
-        handshaken: AtomicBool,
+        costs: BTreeMap<char, u64>,
+        /// Whether the first request, the one that learns the server's terms, has been
+        /// sent. Held across it, so a pipelined consumer's other requests wait for the terms
+        /// instead of each going out bare.
+        handshaken: tokio::sync::Mutex<bool>,
     },
 }
 
@@ -55,6 +59,7 @@ impl AnyStamp {
         tag: &[u8],
         dialect: Dialect,
         provider_base_url: String,
+        window: usize,
     ) -> anyhow::Result<Self> {
         let terms: Terms = reqwest::get(format!("{provider_base_url}/v1/terms"))
             .await
@@ -64,11 +69,19 @@ impl AnyStamp {
             .context("parsing provider terms")?;
         let base_url = format!("{provider_base_url}/v1/spend");
         let catalog = terms.catalog;
+        let costs = level_costs(&catalog)?;
 
         let signing_key = ed25519_dalek::SigningKey::from_bytes(seed);
         let account = subbit_stamp::Id::new(signing_key, Tag::from(tag.to_vec()));
-        let mut stamp =
-            subbit_stamp::Stamp::new(account, subbit_core::Duration::from_secs(3600)).by_id();
+        let stamp = subbit_stamp::Stamp::new(account, subbit_core::Duration::from_secs(3600));
+        // One in flight keeps the by-id mode; a wider window needs the standard mode.
+        let mut stamp = if window <= 1 {
+            stamp.by_id()
+        } else {
+            stamp
+                .with_max_in_flight(window)
+                .context("pipelining window")?
+        };
         stamp
             .set_catalog(catalog)
             .context("indexing provider catalog")?;
@@ -83,6 +96,7 @@ impl AnyStamp {
                     middleware,
                     client,
                     base_url,
+                    costs,
                 }
             }
             Dialect::X402 => {
@@ -94,7 +108,8 @@ impl AnyStamp {
                     middleware,
                     client,
                     base_url,
-                    handshaken: AtomicBool::new(false),
+                    costs,
+                    handshaken: tokio::sync::Mutex::new(false),
                 }
             }
         })
@@ -107,10 +122,13 @@ impl AnyStamp {
         }
     }
 
-    /// The stamp's own view of its channel funds, `(committed, spent)`.
-    pub fn funds(&self) -> (u64, u64) {
-        let cache = self.cache();
-        (cache.committed().unwrap_or(0), cache.spent())
+    /// What one request at `level` costs, by the provider's catalog.
+    pub fn cost(&self, level: char) -> u64 {
+        match self {
+            Self::Vanilla { costs, .. } | Self::X402 { costs, .. } => {
+                costs.get(&level).copied().unwrap_or(0)
+            }
+        }
     }
 
     // FIXME :: Support arbitrary paths.
@@ -125,15 +143,22 @@ impl AnyStamp {
             // x402: the first request ever learns the server's terms and comes back as a
             // challenge, so it is sent once more, now able to pay. After that every failure is a
             // real answer (x402 rejects with a 402 too): resending it only doubles the load.
+            // Concurrent callers wait for that first one.
             Self::X402 {
                 client, handshaken, ..
             } => {
-                let first = client.get(&url).send().await;
-                if first.is_err() && !handshaken.swap(true, Ordering::Relaxed) {
+                let mut done = handshaken.lock().await;
+                if *done {
+                    drop(done);
                     client.get(&url).send().await
                 } else {
-                    handshaken.store(true, Ordering::Relaxed);
-                    first
+                    let first = client.get(&url).send().await;
+                    *done = true;
+                    if first.is_err() {
+                        client.get(&url).send().await
+                    } else {
+                        first
+                    }
                 }
             }
         };
@@ -165,4 +190,24 @@ impl AnyStamp {
         };
         core.map(SpendError::Protocol).unwrap_or(SpendError::Other)
     }
+}
+
+/// Each catalog level's flat cost, read from the provider's own terms.
+fn level_costs(catalog: &Catalog) -> anyhow::Result<BTreeMap<char, u64>> {
+    let mut costs = BTreeMap::new();
+    for &level in crate::catalog::LEVELS {
+        let path = format!("/{}", crate::catalog::path(level));
+        match catalog
+            .resources
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, info)| &info.cost)
+        {
+            Some(Cost::ByRequest(n)) => {
+                costs.insert(level, *n);
+            }
+            other => anyhow::bail!("provider catalog has no flat cost for {path}: {other:?}"),
+        }
+    }
+    Ok(costs)
 }

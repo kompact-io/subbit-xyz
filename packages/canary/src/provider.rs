@@ -16,10 +16,17 @@ pub struct Config {
     pub(crate) provider_identity: Identity,
     pub(crate) claim_wallet: Identity,
     pub(crate) ref_script_host: Address<kind::Shelley>,
+    /// Where `subbit-claim` pays Sub/Settle proceeds, so its own wallet only ever holds its
+    /// fee fuel (nothing to sweep back mid-run).
+    pub(crate) payout_address: Address<kind::Shelley>,
     pub(crate) unit_cost: u64,
     pub(crate) close_period: Duration,
     pub(crate) finality_depth: u64,
     pub(crate) floe_endpoint: String,
+    /// `subbit-claim`'s `min_total`: the least a `Sub` batch must claim.
+    pub(crate) claim_min_total: u64,
+    /// `subbit-claim`'s `min_single`: the least one channel must owe to join a batch.
+    pub(crate) claim_min_single: u64,
 }
 
 impl Config {
@@ -80,15 +87,16 @@ impl Config {
             network: cardano_sdk::Network::Preprod,
             wallet_key: subbit_claim::keyring::KeyHex::from(self.claim_wallet.seed()),
             ref_script_host: Some(self.ref_script_host.clone()),
+            payout_address: Some(self.payout_address.clone()),
             keyring: subbit_claim::keyring::Config { keys },
             server_endpoint: format!("{base_url}/v1/a/channels").parse()?,
             // Short poll + generous waits -- the scenario, not a
             // deployment economizing on request volume.
             poll_interval_secs: 5,
-            min_total: 5_000_000,
-            min_single: 500_000,
+            min_total: self.claim_min_total,
+            min_single: self.claim_min_single,
             panic_settle_ms: 3_600_000,
-            build_config: Default::default(),
+            build_config: subbit_claim::config::build_config(),
             wait_interval_secs: 10,
             telemetry: None,
         })

@@ -1,12 +1,18 @@
 //! Vanilla's wire framing: `subbit-core`'s own base64 CBOR
 //! convention, carried in the `subbit` header. The provider-side
 //! equivalent of this module is `subbit-gate`'s `dialect::vanilla`.
+//!
+//! Two ways to drive it. A caller with one request outstanding at a time ([`request`],
+//! [`response`], [`response_bytes`], [`response_failure`]) never names a ticket: a reply
+//! settles the oldest outstanding request, and a new request abandons any that never got
+//! one. A pipelining caller ([`try_request`], [`response_for`], ...) carries the
+//! [`Ticket`] of each request and hands it back with its reply.
 
 use subbit_core::base64::{from_base64, to_base64};
 use subbit_l2_dto::{Error as CoreError, dialect::vanilla::Response};
 
 use crate::Stamp;
-use crate::stamp::{ReplyError, ResponseError};
+use crate::stamp::{ReplyError, ResponseError, Ticket, Wait};
 
 pub static HEADER: &str = "subbit";
 
@@ -23,16 +29,39 @@ pub enum Error {
 /// Base64 request envelope committing `stamp`'s next claim. Send it
 /// yourself (native reqwest, JS fetch, ...); hand the reply to
 /// [`response`]/[`response_bytes`].
+///
+/// For a caller with one request outstanding at a time: any request still outstanding
+/// is settled as unknown first (see [`Stamp::settle_unknown`]).
 pub fn request(stamp: &mut Stamp, cost: u64) -> String {
     to_base64(&stamp.next_request(cost))
+}
+
+/// As [`request`], for a pipelining caller: the envelope with the ticket to hand back
+/// with its reply, or why it must wait (see [`Stamp::try_request`]).
+pub fn try_request(stamp: &mut Stamp, cost: u64) -> Result<(Ticket, String), Wait> {
+    let (ticket, request) = stamp.try_request(cost)?;
+    Ok((ticket, to_base64(&request)))
 }
 
 /// Parse, verify, and apply a base64 response envelope from the
 /// server. On success the envelope rides in the `subbit` header, use
 /// this.
 pub fn response(stamp: &mut Stamp, envelope: &str) -> Result<(), Error> {
-    let result = from_base64::<Response>(envelope).map_err(|_| Error::Decode)?;
-    apply(stamp, result)
+    let ticket = stamp.oldest_ticket();
+    response_for(stamp, ticket, envelope)
+}
+
+/// As [`response`], for the reply to `ticket`. A reply that does not decode settles
+/// the ticket as unknown.
+pub fn response_for(
+    stamp: &mut Stamp,
+    ticket: Option<Ticket>,
+    envelope: &str,
+) -> Result<(), Error> {
+    match from_base64::<Response>(envelope) {
+        Ok(result) => apply(stamp, ticket, result),
+        Err(_) => Err(undecodable(stamp, ticket)),
+    }
 }
 
 /// As `response`, but for the envelope's raw CBOR bytes rather than its
@@ -40,8 +69,20 @@ pub fn response(stamp: &mut Stamp, envelope: &str) -> Result<(), Error> {
 /// use this: a body has no need for base64's text-safety, so the
 /// server sends it as plain bytes.
 pub fn response_bytes(stamp: &mut Stamp, bytes: &[u8]) -> Result<(), Error> {
-    let result: Response = minicbor::decode(bytes).map_err(|_| Error::Decode)?;
-    apply(stamp, result)
+    let ticket = stamp.oldest_ticket();
+    response_bytes_for(stamp, ticket, bytes)
+}
+
+/// As [`response_bytes`], for the reply to `ticket`.
+pub fn response_bytes_for(
+    stamp: &mut Stamp,
+    ticket: Option<Ticket>,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    match minicbor::decode::<Response>(bytes) {
+        Ok(result) => apply(stamp, ticket, result),
+        Err(_) => Err(undecodable(stamp, ticket)),
+    }
 }
 
 /// As `response_bytes`, for a failed reply whose HTTP `status` is known. A body
@@ -49,15 +90,34 @@ pub fn response_bytes(stamp: &mut Stamp, bytes: &[u8]) -> Result<(), Error> {
 /// off `status` where that names a cause on its own (`429` is `RateLimited`);
 /// otherwise it is still a `Decode` error.
 pub fn response_failure(stamp: &mut Stamp, status: u16, bytes: &[u8]) -> Result<(), Error> {
-    match response_bytes(stamp, bytes) {
+    let ticket = stamp.oldest_ticket();
+    response_failure_for(stamp, ticket, status, bytes)
+}
+
+/// As [`response_failure`], for the reply to `ticket`. A body that doesn't decode is not
+/// a protocol reply: the ticket settles as unknown, whatever `status` names.
+pub fn response_failure_for(
+    stamp: &mut Stamp,
+    ticket: Option<Ticket>,
+    status: u16,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    match response_bytes_for(stamp, ticket, bytes) {
         Err(Error::Decode) => Err(subbit_l2_dto::dialect::vanilla::error_from_status(status)
             .map_or(Error::Decode, Error::Protocol)),
         other => other,
     }
 }
 
-fn apply(stamp: &mut Stamp, result: Response) -> Result<(), Error> {
-    Ok(stamp.apply_reply(result)?)
+fn apply(stamp: &mut Stamp, ticket: Option<Ticket>, result: Response) -> Result<(), Error> {
+    Ok(stamp.apply_reply_for(ticket, result)?)
+}
+
+fn undecodable(stamp: &mut Stamp, ticket: Option<Ticket>) -> Error {
+    if let Some(ticket) = ticket {
+        stamp.settle_unknown(ticket);
+    }
+    Error::Decode
 }
 
 impl From<ReplyError> for Error {

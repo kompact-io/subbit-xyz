@@ -180,10 +180,11 @@ mod tests {
     use super::*;
 
     fn spawner(cfg: Config) -> Spawner {
-        let personas = BTreeMap::from([
-            ("a".to_string(), Persona::default()),
-            ("b".to_string(), Persona::default()),
-        ]);
+        let persona = || Persona {
+            add_below: crate::consumer::Span(1, 1),
+            ..Persona::default()
+        };
+        let personas = BTreeMap::from([("a".to_string(), persona()), ("b".to_string(), persona())]);
         Spawner::new(
             &[1u8; 32],
             cfg,
@@ -196,7 +197,6 @@ mod tests {
             Terms {
                 provider: subbit_core::Hash28::from([0u8; 28]),
                 close_period: subbit_core::Duration::from_secs(60),
-                open_patience_rounds: 5,
             },
         )
         .unwrap()
@@ -276,7 +276,6 @@ mod tests {
             Terms {
                 provider: subbit_core::Hash28::from([0u8; 28]),
                 close_period: subbit_core::Duration::from_secs(60),
-                open_patience_rounds: 5,
             },
         );
         assert!(err.is_err());

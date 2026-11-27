@@ -1,5 +1,5 @@
 use std::cmp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cardano_sdk::{
     Address, ChangeStrategy, Hash, Input, IsTransactionBodyState, Output, PlutusData, SlotBound,
@@ -66,6 +66,23 @@ pub struct BuildConfig {
     pub shrink_factor: u8,
     /// How many times `build` will shrink-and-retry (via `backoff`)
     pub retries: u8,
+    /// How many fuel utxos the paying wallet should keep. Each tx in flight locks the
+    /// fuel it spends until it lands, so a wallet with one utxo can have one tx in flight
+    /// at a time. While the fuel a build leaves behind (plus its change) is under this,
+    /// the change is split into several outputs, each big enough to fuel a later build
+    /// and be its collateral. 1 (the default) never splits: a wallet that already holds
+    /// many utxos (a console user's) has no use for it; a service paying all its own
+    /// fees from one float (`subbit-claim`) does.
+    ///
+    /// Counted against the fuel passed to `build`, which leaves out what is in flight,
+    /// so while txs are in flight the wallet can end up a few utxos over.
+    #[cfg_attr(feature = "serde", serde(default = "one"))]
+    pub fuel_utxos: usize,
+}
+
+#[cfg(feature = "serde")]
+fn one() -> usize {
+    1
 }
 
 /// Cardano's protocol-wide `maxTxSize` -- unchanged since Alonzo,
@@ -101,6 +118,7 @@ impl Default for BuildConfig {
             fee_buffer: FEE_BUFFER,
             shrink_factor: 244,
             retries: 10,
+            fuel_utxos: 1,
         }
     }
 }
@@ -119,6 +137,38 @@ impl BuildConfig {
         required.with_lovelace(required.lovelace() + self.fee_buffer + MIN_CHANGE);
         let target = fuel::saturating_sub_value(&required, spent);
         Ok(fuel::select(&usable, &target)?)
+    }
+
+    /// The change, split so the wallet keeps `fuel_utxos` utxos: lovelace for each extra
+    /// change output (the last change output is the builder's own, and takes the rest).
+    /// Empty when the wallet already has enough, or the surplus can't fund another piece
+    /// of at least a fuel's worth (`min_collateral_value`, and a fee and change on top).
+    fn split_change(
+        &self,
+        fuel: &Utxos,
+        fuel_inputs: &[Input],
+        spent: &Value<u64>,
+        produced: &Value<u64>,
+    ) -> Vec<Lovelace> {
+        let left = fuel.len().saturating_sub(fuel_inputs.len());
+        let wanted = self.fuel_utxos.saturating_sub(left);
+        if wanted <= 1 {
+            return Vec::new();
+        }
+        let selected: Lovelace = fuel_inputs
+            .iter()
+            .filter_map(|input| fuel.get(input))
+            .map(|output| output.value().lovelace())
+            .sum();
+        // What the change will hold beyond the fee reserve, before the fee.
+        let surplus = (selected + spent.lovelace())
+            .saturating_sub(produced.lovelace() + self.fee_buffer + MIN_CHANGE);
+        let piece = self.min_collateral_value.max(self.fee_buffer + MIN_CHANGE);
+        let parts = wanted.min((surplus / piece) as usize);
+        if parts <= 1 {
+            return Vec::new();
+        }
+        vec![surplus / parts as u64; parts - 1]
     }
 
     /// One plain utxo of at least `min_collateral_value` -- `[]` when
@@ -149,6 +199,12 @@ pub struct Settings {
     build_config: BuildConfig,
     reference_utxo: Option<(Input, Output)>,
     change_address: Option<Address<kind::Any>>,
+    /// Where a tx's net channel proceeds go: what its channel inputs held beyond what its
+    /// channel outputs keep (a `Sub`'s gain, a `Settle`'s payout). Unset, they come back
+    /// as change. Set, the change address keeps only the fee change, so a service paying
+    /// its own fees (`subbit-claim`) holds on to its fuel while the proceeds go elsewhere.
+    #[cfg_attr(feature = "serde", serde(default))]
+    payout_address: Option<Address<kind::Any>>,
 }
 
 impl Settings {
@@ -158,6 +214,7 @@ impl Settings {
             build_config,
             reference_utxo: None,
             change_address: None,
+            payout_address: None,
         }
     }
 
@@ -204,6 +261,14 @@ impl Settings {
     pub fn clear_change_address(&mut self) {
         self.change_address = None;
     }
+
+    pub fn set_payout_address(&mut self, payout_address: Address<kind::Any>) {
+        self.payout_address = Some(payout_address);
+    }
+
+    pub fn payout_address(&self) -> Option<&Address<kind::Any>> {
+        self.payout_address.as_ref()
+    }
 }
 
 impl Default for Settings {
@@ -220,6 +285,15 @@ impl Default for Settings {
 pub enum Ref {
     ById(String),
     ByInput(Input),
+}
+
+/// What `Queue::forget_spent` did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Forgotten {
+    /// Channel utxos taken out of the view.
+    pub channels: usize,
+    /// Wants pinned to those utxos (`Ref::ByInput`), dropped with them.
+    pub dropped: BTreeMap<Ref, Want>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -384,6 +458,25 @@ impl Queue {
         !self.batch.is_empty()
     }
 
+    /// Keytags of every channel with work still in the queue: staged, picked, or in a
+    /// submitted tx not yet finalized. Every failed submit puts its picks back, so a step
+    /// leaves this set only by landing (`finalize`) or by being dropped as stale. A
+    /// by-input want whose channel is no longer tracked has no keytag and is left out.
+    pub fn pending_keytags(&self) -> BTreeSet<String> {
+        let batches = [&self.batch, &self.picked.batch]
+            .into_iter()
+            .chain(self.in_flight.values());
+        let mut keytags = BTreeSet::new();
+        for batch in batches {
+            keytags.extend(batch.opens.keys().cloned());
+            keytags.extend(batch.wants.keys().filter_map(|r| match r {
+                Ref::ById(keytag) => Some(keytag.clone()),
+                Ref::ByInput(input) => self.channels.get(input).map(Channel::keytag),
+            }));
+        }
+        keytags
+    }
+
     /// Pairs `want` to this exact utxo -- see `Ref::ByInput`'s own doc.
     pub fn propose(&mut self, input: Input, want: Want) -> Result<(), Error> {
         self.propose_ref(Ref::ByInput(input), want)
@@ -440,6 +533,37 @@ impl Queue {
     /// Removes the want queued under exactly `r`.
     pub fn drop_want(&mut self, r: &Ref) -> Option<Want> {
         self.batch.wants.remove(r)
+    }
+
+    /// `inputs` were spent by a tx other than the one this queue built to spend them (a
+    /// concurrent `Sub`, say). A spent utxo is gone whoever spent it, so it leaves the
+    /// view now rather than at the next refresh. What that means for a want depends on how
+    /// it was staged:
+    ///
+    /// - `Ref::ByInput` is pinned to that exact utxo, so it goes too, and is returned.
+    /// - `Ref::ById` is about the channel, not the utxo, and the channel lives on in the
+    ///   spender's output. It stays staged, resolving to nothing (so `pick` skips it)
+    ///   until a refresh shows that successor, and is then built against it. Whether it
+    ///   still applies to the channel's new state is `evict_invalid`'s call, as for any
+    ///   want after a refresh.
+    ///
+    /// Inputs that are not channels (the wallet's fuel) are ignored.
+    pub fn forget_spent(&mut self, inputs: &BTreeSet<Input>) -> Forgotten {
+        let channels = inputs
+            .iter()
+            .filter(|input| {
+                self.utxos.remove(*input);
+                self.channels.remove(*input).is_some()
+            })
+            .count();
+        let dropped = inputs
+            .iter()
+            .filter_map(|input| {
+                let r = Ref::ByInput(input.clone());
+                self.batch.wants.remove(&r).map(|want| (r, want))
+            })
+            .collect();
+        Forgotten { channels, dropped }
     }
 
     pub fn drop_all_intents(&mut self) {
@@ -685,7 +809,7 @@ impl Queue {
             return Err(BuildError::MissingReference);
         }
 
-        let outputs = self.tx_outputs();
+        let mut outputs = self.tx_outputs();
         let spent = self.picked.spent(&self.utxos);
         let produced = outputs.iter().fold(Value::new(0), |mut acc, output| {
             acc.add(output.value());
@@ -707,6 +831,13 @@ impl Queue {
         let build_config = self.settings.build_config();
         let fuel_inputs = build_config.select_fuel(fuel, &spent, &produced)?;
         let collaterals = build_config.select_collateral(!self.picked.wills.is_empty(), fuel)?;
+        // Paid out of the surplus fuel selection already covers, so it needs no more fuel.
+        outputs.extend(
+            build_config
+                .split_change(fuel, &fuel_inputs, &spent, &produced)
+                .into_iter()
+                .map(|lovelace| Output::new(change_address.clone(), Value::new(lovelace))),
+        );
 
         let inputs: Vec<_> = self
             .tx_inputs()
@@ -924,7 +1055,24 @@ impl Queue {
             )
             .with_datum(to_plutus_data(open.channel().datum()))
         });
-        cont.chain(opens).collect()
+        let mut outputs: Vec<Output> = cont.chain(opens).collect();
+        if let Some(payout) = self.payout(&outputs) {
+            outputs.push(payout);
+        }
+        outputs
+    }
+
+    /// The payout output: when a payout address is set and the picked steps release at
+    /// least `MIN_ADA_BUFFER` net of what their channel outputs keep. Less than that, or a
+    /// batch that locks funds (an `Open`, an `Add`), leaves it all to the change.
+    fn payout(&self, channel_outputs: &[Output]) -> Option<Output> {
+        let address = self.settings.payout_address()?;
+        let mut proceeds = self.picked.spent(&self.utxos);
+        for output in channel_outputs {
+            proceeds.checked_sub(output.value()).ok()?;
+        }
+        (proceeds.lovelace() >= validator::MIN_ADA_BUFFER)
+            .then(|| Output::new(address.clone(), proceeds))
     }
 
     fn tx_inputs(&self) -> Vec<(Input, PlutusData<'static>)> {
@@ -1357,6 +1505,38 @@ mod tests {
     }
 
     #[test]
+    fn a_step_stays_pending_until_it_is_finalized() {
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue.settings_mut().set_change_address(change_address());
+        let open = Open::new(
+            Channel::new(
+                constants(1),
+                Variables::new(5_000_000, Stage::Opened { subbed: 0 }),
+            ),
+            None,
+        );
+        let keytag = open.channel().keytag();
+        queue.add_open(open);
+        // Staged.
+        assert!(queue.pending_keytags().contains(&keytag));
+        // In flight.
+        let built = queue
+            .pick_and_build(Bounds::default(), &fuel())
+            .expect("a single Open should build");
+        assert!(!queue.has_staged());
+        assert!(queue.pending_keytags().contains(&keytag));
+        // Rolled back: staged again.
+        assert!(queue.rollback(built.id()));
+        assert!(queue.pending_keytags().contains(&keytag));
+        // Landed: gone.
+        let built = queue
+            .pick_and_build(Bounds::default(), &fuel())
+            .expect("a single Open should build");
+        assert!(queue.finalize(built.id()));
+        assert!(queue.pending_keytags().is_empty());
+    }
+
+    #[test]
     fn rollback_restages_a_built_batchs_own_opens() {
         let mut queue = Queue::new(network_parameters(), BuildConfig::default());
         queue.settings_mut().set_change_address(change_address());
@@ -1749,6 +1929,177 @@ mod tests {
             measured_delta <= upper_bound,
             "measured={measured_delta} must not exceed upper_bound={upper_bound}"
         );
+    }
+
+    /// A utxo spent by someone else leaves the view. A want pinned to it goes with it; a
+    /// want staged against its channel is held, unpickable, until the channel's next utxo
+    /// shows up, and is then picked against that one.
+    #[test]
+    fn a_spent_utxo_drops_pinned_wants_and_holds_channel_wants() {
+        let validator_address: Address<kind::Any> =
+            validator::address(network_parameters().network_id, None).into();
+        let (pinned, held) = (opened_channel(1), opened_channel(2));
+        let pinned_input = Input::new(Hash::<32>::from([1u8; 32]), 0);
+        let held_input = Input::new(Hash::<32>::from([2u8; 32]), 0);
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue
+            .add_utxos(BTreeMap::from([
+                (
+                    pinned_input.clone(),
+                    channel_output(&validator_address, &pinned),
+                ),
+                (
+                    held_input.clone(),
+                    channel_output(&validator_address, &held),
+                ),
+            ]))
+            .unwrap();
+        queue.propose(pinned_input.clone(), Want::Close).unwrap();
+        queue.propose_by_id(held.keytag(), Want::Close).unwrap();
+        let fuel_input = Input::new(Hash::<32>::from([4u8; 32]), 0);
+
+        let forgotten = queue.forget_spent(&BTreeSet::from([
+            pinned_input.clone(),
+            held_input.clone(),
+            fuel_input,
+        ]));
+
+        assert_eq!(forgotten.channels, 2);
+        assert_eq!(
+            forgotten.dropped,
+            BTreeMap::from([(Ref::ByInput(pinned_input), Want::Close)])
+        );
+        assert!(queue.pending_keytags().contains(&held.keytag()));
+        assert_eq!(
+            queue.pick(Bounds::default()).unwrap_err().to_string(),
+            BuildError::Empty.to_string(),
+            "nothing to pick until the channel's next utxo is known"
+        );
+
+        let successor = Input::new(Hash::<32>::from([3u8; 32]), 0);
+        queue
+            .replace_utxos(BTreeMap::from([(
+                successor.clone(),
+                channel_output(&validator_address, &held),
+            )]))
+            .unwrap();
+        queue
+            .pick(Bounds {
+                lower: None,
+                upper: Some(Instant::from_millis(1)),
+            })
+            .unwrap();
+        assert!(queue.picked_wills().contains_key(&successor));
+    }
+
+    /// A wallet down to one fuel utxo gets its change back split, so it can have several
+    /// txs in flight; one that already holds enough utxos does not.
+    #[test]
+    fn change_is_split_until_the_wallet_holds_its_fuel_utxos() {
+        let config = BuildConfig {
+            fuel_utxos: 4,
+            ..BuildConfig::default()
+        };
+        let address = change_address();
+        let one_utxo: Utxos = BTreeMap::from([(
+            Input::new(Hash::<32>::from([4u8; 32]), 0),
+            Output::new(address.clone(), Value::new(100_000_000)),
+        )]);
+        let selected: Vec<Input> = one_utxo.keys().cloned().collect();
+        let nothing = Value::new(0);
+        let pieces = config.split_change(&one_utxo, &selected, &nothing, &nothing);
+        assert_eq!(
+            pieces.len(),
+            3,
+            "three extra outputs, plus the change: four"
+        );
+        assert!(pieces.iter().all(|p| *p >= config.min_collateral_value));
+
+        let many: Utxos = (0..4u64)
+            .map(|n| {
+                (
+                    Input::new(Hash::<32>::from([5u8; 32]), n),
+                    Output::new(address.clone(), Value::new(100_000_000)),
+                )
+            })
+            .collect();
+        let selected = vec![many.keys().next().unwrap().clone()];
+        assert!(
+            config
+                .split_change(&many, &selected, &nothing, &nothing)
+                .is_empty()
+        );
+
+        // Too little surplus for even one more fuel-sized piece: no split.
+        let small: Utxos = BTreeMap::from([(
+            Input::new(Hash::<32>::from([6u8; 32]), 0),
+            Output::new(address, Value::new(6_000_000)),
+        )]);
+        let selected: Vec<Input> = small.keys().cloned().collect();
+        assert!(
+            config
+                .split_change(&small, &selected, &nothing, &nothing)
+                .is_empty()
+        );
+        assert!(
+            BuildConfig::default()
+                .split_change(
+                    &one_utxo,
+                    &one_utxo.keys().cloned().collect::<Vec<_>>(),
+                    &nothing,
+                    &nothing
+                )
+                .is_empty(),
+            "the default never splits"
+        );
+    }
+
+    /// What the channel inputs release goes to the payout address, not the change; a
+    /// step that locks funds instead (an `Add`) pays nothing out.
+    #[test]
+    fn released_funds_go_to_the_payout_address() {
+        let payout: Address<kind::Any> = cardano_sdk::Address::new(
+            network_parameters().network_id,
+            Credential::from_key(Hash::<28>::from([7u8; 28])),
+        )
+        .into();
+        let mut base = Queue::new(network_parameters(), BuildConfig::default());
+        base.settings_mut().set_change_address(change_address());
+        base.settings_mut().set_payout_address(payout.clone());
+        base.settings_mut()
+            .set_reference_utxo(
+                Input::new(Hash::<32>::from([99u8; 32]), 0),
+                Output::new(change_address(), Value::new(5_000_000))
+                    .with_plutus_script(crate::VALIDATOR.script.clone()),
+            )
+            .unwrap();
+        let validator_address: Address<kind::Any> =
+            validator::address(network_parameters().network_id, None).into();
+        let input = Input::new(Hash::<32>::from([1u8; 32]), 0);
+        let paid_out = |channel: Channel, want: Want| -> Vec<u64> {
+            let mut queue = base.clone();
+            let output = Output::new(validator_address.clone(), channel.buffered_value())
+                .with_datum(to_plutus_data(channel.datum()));
+            queue
+                .add_utxos(BTreeMap::from([(input.clone(), output)]))
+                .unwrap();
+            queue.propose(input.clone(), want).unwrap();
+            queue.pick(Bounds::default()).unwrap();
+            queue
+                .build(&fuel())
+                .unwrap()
+                .outputs()
+                .filter(|o| *o.address() == payout)
+                .map(|o| o.value().lovelace())
+                .collect()
+        };
+
+        let settled = Channel::new(constants(1), Variables::new(5_000_000, Stage::Settled));
+        assert_eq!(
+            paid_out(settled.clone(), Want::End),
+            vec![settled.buffered_value().lovelace()]
+        );
+        assert!(paid_out(opened_channel(1), Want::Add { amount: 1_000_000 }).is_empty());
     }
 
     /// Fuel covers `fee_buffer` *and* a change output's min-UTxO: a utxo that covers

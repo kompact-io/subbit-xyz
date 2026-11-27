@@ -211,6 +211,17 @@ impl Metrics {
         self.refunded.add(amount);
     }
 
+    /// Test-only: `(ious, iou_funds, spent, refunded)`.
+    #[cfg(test)]
+    pub(crate) fn funds_for_test(&self) -> (u64, u64, u64, u64) {
+        (
+            self.ious.get(),
+            self.iou_funds.get(),
+            self.spent.get(),
+            self.refunded.get(),
+        )
+    }
+
     pub fn index_applied(&self) {
         self.index_batches.inc();
         self.index_applied.beat();

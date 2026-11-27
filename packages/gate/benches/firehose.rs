@@ -33,6 +33,20 @@
 //! `packages/canary`'s `spend_round_concurrently` already uses, just
 //! without any L1/channel-lifecycle machinery riding along with it.
 //!
+//! Environment knobs (all optional):
+//! - `FIREHOSE_GATE_TASKSET=0-3`: spawn the gate as `taskset -c 0-3 subbit-gate`;
+//!   run the bench itself under `taskset -c 4-11` to keep client and server cores disjoint.
+//! - `FIREHOSE_IOU_EVERY=N`: every Nth request of each stamper carries a fresh,
+//!   strictly-increasing `Iou` (ed25519 verify on the gate); 16 ~= 6% IOU traffic.
+//!   Default 0: only the priming spend carries one.
+//! - `FIREHOSE_ALWAYS_BY_ID=1`, `FIREHOSE_GATE_LOG=1`: see below / support/mod.rs.
+//! - Don't sweep `TOKIO_WORKER_THREADS` through this bench's env: tokio's own
+//!   builder reads it too, so it also caps the client's workers. Pin the gate with
+//!   `FIREHOSE_GATE_TASKSET` instead (tokio defaults to one worker per allowed core).
+//!
+//! Each level also prints the gate process's cpu% (utime+stime), the user/sys split and
+//! thread count, read from /proc over the measured window.
+//!
 //! Run with: `cargo bench --bench firehose -p subbit-gate`
 //! Override the concurrency sweep: `cargo bench --bench firehose -p subbit-gate -- 1 50 500 2000`
 
@@ -125,6 +139,9 @@ struct Stamper {
     /// Cumulative amount claimed so far -- only used by `by_id_header`
     /// (`FIREHOSE_ALWAYS_BY_ID=1`, see `Stamp::always_by_id`'s doc).
     spent: u64,
+    /// `FIREHOSE_IOU_EVERY`: request counter and period for IOU-carrying requests.
+    n: u64,
+    iou_every: u64,
 }
 
 fn build_stamper(i: usize) -> Stamper {
@@ -137,6 +154,11 @@ fn build_stamper(i: usize) -> Stamper {
         tag: Tag::from(format!("fh-{i}").into_bytes()),
         mac: None,
         spent: 0,
+        n: 0,
+        iou_every: std::env::var("FIREHOSE_IOU_EVERY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
     }
 }
 
@@ -147,7 +169,17 @@ impl Stamper {
 
     /// The cached `Mac` if one's been issued yet, a fresh signed `Pop`
     /// otherwise -- same choice `subbit_stamp::Stamp::auth` makes.
-    fn liveness_header(&self) -> http::HeaderValue {
+    fn liveness_header(&mut self) -> http::HeaderValue {
+        self.n += 1;
+        let commit =
+            if self.iou_every > 0 && self.n.is_multiple_of(self.iou_every) && self.mac.is_some() {
+                self.spent += 1;
+                let tbs = TagTbs::new(self.tag.clone(), PRIME_COMMIT + self.spent).to_vec();
+                let sig = Signature::from(cryptoxide::ed25519::signature(&tbs, &self.sk));
+                Some(Commit::Iou(Iou::new(PRIME_COMMIT + self.spent, sig)))
+            } else {
+                None
+            };
         let auth = match &self.mac {
             Some(mac) => PopMacTtl::Mac(mac.clone()),
             None => {
@@ -160,7 +192,7 @@ impl Stamper {
                 PopMacTtl::Pop(PopTtl { body, sig })
             }
         };
-        let payload = Request::ByPopMac { auth, commit: None };
+        let payload = Request::ByPopMac { auth, commit };
         http::HeaderValue::from_str(&subbit_core::base64::to_base64(&payload)).unwrap()
     }
 
@@ -226,8 +258,10 @@ async fn seed_and_prime(
     stampers: &[Stamper],
     always_by_id: bool,
 ) {
-    let backings: BTreeMap<Keytag, Option<Backing>> =
-        stampers.iter().map(|i| (i.keytag(), None)).collect();
+    let backings: BTreeMap<Keytag, Option<Backing>> = stampers
+        .iter()
+        .map(|i| (i.keytag(), Some(Backing::new(u64::MAX, 0))))
+        .collect();
     let body = minicbor::to_vec(&backings).unwrap();
     client
         .post(format!("{base_url}/v1/a/backings"))
@@ -267,6 +301,17 @@ async fn seed_and_prime(
     }
 }
 
+/// (utime, stime, threads) of `pid`, utime/stime in clock ticks (USER_HZ = 100).
+fn proc_cpu(pid: u32) -> (u64, u64, u64) {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // Fields after the `(comm)`; comm may contain spaces.
+    let rest = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let get = |i: usize| f.get(i).and_then(|v| v.parse().ok()).unwrap_or(0u64);
+    // After comm: state=0 ... utime=11 stime=12 ... num_threads=17.
+    (get(11), get(12), get(17))
+}
+
 async fn run_level(n: usize, always_by_id: bool) {
     let server = Server::spawn(gate_config()).await;
     let client = reqwest::Client::new();
@@ -277,6 +322,8 @@ async fn run_level(n: usize, always_by_id: bool) {
 
     let total_ops = Arc::new(AtomicU64::new(0));
     let latencies: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+    let pid = server.pid();
+    let before = proc_cpu(pid);
     let deadline = Instant::now() + RUN_DURATION;
 
     let mut tasks = Vec::with_capacity(n);
@@ -311,6 +358,7 @@ async fn run_level(n: usize, always_by_id: bool) {
         let _ = t.await;
     }
 
+    let after = proc_cpu(pid);
     let ops = total_ops.load(Ordering::Relaxed);
     let rate = ops as f64 / RUN_DURATION.as_secs_f64();
     let mut all = latencies.lock().unwrap();
@@ -326,5 +374,15 @@ async fn run_level(n: usize, always_by_id: bool) {
         pct(0.50),
         pct(0.90),
         pct(0.99),
+    );
+    let (ut, st, threads) = (after.0 - before.0, after.1 - before.1, after.2);
+    let tck = 100.0; // USER_HZ
+    let wall = RUN_DURATION.as_secs_f64();
+    println!(
+        "firehose:   gate cpu={:.0}% user={:.0}% sys={:.0}% threads={threads} spends/gate-core={:.0}",
+        (ut + st) as f64 / tck / wall * 100.0,
+        ut as f64 / tck / wall * 100.0,
+        st as f64 / tck / wall * 100.0,
+        rate / ((ut + st) as f64 / tck / wall),
     );
 }

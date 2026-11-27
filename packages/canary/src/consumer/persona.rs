@@ -16,15 +16,25 @@ pub struct Persona {
     pub deposit: Span<u64>,
     /// Probability of x402 over vanilla.
     pub x402: f64,
-    /// How many `Add`s, and each one's size as a fraction of the deposit.
+    /// The `Add` budget: at most this many `Add`s, each one's size a fraction of the
+    /// deposit. An `Add` fires only when needed (see `add_below`); once the budget is spent
+    /// and the balance runs low the consumer closes.
     pub adds: Span<u32>,
     pub add_frac: Span<f64>,
+    /// Lovelace. The consumer wants its next `Add` once its effective balance (paid in
+    /// less spent on L2) is at or below this, and closes there once the budget is gone.
+    /// Required: work it out per persona as about four `Sub`s' worth at its spend rate
+    /// (see docs/design/canary.md, "Add threshold").
+    pub add_below: Span<u64>,
     pub behaviour: Spec,
     /// Catalog routes the behaviour draws from per spend.
     pub levels: Vec<char>,
     /// The L2 loop stops once it has spent this fraction of the deposit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cutoff_frac: Option<Span<f64>>,
+    /// The stamp's `max_in_flight`: how many spends one consumer keeps in flight. `[1, 1]`
+    /// is one at a time (by-id mode); above 1 the stamp runs in standard mode.
+    pub pipeline: Span<usize>,
 }
 
 impl Default for Persona {
@@ -34,9 +44,11 @@ impl Default for Persona {
             x402: 0.5,
             adds: Span(0, 0),
             add_frac: Span(0.1, 0.1),
+            add_below: Span(0, 0),
             behaviour: Spec::default(),
             levels: vec!['i'],
             cutoff_frac: None,
+            pipeline: Span(1, 1),
         }
     }
 }
@@ -46,8 +58,11 @@ pub struct Plan {
     pub dialect: Dialect,
     pub deposit: u64,
     pub add_amounts: Vec<u64>,
+    pub add_below: u64,
     pub behaviour: Box<dyn Behaviour>,
     pub amount_cutoff: Option<u64>,
+    /// The stamp's `max_in_flight`.
+    pub window: usize,
 }
 
 impl Persona {
@@ -55,6 +70,11 @@ impl Persona {
         anyhow::ensure!(
             (0.0..=1.0).contains(&self.x402),
             "persona {name:?}: x402 must be a probability"
+        );
+        anyhow::ensure!(
+            self.add_below.0 > 0 && self.add_below.0 <= self.add_below.1,
+            "persona {name:?}: add_below must be [lo, hi] lovelace with 0 < lo <= hi (about \
+             four Subs' worth at the persona's spend rate)"
         );
         anyhow::ensure!(!self.levels.is_empty(), "persona {name:?}: levels is empty");
         for level in &self.levels {
@@ -64,6 +84,10 @@ impl Persona {
                 crate::catalog::LEVELS
             );
         }
+        anyhow::ensure!(
+            self.pipeline.0 >= 1 && self.pipeline.0 <= self.pipeline.1,
+            "persona {name:?}: pipeline must be [lo, hi] with 1 <= lo <= hi"
+        );
         Ok(())
     }
 
@@ -86,8 +110,10 @@ impl Persona {
             dialect,
             deposit,
             add_amounts,
+            add_below: self.add_below.sample(rng),
             behaviour: self.behaviour.build(self.levels.clone(), behaviour_rng),
             amount_cutoff,
+            window: self.pipeline.sample(rng),
         }
     }
 }
@@ -115,13 +141,45 @@ mod tests {
 
     #[test]
     fn a_bad_level_or_probability_is_rejected() {
-        let mut p = Persona::default();
+        let mut p = Persona {
+            add_below: Span(1, 2),
+            ..Persona::default()
+        };
         assert!(p.validate("p").is_ok());
+        p.add_below = Span(0, 2);
+        assert!(p.validate("p").is_err());
+        p.add_below = Span(1, 2);
         p.levels = vec!['z'];
         assert!(p.validate("p").is_err());
         p.levels = vec!['i'];
         p.x402 = 1.5;
         assert!(p.validate("p").is_err());
+    }
+
+    #[test]
+    fn pipeline_defaults_to_one_and_parses_as_a_span() {
+        let one: Persona = toml::from_str("deposit = [1, 2]").unwrap();
+        assert_eq!(one.pipeline, Span(1, 1));
+        let wide: Persona = toml::from_str("pipeline = [4, 8]").unwrap();
+        assert_eq!(wide.pipeline, Span(4, 8));
+        let mut rng = StdRng::seed_from_u64(5);
+        for i in 0..50 {
+            let w = wide.sample(&mut rng, StdRng::seed_from_u64(i)).window;
+            assert!((4..=8).contains(&w));
+        }
+        assert_eq!(one.sample(&mut rng, StdRng::seed_from_u64(0)).window, 1);
+    }
+
+    #[test]
+    fn a_bad_pipeline_is_rejected() {
+        for bad in [Span(0, 1), Span(5, 2)] {
+            let p = Persona {
+                pipeline: bad,
+                add_below: Span(1, 1),
+                ..Persona::default()
+            };
+            assert!(p.validate("p").is_err());
+        }
     }
 
     #[test]

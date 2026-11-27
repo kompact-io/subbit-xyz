@@ -18,7 +18,7 @@ use crate::catalog::MissPolicy;
 use crate::dialect::x402::{
     self, PAYMENT_REQUIRED_HEADER, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, TermsPolicy,
 };
-use crate::reqwest::{ChargeOutcome, charge_outcome};
+use crate::reqwest::{ChargeOutcome, Shared, charge_outcome};
 
 /// `reqwest_middleware::Middleware` that injects a request envelope
 /// (via `dialect::x402::request`, costed by `stamp`'s own catalog,
@@ -31,7 +31,7 @@ use crate::reqwest::{ChargeOutcome, charge_outcome};
 /// `PAYMENT-REQUIRED` challenge is what teaches `accepted` for the
 /// caller's own retry.
 pub struct Stamp<P, T> {
-    stamp: Mutex<crate::Stamp>,
+    shared: Shared,
     accepted: Mutex<Option<SubbitAccept>>,
     policy: P,
     terms: T,
@@ -40,7 +40,7 @@ pub struct Stamp<P, T> {
 impl<P: MissPolicy, T: TermsPolicy> Stamp<P, T> {
     pub fn new(stamp: crate::Stamp, policy: P, terms: T) -> Self {
         Self {
-            stamp: Mutex::new(stamp),
+            shared: Shared::new(stamp),
             accepted: Mutex::new(None),
             policy,
             terms,
@@ -48,11 +48,11 @@ impl<P: MissPolicy, T: TermsPolicy> Stamp<P, T> {
     }
 
     pub fn cache(&self) -> Cache {
-        self.stamp.lock().unwrap().cache().clone()
+        self.shared.lock().cache().clone()
     }
 
     pub fn into_stamp(self) -> crate::Stamp {
-        self.stamp.into_inner().unwrap()
+        self.shared.into_stamp()
     }
 }
 
@@ -65,13 +65,19 @@ impl<P: MissPolicy + 'static, T: TermsPolicy + 'static> Middleware for Stamp<P, 
         next: Next<'_>,
     ) -> MwResult<Response> {
         // --- inject on request, only once terms are known ---
+        // Requests that start before terms are known each go out bare, and each gets its
+        // own challenge: bare means no ticket and no charge, so nothing is shared between
+        // them but `accepted` (see the reply below).
         let accepted = self.accepted.lock().unwrap().clone();
+        // Owns the ticket of a paid request: any early return, or this future being
+        // dropped, settles it as unknown.
+        let mut pending = None;
         if let Some(accepted) = accepted {
             // See `reqwest::vanilla::Stamp::handle`'s own doc comment
             // on why a rejected miss here is a caller-visible error,
             // not a panic.
             let charge = {
-                let mut stamp = self.stamp.lock().unwrap();
+                let mut stamp = self.shared.lock();
                 stamp
                     .resolve_charge(req.url().path(), &self.policy)
                     .map_err(|e| MwError::Middleware(e.into()))?
@@ -82,10 +88,12 @@ impl<P: MissPolicy + 'static, T: TermsPolicy + 'static> Middleware for Stamp<P, 
                 ChargeOutcome::Unpriced => return next.run(req, extensions).await,
                 ChargeOutcome::Priced(cost) => cost,
             };
-            let envelope = {
-                let mut stamp = self.stamp.lock().unwrap();
-                x402::request(&mut stamp, cost, accepted)
-            };
+            // May wait for an outstanding request.
+            let (p, envelope) = self
+                .shared
+                .issue(|stamp| x402::try_request(stamp, cost, accepted.clone()))
+                .await;
+            pending = Some(p);
             let value =
                 HeaderValue::from_str(&envelope).map_err(|e| MwError::Middleware(e.into()))?;
             req.headers_mut().insert(PAYMENT_SIGNATURE_HEADER, value);
@@ -106,18 +114,24 @@ impl<P: MissPolicy + 'static, T: TermsPolicy + 'static> Middleware for Stamp<P, 
             .bytes()
             .await
             .map_err(|e| MwError::Middleware(e.into()))?;
-        {
-            let mut stamp = self.stamp.lock().unwrap();
+        // Lock order is always stamp, then accepted; the request side never holds both.
+        let apply = |stamp: &mut crate::Stamp, ticket| {
             let mut accepted = self.accepted.lock().unwrap();
-            if let Err(e) = x402::response(
-                &mut stamp,
+            x402::response_for(
+                stamp,
+                ticket,
                 &mut accepted,
                 &self.terms,
                 settlement.as_deref(),
                 required.as_deref(),
-            ) {
-                return Err(MwError::Middleware(e.into()));
-            }
+            )
+        };
+        let result = match pending {
+            Some(pending) => pending.finish(|stamp, ticket| apply(stamp, Some(ticket))),
+            None => apply(&mut self.shared.lock(), None),
+        };
+        if let Err(e) = result {
+            return Err(MwError::Middleware(e.into()));
         }
         let mut builder = http::Response::builder().status(status).url(url);
         *builder.headers_mut().expect("builder has no error yet") = headers;
