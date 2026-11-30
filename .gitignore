@@ -35,6 +35,7 @@ canary-*.toml
 canary-*-metrics.jsonl
 echo-proxy-config.toml
 .echo-stack-run/
+.canary-stack/
 subbit-console.json
 
 # sendit: a filled-in stack config and keys

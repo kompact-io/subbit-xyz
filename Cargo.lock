@@ -2477,12 +2477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-range-header"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3182,16 +3176,6 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
-
-[[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "minicbor"
@@ -5784,75 +5768,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "subbit-examples-sendit-server"
-version = "0.0.0"
-dependencies = [
- "axum 0.8.9",
- "clap",
- "http",
- "minicbor 2.3.0",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "subbit-core",
- "subbit-gate-client",
- "subbit-gate-dto",
- "subbit-l2-dto",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "subbit-examples-sendit-stack"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cardano-sdk",
- "clap",
- "floe-client",
- "floe-dto-http",
- "hex",
- "serde",
- "serde_json",
- "subbit-claim",
- "subbit-console",
- "subbit-core",
- "subbit-floe",
- "subbit-gate",
- "subbit-index",
- "subbit-l2-dto",
- "subbit-tx",
- "subbit-wallet",
- "tokio",
- "toml 1.1.5+spec-1.1.0",
-]
-
-[[package]]
-name = "subbit-examples-sendit-tests"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "cryptoxide 0.5.3",
- "http",
- "minicbor 2.3.0",
- "reqwest 0.13.5",
- "reqwest-middleware",
- "serde_json",
- "subbit-core",
- "subbit-gate",
- "subbit-index",
- "subbit-l2-dto",
- "subbit-stamp",
- "tempfile",
- "tokio",
- "toml 1.1.5+spec-1.1.0",
-]
-
-[[package]]
 name = "subbit-floe"
 version = "0.0.0"
 dependencies = [
@@ -6657,19 +6572,10 @@ checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
- "futures-core",
  "futures-util",
  "http",
  "http-body",
- "http-body-util",
- "http-range-header",
- "httpdate",
- "mime",
- "mime_guess",
- "percent-encoding",
  "pin-project-lite",
- "tokio",
- "tokio-util",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",

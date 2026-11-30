@@ -82,11 +82,13 @@ pub struct BufferConfig {
     pub max_buffer_interval: Duration,
 }
 
+/// Amounts are lovelace-scale (the asset's smallest unit), sized so the interval, not the
+/// amount, is what usually triggers a flush.
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
-            max_pending: 2_000,
-            max_buffer_interval: Duration::from_millis(50),
+            max_pending: 10_000_000, // 10 ADA
+            max_buffer_interval: Duration::from_secs(1),
         }
     }
 }
@@ -106,12 +108,14 @@ pub struct ExposureConfig {
     pub max_checkpoint_interval: Duration,
 }
 
+/// Lovelace-scale like [`BufferConfig`]'s: the interval, not the amount, is what usually
+/// triggers a checkpoint.
 impl Default for ExposureConfig {
     fn default() -> Self {
         Self {
-            max_cumulative_exposure: 500, // e.g. $5.00
-            single_write_threshold: 5,    // e.g. $0.05
-            max_checkpoint_interval: Duration::from_secs(30),
+            max_cumulative_exposure: 10_000_000, // 10 ADA
+            single_write_threshold: 1_000_000,   // 1 ADA
+            max_checkpoint_interval: Duration::from_secs(1),
         }
     }
 }

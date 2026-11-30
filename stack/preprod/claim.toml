@@ -1,0 +1,15 @@
+# subbit-claim, preprod. Secrets (`wallet_key`, `keyring`) come from the overlay; the
+# telemetry listener, the gate URL and the Floe endpoint come from the stack's env
+# (`SUBBIT_CLAIM_*`, see flake.nix).
+
+network = "Preprod"
+# The provider's main wallet: it hosts the validator's reference script and receives
+# what claim claims, beyond the fuel utxos claim keeps for itself.
+ref_script_host = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
+change_address = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
+poll_interval_secs = 5
+wait_interval_secs = 10
+# Lovelace: a Sub batch must claim at least `min_total`, each channel in it `min_single`.
+min_total = 10_000_000
+min_single = 700_000
+panic_settle_ms = 3_600_000

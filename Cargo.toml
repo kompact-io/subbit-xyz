@@ -30,9 +30,6 @@ members = [
   "examples/echo/proxy",
   "examples/echo/client",
   "examples/echo/tests",
-  "examples/sendit/server",
-  "examples/sendit/tests",
-  "examples/sendit/stack",
 
 ]
 resolver = "2"

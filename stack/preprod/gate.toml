@@ -1,0 +1,100 @@
+# subbit-gate, preprod. Secrets (`mac_key`) come from the overlay; the listen address,
+# the metrics listener, the index URL and the db path come from the stack's env
+# (`SUBBIT_GATE_*`, see flake.nix).
+
+finality_depth = 1
+
+[limiter]
+capacity = 30000
+
+[limiter.actions]
+iou = 6000
+reg = 10000
+auth = 3000
+
+# Flush and checkpoint on the 1 s timers; the amount thresholds (lovelace) are a backstop.
+[db.buffer]
+max_pending = 10_000_000
+max_buffer_interval = { secs = 1, nanos = 0 }
+
+[db.exposure]
+max_cumulative_exposure = 10_000_000
+single_write_threshold = 1_000_000
+max_checkpoint_interval = { secs = 1, nanos = 0 }
+
+[dialects]
+vanilla = true
+x402 = true
+
+[terms]
+network = "Preprod"
+# subbit_tx::VALIDATOR: the `subbit.subbit.spend` hash in packages/tx/plutus.json.
+script = "6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae1159094"
+asset = "Lovelace"
+# Hash of the provider key in the claim secrets overlay.
+provider = "fe135bc84bc47e6c1141c29da699d1023404b1b5aaa32f98ff84b0ca"
+close_period = 60_000                                                 # ms
+confirmation_depth = 3
+min_iou_amount = 0
+
+# Canary's demo catalog: one route per Roman numeral, costing 30_000 lovelace times its
+# value, under both the gate-side (`/roman/x`) and client-side (`/v1/spend/roman/x`) path.
+[terms.catalog]
+resources = [
+  [
+    "/roman/i",
+    { cost = { ByRequest = 30000 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/i",
+    { cost = { ByRequest = 30000 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/roman/v",
+    { cost = { ByRequest = 150000 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/v",
+    { cost = { ByRequest = 150000 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/roman/x",
+    { cost = { ByRequest = 300000 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/x",
+    { cost = { ByRequest = 300000 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/roman/l",
+    { cost = { ByRequest = 1500000 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/l",
+    { cost = { ByRequest = 1500000 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/roman/c",
+    { cost = { ByRequest = 3000000 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/c",
+    { cost = { ByRequest = 3000000 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/roman/d",
+    { cost = { ByRequest = 15000000 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/d",
+    { cost = { ByRequest = 15000000 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/roman/m",
+    { cost = { ByRequest = 30000000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+  [
+    "/v1/spend/roman/m",
+    { cost = { ByRequest = 30000000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
+  ],
+]

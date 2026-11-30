@@ -150,6 +150,95 @@
             };
           };
         };
+        # The providers against preprod. Each service loads its committed base config from
+        # `stack/preprod/`, its untracked secrets overlay from `_configs/stack/preprod/`,
+        # then the env below under its prefix. See stack/README.md.
+        process-compose."canary-stack" = let
+          floe = "https://grpc.floe.kompact.io";
+          state = ".canary-stack";
+          host = "127.0.0.1";
+          port = {
+            index = 7823;
+            index-telemetry = 9823;
+            gate = 7822;
+            gate-metrics = 9822;
+            claim-telemetry = 9824;
+          };
+          addr = p: "${host}:${toString p}";
+          service = {
+            bin,
+            name,
+            args,
+            secrets ? true,
+            prefix,
+            env,
+            probe,
+          }: {
+            command = lib.concatStringsSep " " ([
+                "${pkgs.util-linux}/bin/taskset -c 0-1 ${bin}"
+                "--config stack/preprod/${name}.toml"
+              ]
+              ++ lib.optional secrets "--secrets _configs/stack/preprod/${name}.secrets.toml"
+              ++ ["--env-prefix ${prefix} ${args}"]);
+            environment = {LOG_FORMAT = "json";} // lib.mapAttrs' (k: lib.nameValuePair "${prefix}${k}") env;
+            readiness_probe = {
+              http_get = {
+                inherit host;
+                port = probe;
+                path = "/health/ready";
+              };
+              period_seconds = 2;
+              timeout_seconds = 5;
+              # The index's first build walks the chain; give it a few minutes.
+              failure_threshold = 90;
+            };
+          };
+        in {
+          cli.preHook = "mkdir -p ${state}";
+          settings.processes = {
+            lineage-index = service {
+              bin = "${config.packages.subbit-index}/bin/lineage-index";
+              name = "index";
+              args = "run";
+              secrets = false;
+              prefix = "SUBBIT_INDEX_";
+              env = {
+                LISTEN = addr port.index;
+                TELEMETRY__LISTEN = addr port.index-telemetry;
+                CARDANO__ENDPOINT = floe;
+              };
+              probe = port.index-telemetry;
+            };
+            subbit-gate =
+              service {
+                bin = "${config.packages.subbit-gate}/bin/subbit-gate";
+                name = "gate";
+                args = "serve --listen ${addr port.gate}";
+                prefix = "SUBBIT_GATE_";
+                env = {
+                  METRICS__LISTEN = addr port.gate-metrics;
+                  INDEX__URL = "http://${addr port.index}";
+                  DB__DB_PATH = "${state}/gate.redb";
+                };
+                probe = port.gate;
+              }
+              // {depends_on.lineage-index.condition = "process_healthy";};
+            subbit-claim =
+              service {
+                bin = "${config.packages.subbit-claim}/bin/subbit-claim";
+                name = "claim";
+                args = "run";
+                prefix = "SUBBIT_CLAIM_";
+                env = {
+                  TELEMETRY__LISTEN = addr port.claim-telemetry;
+                  SERVER_ENDPOINT = "http://${addr port.gate}/v1/a/channels";
+                  FLOE__ENDPOINT = floe;
+                };
+                probe = port.claim-telemetry;
+              }
+              // {depends_on.subbit-gate.condition = "process_healthy";};
+          };
+        };
         rust-project = {
           src = lib.fileset.toSource {
             root = ./.;
