@@ -22,15 +22,26 @@ signing is 50-60x slower.
 ## Running
 
 ```sh
-cargo xtask build --release            # the sibling binaries must sit beside `canary`
-canary --config run.toml run           # spawn, run, drain, summarise
-canary --config run.toml status        # census of channels recognised as this run's
-canary --config run.toml tidy          # close and end everything this seed ever opened
+cargo xtask run start cfg.toml --name r1   # release build, preflight status, launch detached
+cargo xtask run status                     # alive/exited, round, alerts, latest telemetry
+cargo xtask run watch                      # block until a stall, an alert or exit
+cargo xtask run stop                       # SIGINT, then status, tidy, status
+cargo xtask run tidy <rundir|cfg.toml>     # close and end everything this seed ever opened
 ```
 
+`run start` builds `--release` (the sibling binaries must sit beside `canary`), makes
+`_runs/<UTC time>-<name>/` with the config copied to `run.toml` (mode 0600), `run.log`,
+`metrics.jsonl` (`METRICS_LOG` overrides the config's `metrics_log`) and `notes.txt` (commit,
+binaries, cpu layout, wallet totals, config without its keys), and refuses if a run is live or
+`status` finds channels of the config's keys. Canary runs in its own session, so closing the
+terminal does not stop it. On the bench laptop it pins the providers to cpu0-1
+(`scripts/canary/pin.sh`), canary to cpu4-11, and builds started while a run is live to cpu2-3;
+`--no-pin` and the `--*-cpus` flags change that. Underneath it is
+`canary --config run.toml run|status|tidy`.
+
 Interrupting a run orphans its channels and the spawned processes die with it. Run `tidy`
-before reusing a seed: a consumer that finds a channel at its own index adopts it rather
-than opening a new one. `status` and `tidy` only look at consumer indices below
+before reusing a seed (`run stop` does unless `--no-tidy`): a consumer that finds a channel at
+its own index adopts it rather than opening a new one. `status` and `tidy` only look at consumer indices below
 `scan_consumers`, which must cover `spawn.total` (or however many an endurance run
 reached).
 
@@ -88,8 +99,9 @@ N times `round_secs`, never exactly that.
   only an `Add` raises it) less the L2 loop's `spent`. How much of the `Add` budget is used
   is read off the chain the same way: `funded - deposit`.
 - A consumer with a step still in the chain queue is skipped: not asked at all that round.
-  A step stays queued when a flush leaves it unpicked, when a failed submit rolls it back,
-  or while its tx is in flight, and the next flush resubmits it. The orchestrator flushes
+  A step stays queued while it is staged, in the tx next in line, or in a tx the lifecycle
+  still follows (in the mempool or in a block not yet final), and while a tx that died puts
+  it back. The orchestrator flushes
   whenever the queue holds anything. A consumer is told nothing about its steps: being
   asked again with no sign of its last one means that step disappeared (its block rolled
   back, say), and asking again is right.
@@ -102,16 +114,15 @@ N times `round_secs`, never exactly that.
   did something else to the channel, so the step is not done. Only a step pinned to an
   exact utxo is dropped with it. r8 dropped 134 Closes that way, and each consumer was
   asked again.
-- This relies on the view being as fresh as `submit`'s own landing check: `submit` waits
-  for each tx to land and every round starts with a refresh. A view lagging that check
+- This relies on the view being as fresh as `submit`'s own finality check: `submit` follows
+  each tx until it is `finality_depth` deep and every round starts with a refresh. A view lagging that check
   would duplicate an `Open` (a second channel; seen once in three early smoke runs, before
   the `Mule`).
-- A flush submits until the node's mempool is full, then stops: the tx it refused and
-  everything not yet sent stay queued for the next flush (`Rejection::Busy` ->
-  `Resolution::Busy`, backpressure from the `Mule`, no estimate). `subbit-claim` does the
-  same per tick. amaru's mempool holds 180,224 bytes (two blocks), about 11 of our ~16 KB
-  txs; before this, "Mempool is full" was a refusal that failed the flush (r5: 48 canary and
-  100 claim submits).
+- A flush puts one tx at a time into the mempool, and at most `max_in_flight` of ours at
+  once (default 6, shared with `subbit-claim`): a full mempool (`Rejection::Busy`) holds the
+  same tx back and it is submitted again until it gets in. amaru's mempool holds 180,224
+  bytes (two blocks), about 11 of our ~16 KB txs; before backpressure, "Mempool is full" was
+  a refusal that failed the flush (r5: 48 canary and 100 claim submits).
 - Its L2 loop records a `Tally` in the stamp's and gate's own words: `ious` (accepted),
   `committed` and `spent` (the stamp's own view after the latest reply), and a count per
   rejection reason. It also records a
@@ -186,15 +197,15 @@ Every round: refresh, spawn what is due, ask every consumer, stage the requests,
 once. A step is `Open` or a `Want`. An `Add` is staged by channel identity, so a
 concurrent claim `Sub`/`Settle` moving the utxo does not strand it.
 
-A flush returns `Ok` only when every tx it sent has landed, so that is when a consumer's
-`Open` counts as landed. Everything else about a submission is `subbit-wallet`'s `Mule`: every
-attempt, first or repeat, is classified the same way, and whether a tx can still land is
-decided only from what the chain shows of its inputs. A tx whose inputs were spent by
-something else (`subbit-claim` on the same channel, say) resolves `Dead` at once; the flush
-drops the intents that spent inputs belonged to and rebuilds. Canary second-guesses none of
-this. A tx the chain has not confirmed after three minutes (`Policy::DEFAULT`, the only
-policy: preprod blocks come about every 20 seconds, so that is already abnormal) resolves
-`TimedOut`, and `chain_step_timeout_secs` is only a backstop above it.
+A flush returns only when every tx it sent is final (`finality_depth` deep), dead or refused,
+so that is when a consumer's `Open` counts as landed. Everything else about a submission is
+the console `Ctx`'s one `Lifecycle` (`docs/design/submit-lifecycle.md`): every node answer is
+classified once, and whether a tx landed, how deep, or died is read only from what Floe shows
+of its inputs and its first output. A tx whose input was spent by something else
+(`subbit-claim` on the same channel, say) is `Dead` at once: its steps go back to the queue
+and the spent utxos leave the view. Canary second-guesses none of this. Nothing times out: a
+tx the mempool still holds is followed however long it takes, and `chain_step_timeout_secs`
+is the only backstop.
 
 ### Claim wallet
 
@@ -245,7 +256,30 @@ Every consumer ends with exactly one `spend loop stopped (...)` line, or `spend 
 
 At spawn canary prints the metrics URLs of the index and of `subbit-claim` (`canary: claim metrics at http://127.0.0.1:PORT/metrics`).
 
-`metrics_log` appends a scrape of gate's `/metrics` every `metrics_interval_secs` as JSONL.
+### Telemetry and dashboard
+
+During a run canary ticks every `metrics_interval_secs` (`packages/canary/src/telemetry.rs`):
+it scrapes gate's, the index's and claim's `/metrics` and claim's `/landed?since_height=`,
+samples `/proc` for gate, index, claim and itself (CPU ticks, RSS, threads, fds) and the
+host load, and folds in its own landed txs (drained from its console `Ctx` after every
+flush). `telemetry/derive.rs` turns that into a snapshot (pure, unit-tested): L1 per-block
+numbers over a 15-minute window and the whole run, L2 rates, per-process CPU %. The
+dashboard draws those numbers and computes none of its own.
+
+L1 numbers come from our own record of landed txs, not from the chain: every tx the
+lifecycle sees in a block is reported with its height and footprint (size, redeemer steps
+and memory, fee), and a rollback retracts it. Our txs are nearly all of the blocks we use
+on preprod, so our footprint approximates block fill. It is labelled "our share" for that
+reason. Block limits are preprod's, as constants in `derive.rs`.
+
+`metrics_log` appends one JSONL line per tick. `ts` and `metrics` (gate's map) are what they
+always were; beside them are `index`, `claim`, `proc`, `landed` (new records since the last
+line, tagged `who`), `retracted` and `derived` (the snapshot). A failed scrape is recorded as
+an error and the tick carries on.
+
+`dashboard_listen = "127.0.0.1:9900"` serves the page at `/`, plus
+`/api/snapshots?since=<unix secs>` and `/api/blocks?since_height=<n>`. The page embeds
+everything it needs and needs no network beyond canary itself.
 
 ## Open items
 

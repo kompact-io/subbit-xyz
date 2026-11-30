@@ -25,6 +25,9 @@ hex.workspace = true
 serde_json.workspace = true
 subbit-core.workspace = true
 subbit-l1-dto.workspace = true
+# `Rejection` (a submit answer, read once) and `Sighting` (what Floe shows): the inputs of
+# `lifecycle`. Types only: no transport is chosen here.
+subbit-floe = { workspace = true, features = ["submit"] }
 minicbor = { workspace = true, features = ["half"] }
 minicbor_old.workspace = true
 thiserror.workspace = true

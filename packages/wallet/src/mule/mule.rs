@@ -92,6 +92,10 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         &mut self.wallet
     }
 
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
     /// Everything unresolved txs spend. `utxos` already leaves these out of
     /// fuel; callers staging other inputs (channels) should leave them out too.
     pub fn in_flight_inputs(&self) -> BTreeSet<Input> {
@@ -123,8 +127,8 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
                     Rejection::AlreadyKnown => Outcome::AlreadyKnown,
                     Rejection::MissingInput(_) => Outcome::MissingInput,
                     Rejection::NotYetValid { wait } => Outcome::NotYetValid(*wait),
-                    Rejection::Oversize { limit } => {
-                        Outcome::Terminal(Resolution::Oversize { limit: *limit })
+                    Rejection::Oversize { bytes } => {
+                        Outcome::Terminal(Resolution::Oversize { bytes: *bytes })
                     }
                     Rejection::Refused => Outcome::Terminal(Resolution::Refused(message.clone())),
                     Rejection::Unavailable => Outcome::Unavailable,
@@ -535,7 +539,10 @@ mod tests {
             vec![(
                 tx.id(),
                 Resolution::Oversize {
-                    limit: Some(16_384)
+                    bytes: Some(subbit_floe::Overrun {
+                        supplied: 20_000,
+                        limit: 16_384,
+                    })
                 }
             )]
         );

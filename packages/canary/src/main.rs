@@ -3,13 +3,13 @@ mod chain;
 mod config;
 mod consumer;
 mod identity;
-mod metrics_poll;
 mod orchestrator;
 mod process;
 mod provider;
 mod reconcile;
 mod spawn;
 mod status;
+mod telemetry;
 mod tidy;
 mod time;
 
@@ -139,6 +139,8 @@ async fn dispatch(
             config.limits(),
             config.floe_endpoint,
             claim_wallet,
+            // Nobody reads it: `tidy` runs no telemetry.
+            std::sync::Arc::default(),
         );
         return orchestrator.tidy(&identities).await;
     }
@@ -159,13 +161,27 @@ async fn dispatch(
     );
     let provider = provider::Provider::spawn(provider_config).await?;
     chain.set_index_url(provider.index_url());
-    if let Some(path) = &config.metrics_log {
-        metrics_poll::spawn(
-            provider.metrics_url(),
-            std::time::Duration::from_secs(config.metrics_interval_secs),
-            path.into(),
-        );
-    }
+    // Always on during a run: the numbers are kept in memory even with neither a log nor a
+    // dashboard, which costs four scrapes per interval.
+    let feed = std::sync::Arc::new(telemetry::Feed::default());
+    let dashboard = config
+        .dashboard_listen
+        .as_deref()
+        .map(|addr| {
+            addr.parse()
+                .with_context(|| format!("dashboard_listen {addr:?}"))
+        })
+        .transpose()?;
+    telemetry::spawn(
+        std::sync::Arc::clone(&feed),
+        provider.telemetry_targets(),
+        telemetry::Settings {
+            interval: std::time::Duration::from_secs(config.metrics_interval_secs),
+            metrics_log: config.metrics_log.as_ref().map(Into::into),
+            dashboard,
+        },
+    )
+    .await?;
     let spawner = spawn::Spawner::new(
         &l2_seed,
         config.spawn.clone(),
@@ -180,6 +196,7 @@ async fn dispatch(
         config.limits(),
         config.floe_endpoint,
         claim_wallet,
+        feed,
     );
     orchestrator
         .run(spawner, provider, config.require_claim_win)

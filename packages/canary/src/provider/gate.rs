@@ -13,6 +13,7 @@ pub(crate) struct Process {
     _dir: tempfile::TempDir,
     addr: SocketAddr,
     metrics_addr: SocketAddr,
+    pid: u32,
 }
 
 impl Process {
@@ -38,13 +39,19 @@ impl Process {
         )?;
 
         wait_ready(addr).await?;
+        let pid = super::pid(&child)?;
 
         Ok(Self {
             _child: child,
             _dir: dir,
             addr,
             metrics_addr,
+            pid,
         })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
     }
 
     pub(crate) fn base_url(&self) -> String {

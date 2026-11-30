@@ -15,10 +15,11 @@ default = ["serde"]
 testing = []
 # `Clock::tokio()`: the real clock, sleeping with tokio.
 tokio = ["dep:tokio"]
-serde = ["dep:serde", "cardano-sdk/serde"]
+serde = ["dep:serde", "cardano-sdk/serde", "subbit-tx/serde"]
 
 [dependencies]
 cardano-sdk = { workspace = true }
+subbit-tx = { workspace = true }
 floe-client = { workspace = true }
 subbit-floe = { workspace = true, features = ["submit"] }
 floe-dto-http = { workspace = true, features = ["json"] }

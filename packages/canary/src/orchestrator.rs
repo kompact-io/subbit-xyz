@@ -15,6 +15,7 @@ use crate::identity::Identity;
 use crate::provider::Provider;
 use crate::reconcile::{self, FlatGuard, GateSpends, StepCounts};
 use crate::spawn::Spawner;
+use crate::telemetry::Feed;
 
 /// Every bound/cadence the round loop runs under. Values and their rationale live with
 /// their defaults in `config::Config`.
@@ -85,6 +86,8 @@ pub struct Orchestrator {
     steps: StepCounts,
     /// Dead-L2 detector (see `reconcile::FlatGuard`).
     flat: FlatGuard,
+    /// What the telemetry loop learns from the round loop: landings, tip, live count.
+    feed: std::sync::Arc<Feed>,
 }
 
 /// Everything ever paid into a channel: its on-chain `amount` plus what has been subbed
@@ -150,6 +153,7 @@ impl Orchestrator {
         limits: Limits,
         floe_endpoint: String,
         claim_wallet: Identity,
+        feed: std::sync::Arc<Feed>,
     ) -> Self {
         Self {
             chain,
@@ -160,6 +164,7 @@ impl Orchestrator {
             claim_wallet,
             steps: StepCounts::default(),
             flat: FlatGuard::new(limits.l2_flat_rounds),
+            feed,
         }
     }
 
@@ -201,6 +206,7 @@ impl Orchestrator {
             .collect();
         if !left.is_empty() {
             crate::tidy::tidy(&mut self.chain, &left, self.limits.chain_step_timeout).await?;
+            self.report_landed();
         }
         anyhow::ensure!(
             !(require_claim_win && elapsed > 0),
@@ -209,7 +215,7 @@ impl Orchestrator {
         );
         println!("canary: full lifecycle complete");
         let scraped =
-            crate::metrics_poll::scrape(&reqwest::Client::new(), &provider.metrics_url()).await;
+            crate::telemetry::scrape(&reqwest::Client::new(), &provider.metrics_url()).await;
         let gate = match scraped {
             Ok(metrics) => Some(GateSpends::from_scrape(&metrics)),
             Err(e) => {
@@ -244,6 +250,12 @@ impl Orchestrator {
             }
             self.consumers.push(consumer);
         }
+    }
+
+    /// Hands telemetry what the chain saw land since the last call, and its tip.
+    fn report_landed(&mut self) {
+        self.feed.push(self.chain.take_landed());
+        self.feed.set_tip(self.chain.tip());
     }
 
     /// Drops concluded consumers, folding their off-chain totals into `retired`.
@@ -440,6 +452,7 @@ impl Orchestrator {
                         .map(|(keytag, kind)| (keytag.clone(), *kind, seen_of(&index, keytag))),
                 );
             }
+            self.report_landed();
             let chain_elapsed = chain_start.elapsed();
 
             // Each consumer's spend loop runs on its own, independent of this round's chain
@@ -462,6 +475,8 @@ impl Orchestrator {
             }
 
             self.reap();
+            self.feed
+                .set_live(self.consumers.iter().filter(|c| !c.is_concluded()).count());
 
             let last = limits.max_rounds.saturating_add(limits.drain_grace_rounds);
             match round.checked_add(1) {

@@ -32,9 +32,9 @@ pub enum Rejection {
     MissingInput(OutRef),
     /// The validity interval starts ahead of the chain. Waiting `wait` cures it.
     NotYetValid { wait: Duration },
-    /// Too big, or over the script budget. Only a smaller tx cures it. `limit` is the
-    /// ceiling in bytes where the message names one.
-    Oversize { limit: Option<u64> },
+    /// Too big, or over the script budget. Only a smaller tx cures it. `bytes` is set when
+    /// the message names the size it measured and the ceiling.
+    Oversize { bytes: Option<Overrun> },
     /// The backend refused it for a reason resubmitting the same tx cannot change.
     Refused,
     /// The backend's mempool has no room (amaru: `Mempool is full`). Nothing is wrong with
@@ -43,6 +43,14 @@ pub enum Rejection {
     /// Nothing was decided (the backend could not be reached or did not answer in time).
     /// Trying again is the only thing to do.
     Unavailable,
+}
+
+/// A tx over the byte ceiling, as the node measured it: signed, so its size can exceed
+/// what the builder saw. `supplied / limit` says how much smaller the tx must get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overrun {
+    pub supplied: u64,
+    pub limit: u64,
 }
 
 /// A failed `submit_tx`. The node's rejection is read by its wording; a node
@@ -86,7 +94,7 @@ pub fn classify_message(message: &str) -> Rejection {
         Rejection::NotYetValid { wait }
     } else if is_size_rejection(message) {
         Rejection::Oversize {
-            limit: max_tx_size_ceiling(message),
+            bytes: overrun(message),
         }
     } else if is_transport_failure(message) {
         Rejection::Unavailable
@@ -160,11 +168,11 @@ fn parse_max_tx_size_mismatch(message: &str) -> Option<(u64, u64)> {
     ))
 }
 
-/// The real protocol ceiling a size rejection names, where it is below what was supplied.
-fn max_tx_size_ceiling(message: &str) -> Option<u64> {
+/// The sizes a byte-size rejection names, where the ceiling is below what was supplied.
+fn overrun(message: &str) -> Option<Overrun> {
     parse_max_tx_size_mismatch(message)
         .filter(|(supplied, expected)| expected < supplied)
-        .map(|(_, expected)| expected)
+        .map(|(supplied, limit)| Overrun { supplied, limit })
 }
 
 /// A rejection that shrinking the batch can actually cure: the tx itself was too big, or
@@ -224,14 +232,23 @@ mod tests {
 
     #[test]
     fn a_size_rejection_names_the_ceiling_in_either_wording() {
-        for message in [
-            "MaxTxSizeUTxO Mismatch {supplied: 20000, expected: 16384}",
-            "transaction too large: provided 16500 bytes, maximum 16384 bytes",
+        for (message, supplied) in [
+            (
+                "MaxTxSizeUTxO Mismatch {supplied: 20000, expected: 16384}",
+                20_000,
+            ),
+            (
+                "transaction too large: provided 16500 bytes, maximum 16384 bytes",
+                16_500,
+            ),
         ] {
             assert_eq!(
                 classify_message(message),
                 Rejection::Oversize {
-                    limit: Some(16_384)
+                    bytes: Some(Overrun {
+                        supplied,
+                        limit: 16_384
+                    })
                 },
                 "{message}"
             );
@@ -242,7 +259,7 @@ mod tests {
     fn a_script_budget_rejection_is_oversize_with_no_ceiling() {
         assert_eq!(
             classify_message("rejected by amaru: ExUnitsTooBigUTxO"),
-            Rejection::Oversize { limit: None }
+            Rejection::Oversize { bytes: None }
         );
     }
 
@@ -316,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             classify(&rejected("ExUnitsTooBigUTxO")),
-            Rejection::Oversize { limit: None }
+            Rejection::Oversize { bytes: None }
         );
     }
 

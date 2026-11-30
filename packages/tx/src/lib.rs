@@ -11,6 +11,7 @@ mod open;
 pub use open::Open;
 
 pub mod accounting;
+pub mod lifecycle;
 pub mod queue;
 pub mod step;
 

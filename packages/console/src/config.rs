@@ -21,6 +21,20 @@ pub struct Config {
     /// How things are shown: tags, numbers, times, grouping.
     #[serde(default)]
     pub display: Display,
+    /// How many of our txs may sit in the node's mempool at once.
+    #[serde(default = "default_max_in_flight")]
+    pub max_in_flight: usize,
+    /// Blocks on top of a tx's own before it counts as final.
+    #[serde(default = "default_finality_depth")]
+    pub finality_depth: u64,
+}
+
+fn default_max_in_flight() -> usize {
+    subbit_tx::lifecycle::MAX_IN_FLIGHT
+}
+
+fn default_finality_depth() -> u64 {
+    1
 }
 
 /// How the console shows things, in one place so every view renders the
@@ -158,6 +172,8 @@ impl Default for Config {
             network: "preprod".to_string(),
             provider_mode: false,
             display: Display::default(),
+            max_in_flight: default_max_in_flight(),
+            finality_depth: default_finality_depth(),
         }
     }
 }

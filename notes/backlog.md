@@ -22,12 +22,13 @@ Ideas (tweaks, not a redesign):
 - Claim and consumers contend for the same channels. Claim could skip channels with a consumer
   step in flight, or Sub less often per channel.
 
-## One back-off, not two
+## One back-off, not two (done for size, 2026-11-28)
 
-Two back-offs handle an oversized tx: the queue's local shrink loop (`BuildConfig::shrink_factor`,
-on a local size or ExUnits overrun) and `submit`'s halving on an `Oversize` resolution from the
-node. The local ExUnits estimate is more optimistic than the node's, so End batches go out at
-about 80 and the node halves them to about 38. It works; one smarter back-off would do.
+A size overrun now has one rule, `subbit_tx::queue::back_off` (shrink by the reported gap), used by
+the queue's local check and by the lifecycle on a node `Oversize`; one limit, owned by the
+`Lifecycle` (`docs/design/submit-lifecycle.md`). Still open: an ExUnits overrun shrinks locally by
+`shrink_factor`, and the local ExUnits estimate is more optimistic than the node's (End batches go
+out at about 80 and the node halves them to about 38).
 
 ## End batches sized by ExUnits
 
@@ -37,6 +38,14 @@ batch is refused by the node and then halved (see above).
 ## Index RSS growth
 
 `lineage-index` RSS grew over the r5 endurance run. Not looked into yet.
+
+## `MempoolFull` logged at ERROR
+
+`console::submit` logs any error it returns at ERROR (`#[instrument(err(Debug))]`), so a flush
+where not even the first tx fits logs `ERROR ... error=MempoolFull`. That is backpressure, and
+the caller holds everything for the next flush. Seen repeatedly in the 27 Nov pilot re-run
+(`2b5b11a`) once claim filled the mempool. It should be logged at INFO, like the "mempool full,
+holding the rest" line.
 
 ## Claim log noise
 

@@ -18,8 +18,9 @@ pub use search::{SearchError, search_history, search_live, search_since};
 mod submit;
 #[cfg(feature = "submit")]
 pub use submit::{
-    OutRef, OutputError, Rejection, classify, classify_message, classify_other, find_ref_script,
-    live_map, out_ref_to_input, to_input, to_input_output, to_output, to_txo_ref,
+    OutRef, OutputError, Overrun, Rejection, Seen, Sighting, classify, classify_message,
+    classify_other, find_ref_script, live_map, out_ref_to_input, sight, to_input, to_input_output,
+    to_output, to_txo_ref,
 };
 
 #[cfg(feature = "subbit")]

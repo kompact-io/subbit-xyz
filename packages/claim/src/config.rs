@@ -53,12 +53,17 @@ pub struct Config {
     /// and can have that many batches in flight.
     #[serde(default = "build_config")]
     pub build_config: subbit_tx::queue::BuildConfig,
-    /// How long between rebroadcasts of a submitted-but-unconfirmed tx.
-    /// `subbit-claim` tracks its own in-flight submissions across ticks and
-    /// keeps offering a still-pending one at this cadence until Floe observes
-    /// it or its inputs are known to be spent -- see
-    /// `subbit_tx::pending`.
+    /// How often the one lifecycle submits a tx of ours that sits in the mempool again, to
+    /// learn whether the node still holds it (Floe has no mempool query). A tx is followed
+    /// until Floe shows it final or its inputs are spent; see `subbit_tx::lifecycle`.
     pub wait_interval_secs: u64,
+    /// Most claim batches in the mempool at once: the lifecycle builds the next one only
+    /// below this. Keep it under what the node's mempool holds (amaru: about 11 full-size
+    /// txs); other services need room too. What the cap holds back stays staged, and a
+    /// fresher decision for a channel replaces it. Settles go first: `Queue::pick` ranks
+    /// them ahead of Subs. Defaults to `subbit_tx::lifecycle::MAX_IN_FLIGHT`.
+    #[serde(default = "max_in_flight")]
+    pub max_in_flight: usize,
     /// `/health/*` and `/metrics` listener. Absent, none is opened.
     /// This service has no public surface, so the two share one
     /// listener; keep it internal.
@@ -89,6 +94,7 @@ impl Default for Config {
             panic_settle_ms: 5 * 60 * 1000,
             build_config: build_config(),
             wait_interval_secs: 10,
+            max_in_flight: MAX_IN_FLIGHT,
             telemetry: None,
         }
     }
@@ -139,4 +145,12 @@ pub fn build_config() -> subbit_tx::queue::BuildConfig {
         fuel_utxos: FUEL_UTXOS,
         ..Default::default()
     }
+}
+
+/// Default [`Config::max_in_flight`]: the lifecycle's own default, about half of what
+/// amaru's mempool holds.
+pub use subbit_tx::lifecycle::MAX_IN_FLIGHT;
+
+fn max_in_flight() -> usize {
+    MAX_IN_FLIGHT
 }

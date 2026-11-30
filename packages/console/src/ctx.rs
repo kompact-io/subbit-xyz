@@ -5,16 +5,14 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use cardano_sdk::{
-    Address, Credential, Hash, Input, NetworkId, Output, Transaction, address::kind,
-    transaction::state::ReadyForSigning,
-};
+use cardano_sdk::{Address, Credential, Hash, Input, NetworkId, Output, address::kind};
 use floe_dto_http::query::Utxo;
 use subbit_core::{Duration, Hash28, Tag, VerifyingKey};
 use subbit_l1_dto::{Asset, Constants};
 use subbit_tx::{
-    Bounds, Channel, Open,
-    queue::{BuildError, Queue},
+    Channel, Open,
+    lifecycle::Lifecycle,
+    queue::Queue,
     step::{Want, Will},
 };
 
@@ -25,17 +23,18 @@ use crate::{
     Whitelist,
 };
 
-/// `BuildError::Empty` means "nothing eligible to pick," which includes
-/// everything staged being not yet legal at `now` (see `Queue::pick`'s own
-/// doc) -- indistinguishable, from a caller's perspective, from the queue
-/// being empty outright. Mapped to `Error::NothingStaged` rather than the
-/// generic `Error::Queue` so callers that already treat that variant as
-/// benign (e.g. `canary::chain`'s own submit wrapper) keep doing so here
-/// too, instead of this new not-yet-legal case surfacing as a hard error.
-fn queue_error(e: BuildError) -> Error {
-    match e {
-        BuildError::Empty => Error::NothingStaged,
-        other => Error::Queue(other.to_string()),
+/// A stored lifecycle, or the bare `Queue` older stores hold.
+fn lifecycle_or_queue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Lifecycle, D::Error> {
+    // Through a `Value`, not an untagged enum: the queue's own (de)serializers do not survive
+    // serde's buffering of an untagged enum. (Stores are JSON.)
+    use serde::Deserialize;
+    let value = serde_json::Value::deserialize(d)?;
+    match serde_json::from_value::<Lifecycle>(value.clone()) {
+        Ok(lifecycle) => Ok(lifecycle),
+        Err(e) => match serde_json::from_value::<Queue>(value) {
+            Ok(queue) => Ok(Lifecycle::new(queue, Default::default())),
+            Err(_) => Err(serde::de::Error::custom(e)),
+        },
     }
 }
 
@@ -115,8 +114,10 @@ pub struct Ctx {
     consumers: Consumers,
     iou_keys: IouKeys,
     providers: Providers,
-    #[serde(default)]
-    queue: Queue,
+    /// The queue and every tx built from it. Stores saved before the lifecycle hold a bare
+    /// `Queue` under `queue`.
+    #[serde(default, alias = "queue", deserialize_with = "lifecycle_or_queue")]
+    lifecycle: Lifecycle,
     #[serde(default)]
     whitelist: Whitelist,
     #[serde(default)]
@@ -150,6 +151,19 @@ pub struct Ctx {
     /// A submit works on a copy of the queue (`submit_begin`).
     #[serde(skip)]
     submitting: bool,
+    /// Landings and rollbacks `submit` saw, oldest first, until a host takes them
+    /// ([`Ctx::take_landed`]). Session-only.
+    #[serde(skip)]
+    landed: Vec<Landing>,
+}
+
+/// One of our txs seen in a block, or the block holding one rolled back: what `submit`
+/// collects for a host that keeps its own record of what landed (canary's block-fill
+/// telemetry). A rollback retracts the landing with the same id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    Landed(subbit_tx::lifecycle::Landed),
+    RolledBack(Hash<32>),
 }
 
 /// Where `Ctx::lineage` is computed from.
@@ -307,6 +321,53 @@ impl Ctx {
 
     // --- Queue (plan section I) ----------------------------------------
 
+    /// Changes the queue through the lifecycle (which checks what is built against it). What
+    /// the lifecycle reports is logged and dropped.
+    fn edit<R>(&mut self, f: impl FnOnce(&mut Queue) -> R) -> R {
+        let (r, events) = self.lifecycle.edit(f);
+        for event in events {
+            tracing::debug!(?event, "lifecycle");
+        }
+        r
+    }
+
+    /// Everything `submit` saw land (or roll back) since the last call, oldest first.
+    pub fn take_landed(&mut self) -> Vec<Landing> {
+        std::mem::take(&mut self.landed)
+    }
+
+    pub(crate) fn record_landed(&mut self, landings: Vec<Landing>) {
+        self.landed.extend(landings);
+    }
+
+    /// Floe's tip at the lifecycle's last sighting (0 before the first).
+    pub fn lifecycle_tip(&self) -> u64 {
+        self.lifecycle.tip()
+    }
+
+    /// The lifecycle, for the driver (`submit`).
+    pub(crate) fn lifecycle_mut(&mut self) -> &mut Lifecycle {
+        &mut self.lifecycle
+    }
+
+    /// Applies the configured `max_in_flight` and `finality_depth` to the lifecycle.
+    pub(crate) fn apply_lifecycle_config(&mut self) {
+        let mut config = *self.lifecycle.config();
+        config.max_in_flight = self.config.max_in_flight;
+        config.finality_depth = self.config.finality_depth;
+        self.lifecycle.set_config(config);
+    }
+
+    pub fn config_set_max_in_flight(&mut self, n: usize) {
+        self.config.max_in_flight = n.max(1);
+        self.apply_lifecycle_config();
+    }
+
+    pub fn config_set_finality_depth(&mut self, depth: u64) {
+        self.config.finality_depth = depth;
+        self.apply_lifecycle_config();
+    }
+
     /// Hands the queue the chain's current utxos. The queue is long-lived and owns replacing
     /// them (see `Queue::replace_utxos`); this never rebuilds it.
     pub fn queue_refresh_txos(&mut self, network: &str, utxos: impl IntoIterator<Item = Utxo>) {
@@ -318,19 +379,19 @@ impl Ctx {
             .into_iter()
             .filter_map(|utxo| crate::floe::to_input_output(&utxo).ok())
             .collect();
-        self.queue
-            .settings_mut()
-            .set_network_parameters(network_parameters);
-        let _ = self.queue.replace_utxos(map);
+        self.edit(|q| {
+            q.settings_mut().set_network_parameters(network_parameters);
+            let _ = q.replace_utxos(map);
+        });
     }
 
     pub fn queue_txos(&self) -> &BTreeMap<Input, Channel> {
-        self.queue.channels()
+        self.lifecycle.queue().channels()
     }
 
     pub fn dashboard(&self) -> Vec<Status> {
         crate::statuses(
-            self.queue.channels(),
+            self.lifecycle.queue().channels(),
             &self.consumers,
             &self.iou_keys,
             &self.keyring,
@@ -359,29 +420,20 @@ impl Ctx {
             },
             |constants| known.brief(constants, &self.providers, active_signer),
             |constants, n| self.amount_display(constants.asset(), n),
-            self.queue.channels(),
+            self.lifecycle.queue().channels(),
         )
     }
 
     pub fn queue_opens(&self) -> &BTreeMap<String, Open> {
-        self.queue.opens()
+        self.lifecycle.queue().opens()
     }
 
     pub fn queue_wills(&self) -> BTreeMap<Input, Will> {
-        self.queue.wills()
-    }
-
-    pub fn queue_picked_wills(&self) -> BTreeMap<Input, Will> {
-        self.queue.picked_wills()
-    }
-
-    pub fn queue_picked_opens(&self) -> &BTreeMap<String, Open> {
-        self.queue.picked_opens()
+        self.lifecycle.queue().wills()
     }
 
     pub fn queue_propose(&mut self, input: Input, want: Want) -> Result<(), Error> {
-        self.queue
-            .propose(input, want)
+        self.edit(|q| q.propose(input, want))
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
@@ -394,8 +446,7 @@ impl Ctx {
         keytag: impl Into<String>,
         want: Want,
     ) -> Result<(), Error> {
-        self.queue
-            .propose_by_id(keytag, want)
+        self.edit(|q| q.propose_by_id(keytag, want))
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
@@ -405,7 +456,8 @@ impl Ctx {
     pub fn queue_want(&mut self, keytag: &str, want: Want) -> Result<Option<&'static str>, Error> {
         self.editable()?;
         let replaced = self
-            .queue
+            .lifecycle
+            .queue()
             .wants()
             .iter()
             .find(|(r, _)| self.want_target(r) == keytag)
@@ -415,35 +467,27 @@ impl Ctx {
     }
 
     pub fn queue_drop_intent(&mut self, input: &Input) -> bool {
-        self.queue.drop_intent(input).is_some()
-    }
-
-    /// `inputs` were spent by another tx: see `Queue::forget_spent`.
-    pub fn queue_forget_spent(
-        &mut self,
-        inputs: &std::collections::BTreeSet<Input>,
-    ) -> subbit_tx::queue::Forgotten {
-        self.queue.forget_spent(inputs)
+        self.edit(|q| q.drop_intent(input)).is_some()
     }
 
     pub fn queue_drop_all_intents(&mut self) {
-        self.queue.drop_all_intents();
+        self.edit(|q| q.drop_all_intents());
     }
 
     pub fn queue_evict_invalid(&mut self) -> BTreeMap<subbit_tx::queue::Ref, Want> {
-        self.queue.evict_invalid()
+        self.edit(|q| q.evict_invalid())
     }
 
     /// See `Queue::pending_keytags`.
     pub fn queue_pending_keytags(&self) -> std::collections::BTreeSet<String> {
-        self.queue.pending_keytags()
+        self.lifecycle.queue().pending_keytags()
     }
 
     /// Unlike `queue_wills().is_empty()`, this doesn't require resolving
     /// every staged want against a real `Bounds` -- a staged `Close`/
     /// `Elapse` (unresolvable before a real `pick`) still counts.
     pub fn queue_has_staged(&self) -> bool {
-        self.queue.has_staged()
+        self.lifecycle.queue().has_staged()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -462,24 +506,21 @@ impl Ctx {
         let variables =
             subbit_tx::Variables::new(amount, subbit_l1_dto::Stage::Opened { subbed: 0 });
         let channel = Channel::new(constants, variables);
-        self.queue
-            .add_open(subbit_tx::Open::new(channel, delegation));
+        self.edit(|q| q.add_open(subbit_tx::Open::new(channel, delegation)));
     }
 
     pub fn queue_drop_open(&mut self, keytag: &str) -> bool {
-        self.queue.drop_open(keytag).is_some()
+        self.edit(|q| q.drop_open(keytag)).is_some()
     }
 
     pub fn queue_drop_all_opens(&mut self) {
-        self.queue.drop_all_opens();
+        self.edit(|q| q.drop_all_opens());
     }
 
     pub fn queue_set_reference_utxo(&mut self, utxo: Utxo) -> Result<(), Error> {
         let (input, output) =
             crate::floe::to_input_output(&utxo).map_err(|e| Error::Queue(e.to_string()))?;
-        self.queue
-            .settings_mut()
-            .set_reference_utxo(input, output)
+        self.edit(|q| q.settings_mut().set_reference_utxo(input, output))
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
@@ -490,9 +531,7 @@ impl Ctx {
         input: Input,
         output: Output,
     ) -> Result<(), Error> {
-        self.queue
-            .settings_mut()
-            .set_reference_utxo(input, output)
+        self.edit(|q| q.settings_mut().set_reference_utxo(input, output))
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
@@ -513,11 +552,11 @@ impl Ctx {
     }
 
     pub fn queue_reference_utxo(&self) -> Option<&(Input, Output)> {
-        self.queue.settings().reference_utxo()
+        self.lifecycle.queue().settings().reference_utxo()
     }
 
     pub fn queue_clear_reference_utxo(&mut self) {
-        self.queue.settings_mut().clear_reference_utxo();
+        self.edit(|q| q.settings_mut().clear_reference_utxo());
     }
 
     pub fn queue_set_reference_utxo_from_terms(
@@ -543,67 +582,24 @@ impl Ctx {
     }
 
     pub fn queue_set_change_address(&mut self, change_address: Address<kind::Any>) {
-        self.queue.settings_mut().set_change_address(change_address);
+        self.edit(|q| q.settings_mut().set_change_address(change_address));
     }
 
     pub fn queue_change_address(&self) -> Option<&Address<kind::Any>> {
-        self.queue.settings().change_address()
-    }
-
-    pub fn queue_pick(&mut self, bounds: Bounds) -> Result<(), Error> {
-        self.queue.pick(bounds).map_err(queue_error)
-    }
-
-    pub fn queue_unpick(&mut self) {
-        self.queue.unpick();
-    }
-
-    pub fn queue_build(
-        &mut self,
-        fuel: &BTreeMap<Input, Output>,
-    ) -> Result<Transaction<ReadyForSigning>, Error> {
-        self.queue
-            .build(fuel)
-            .map_err(|e| Error::Queue(e.to_string()))
-    }
-
-    pub fn queue_pick_and_build(
-        &mut self,
-        bounds: Bounds,
-        fuel: &BTreeMap<Input, Output>,
-    ) -> Result<Transaction<ReadyForSigning>, Error> {
-        self.queue.pick_and_build(bounds, fuel).map_err(queue_error)
+        self.lifecycle.queue().settings().change_address()
     }
 
     pub fn queue_build_config(&self) -> &subbit_tx::queue::BuildConfig {
-        self.queue.settings().build_config()
+        self.lifecycle.queue().settings().build_config()
     }
 
     pub fn queue_set_build_config(&mut self, config: subbit_tx::queue::BuildConfig) {
-        self.queue.settings_mut().set_build_config(config);
+        self.edit(|q| q.settings_mut().set_build_config(config));
     }
 
-    /// Every outstanding batch's own tx id, still awaiting
-    /// `queue_finalize`/`queue_rollback`.
-    pub fn queue_in_flight_ids(&self) -> Vec<Hash<32>> {
-        self.queue.in_flight_ids().collect()
-    }
-
-    /// Whether any batch is still awaiting `queue_finalize`/
-    /// `queue_rollback`.
+    /// Whether any tx is built and not yet final (next in line or sent).
     pub fn queue_in_flight(&self) -> bool {
-        self.queue.in_flight()
-    }
-
-    /// Confirms `id`'s batch actually landed -- drops it for good.
-    pub fn queue_finalize(&mut self, id: Hash<32>) -> bool {
-        self.queue.finalize(id)
-    }
-
-    /// `id`'s batch was rejected or abandoned -- restages it back into
-    /// the queue's own pending Wills/Opens.
-    pub fn queue_rollback(&mut self, id: Hash<32>) -> bool {
-        self.queue.rollback(id)
+        !self.lifecycle.is_settled()
     }
 
     // --- Config ------------------------------------------------------------
@@ -722,7 +718,8 @@ impl Ctx {
     /// `parse_amount` in a known channel's asset (an Add's amount).
     pub fn parse_channel_amount(&self, keytag: &str, input: &str) -> Result<u64, Error> {
         let channel = self
-            .queue
+            .lifecycle
+            .queue()
             .channels()
             .values()
             .find(|c| c.keytag() == keytag)
@@ -1066,13 +1063,13 @@ impl Ctx {
     /// sees it land. If that submit never finishes (the page closed, the
     /// wait failed), nothing else clears it, and the queue is saved. So:
     /// any in-flight tx that made a channel txo the index now knows has
-    /// landed, whoever saw it. Not during a submit: that one settles its own.
+    /// landed, whoever saw it. Not during a submit: that one follows its own.
     /// Returns how many were cleared.
     pub fn finalize_seen_in_flight(&mut self) -> usize {
-        if self.submitting || !self.queue.in_flight() {
+        if self.submitting || self.lifecycle.is_settled() {
             return 0;
         }
-        let pending: BTreeSet<String> = self.queue.in_flight_ids().map(|h| h.to_string()).collect();
+        let pending: BTreeSet<String> = self.lifecycle.sent_ids().map(|h| h.to_string()).collect();
         let seen: Vec<String> = self
             .follower
             .view()
@@ -1083,12 +1080,14 @@ impl Ctx {
             .filter(|h| pending.contains(h))
             .collect();
         let ids: Vec<Hash<32>> = self
-            .queue
-            .in_flight_ids()
+            .lifecycle
+            .sent_ids()
             .filter(|h| seen.contains(&h.to_string()))
             .collect();
         for id in &ids {
-            self.queue.finalize(*id);
+            if let Some(e) = self.lifecycle.finalize_seen(*id) {
+                tracing::debug!(?e, "lifecycle");
+            }
         }
         ids.len()
     }
@@ -1097,7 +1096,11 @@ impl Ctx {
     /// will never be seen, e.g. an end with no channel txo after it).
     pub fn queue_forget_in_flight(&mut self, id: Hash<32>) -> Result<bool, Error> {
         self.editable()?;
-        Ok(self.queue.finalize(id))
+        let event = self.lifecycle.finalize_seen(id);
+        if let Some(e) = &event {
+            tracing::debug!(?e, "lifecycle");
+        }
+        Ok(event.is_some())
     }
 
     /// Starts a submit without borrowing this `Ctx` across it: returns a
@@ -1113,7 +1116,7 @@ impl Ctx {
             consumers: self.consumers.clone(),
             iou_keys: self.iou_keys.clone(),
             providers: self.providers.clone(),
-            queue: self.queue.clone(),
+            lifecycle: self.lifecycle.clone(),
             whitelist: self.whitelist.clone(),
             wallet: self.wallet.clone(),
             config: self.config.clone(),
@@ -1125,6 +1128,7 @@ impl Ctx {
             sync_epoch: self.sync_epoch,
             refreshing: false,
             submitting: false,
+            landed: Vec::new(),
         })
     }
 
@@ -1132,8 +1136,9 @@ impl Ctx {
     /// rollbacks) and live set replace this one's, whether it succeeded or not.
     pub fn submit_finish(&mut self, work: Ctx) {
         self.submitting = false;
-        self.queue = work.queue;
+        self.lifecycle = work.lifecycle;
         self.live = work.live;
+        self.landed.extend(work.landed);
     }
 
     /// `Err(SubmitBusy)` while a submit holds a copy of the queue: a host
@@ -1390,7 +1395,7 @@ impl Ctx {
     /// or the raw reference if that channel is gone.
     fn want_target(&self, r: &subbit_tx::queue::Ref) -> String {
         use subbit_tx::queue::Ref;
-        let channels = self.queue.channels();
+        let channels = self.lifecycle.queue().channels();
         match r {
             Ref::ById(keytag) => keytag.clone(),
             Ref::ByInput(input) => channels
@@ -1402,21 +1407,23 @@ impl Ctx {
     /// Drops every queued action targeting `channel` (an `ActionRow::channel`).
     pub fn queue_drop_action(&mut self, channel: &str) -> usize {
         let refs: Vec<_> = self
-            .queue
+            .lifecycle
+            .queue()
             .wants()
             .keys()
             .filter(|r| self.want_target(r) == channel)
             .cloned()
             .collect();
         refs.iter()
-            .filter(|r| self.queue.drop_want(r).is_some())
+            .filter(|r| self.edit(|q| q.drop_want(r)).is_some())
             .count()
     }
 
     fn action_rows(&self) -> Vec<ActionRow> {
         use subbit_tx::queue::Ref;
-        let channels = self.queue.channels();
-        self.queue
+        let channels = self.lifecycle.queue().channels();
+        self.lifecycle
+            .queue()
             .wants()
             .iter()
             .map(|(r, want)| {
@@ -1444,7 +1451,8 @@ impl Ctx {
     /// Everything staged and in flight, in one view.
     pub fn queue_view(&self) -> QueueView {
         let open_rows = self
-            .queue
+            .lifecycle
+            .queue()
             .opens()
             .iter()
             .map(|(keytag, o)| {
@@ -1462,13 +1470,13 @@ impl Ctx {
             })
             .collect();
         QueueView {
-            opens: self.queue.opens().clone(),
+            opens: self.lifecycle.queue().opens().clone(),
             open_rows,
             actions: self.action_rows(),
-            in_flight: self.queue.in_flight_ids().collect(),
+            in_flight: self.lifecycle.sent_ids().collect(),
             in_flight_rows: self
-                .queue
-                .in_flight_ids()
+                .lifecycle
+                .sent_ids()
                 .map(|h| InFlightRow {
                     id: h.to_string(),
                     tx_url: self
@@ -1478,7 +1486,7 @@ impl Ctx {
                         .tx_url(&self.config.network, &h.to_string()),
                 })
                 .collect(),
-            ready: self.queue.has_staged(),
+            ready: self.lifecycle.queue().has_staged(),
         }
     }
 
@@ -1563,14 +1571,14 @@ impl Ctx {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_queue_mut(&mut self) -> &mut Queue {
-        &mut self.queue
+    pub(crate) fn test_edit<R>(&mut self, f: impl FnOnce(&mut Queue) -> R) -> R {
+        self.edit(f)
     }
 
     #[cfg(test)]
     pub(crate) fn test_with_queue(queue: Queue) -> Self {
         Self {
-            queue,
+            lifecycle: Lifecycle::new(queue, Default::default()),
             config: Config {
                 provider_mode: true,
                 ..Config::default()
@@ -1945,6 +1953,30 @@ mod tests {
         assert!(!ctx.warm_keys(2));
         assert!(ctx.warm_keys(2));
         assert!(ctx.warm_keys(0));
+    }
+
+    /// A store saved before the lifecycle holds a bare `Queue` under `queue`: it loads, wants
+    /// and all.
+    #[test]
+    fn an_old_store_with_a_bare_queue_still_loads() {
+        use crate::admin::tests::{ctx_with_channels, keytag, opened};
+        let mut ctx = ctx_with_channels(vec![(1, opened(5_000_000)), (2, opened(5_000_000))]);
+        ctx.queue_propose_by_id(keytag(1), Want::Close).unwrap();
+        ctx.queue_propose_by_id(keytag(2), Want::Add { amount: 1 })
+            .unwrap();
+        let mut json = serde_json::to_value(&ctx).unwrap();
+        let queue = json.as_object_mut().unwrap().remove("lifecycle").unwrap()["queue"].take();
+        json["queue"] = queue;
+        let restored: Ctx = serde_json::from_value(json).unwrap();
+        let again: Ctx = serde_json::from_str(&serde_json::to_string(&ctx).unwrap()).unwrap();
+        assert_eq!(again.queue_pending_keytags(), ctx.queue_pending_keytags());
+        assert!(restored.queue_has_staged());
+        assert_eq!(
+            restored.queue_pending_keytags(),
+            ctx.queue_pending_keytags()
+        );
+        assert_eq!(restored.queue_txos().len(), 2);
+        assert!(!restored.queue_in_flight());
     }
 
     #[test]

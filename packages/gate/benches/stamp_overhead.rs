@@ -168,7 +168,12 @@ async fn seed_backings(
     let backings: std::collections::BTreeMap<Keytag, Option<Backing>> = keys
         .iter()
         .zip(tags)
-        .map(|(key, tag)| (Keytag::new(*key, tag.clone()), None))
+        .map(|(key, tag)| {
+            (
+                Keytag::new(*key, tag.clone()),
+                Some(Backing::new(u64::MAX, 0)),
+            )
+        })
         .collect();
     let body = minicbor::to_vec(&backings).unwrap();
     client

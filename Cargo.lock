@@ -2839,10 +2839,12 @@ dependencies = [
  "defmt",
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link",
 ]
 
 [[package]]
@@ -2864,6 +2866,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa8377070c6bae868759445e5a77f66d84f0b72f3a054bfb00e6d038b8282da7"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
+dependencies = [
+ "jiff-tzdb",
 ]
 
 [[package]]
@@ -5540,6 +5557,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum 0.8.9",
  "blake3",
  "cardano-sdk",
  "clap",
@@ -5548,6 +5566,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "libc",
  "minicbor 2.3.0",
  "rand 0.10.2",
  "reqwest 0.13.5",
@@ -5579,14 +5598,17 @@ name = "subbit-claim"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum 0.8.9",
  "cardano-sdk",
  "clap",
  "floe-client",
  "floe-dto-http",
  "hex",
+ "minicbor 0.25.1",
  "minicbor 2.3.0",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
  "subbit-build-info",
  "subbit-config",
  "subbit-core",
@@ -6041,6 +6063,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subbit-core",
+ "subbit-floe",
  "subbit-l1-dto",
  "thiserror 2.0.20",
  "tracing",
@@ -6056,6 +6079,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subbit-floe",
+ "subbit-tx",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
@@ -7366,7 +7390,12 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "clap",
+ "cryptoxide 0.5.3",
+ "jiff",
+ "rustix",
  "serde_json",
+ "toml 1.1.5+spec-1.1.0",
 ]
 
 [[package]]

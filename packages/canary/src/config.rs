@@ -28,7 +28,11 @@ pub struct Config {
     /// Base unit cost for the demo catalog.
     pub unit_cost: u64,
     /// Block depth the spawned server requires before treating a lineage item as backing.
+    /// Also the depth at which the canary's own L1 txs count as final.
     pub finality_depth: u64,
+    /// Most of our txs in the mempool at once, for the canary's own L1 steps and for the
+    /// spawned `subbit-claim` alike (`subbit_tx::lifecycle::Config::max_in_flight`).
+    pub max_in_flight: usize,
     /// Provider close period.
     pub close_period_secs: u64,
     /// What kinds of consumer exist: each a distribution over deposit, dialect, adds and
@@ -36,11 +40,14 @@ pub struct Config {
     pub personas: BTreeMap<String, Persona>,
     /// Who turns up, and how fast.
     pub spawn: crate::spawn::Config,
-    /// Append the spawned gate's `/metrics` to this file, one JSON object per scrape
-    /// (JSONL). Unset: gate is not scraped at all, and nothing is printed.
+    /// Append one telemetry line per tick to this file (JSONL): gate's `/metrics` under
+    /// `metrics`, as always, plus index, claim, process samples, landed txs and the derived
+    /// numbers (see `telemetry`). Unset: the numbers are still kept for the dashboard.
     pub metrics_log: Option<String>,
-    /// Seconds between gate scrapes when `metrics_log` is set.
+    /// Seconds between telemetry ticks (scrapes, process samples, derived snapshots).
     pub metrics_interval_secs: u64,
+    /// Serve the live dashboard here (e.g. `"127.0.0.1:9900"`). Unset: no dashboard.
+    pub dashboard_listen: Option<String>,
     /// Last round in which consumers are spawned. After it, spawning stops and consumers
     /// finish on their own schedules. Set very large (e.g. `u64::MAX`) for an endurance
     /// run that only stops when killed.
@@ -121,11 +128,13 @@ impl Default for Config {
             floe_endpoint: "https://grpc.floe.kompact.io".to_string(),
             unit_cost: 100,
             finality_depth: 1,
+            max_in_flight: subbit_tx::lifecycle::MAX_IN_FLIGHT,
             close_period_secs: 60,
             personas: BTreeMap::new(),
             spawn: crate::spawn::Config::default(),
             metrics_log: None,
             metrics_interval_secs: 15,
+            dashboard_listen: None,
             max_rounds: 60,
             drain_grace_rounds: 60,
             round_secs: 5,
@@ -202,6 +211,8 @@ impl Config {
             ),
             reclaim_max_inputs_per_tx: self.reclaim_max_inputs_per_tx,
             reclaim_margin_lovelace: self.reclaim_margin_lovelace,
+            finality_depth: self.finality_depth,
+            max_in_flight: self.max_in_flight,
         }
     }
 
@@ -243,6 +254,7 @@ impl Config {
             close_period: Duration::from_secs(self.close_period_secs),
             finality_depth: self.finality_depth,
             floe_endpoint: self.floe_endpoint.clone(),
+            max_in_flight: self.max_in_flight,
             claim_min_total: self.claim_min_total_lovelace,
             claim_min_single: self.claim_min_single_lovelace,
         }

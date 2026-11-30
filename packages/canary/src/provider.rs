@@ -23,6 +23,8 @@ pub struct Config {
     pub(crate) close_period: Duration,
     pub(crate) finality_depth: u64,
     pub(crate) floe_endpoint: String,
+    /// `subbit-claim`'s `max_in_flight`.
+    pub(crate) max_in_flight: usize,
     /// `subbit-claim`'s `min_total`: the least a `Sub` batch must claim.
     pub(crate) claim_min_total: u64,
     /// `subbit-claim`'s `min_single`: the least one channel must owe to join a batch.
@@ -98,6 +100,7 @@ impl Config {
             panic_settle_ms: 3_600_000,
             build_config: subbit_claim::config::build_config(),
             wait_interval_secs: 10,
+            max_in_flight: self.max_in_flight,
             telemetry: None,
         })
     }
@@ -106,7 +109,13 @@ impl Config {
 pub struct Provider {
     gate: gate::Process,
     index: index::Process,
-    _claim: claim::Process,
+    claim: claim::Process,
+}
+
+/// A spawned child's pid. A child just spawned has one until it is reaped, which only
+/// `wait` does.
+fn pid(child: &tokio::process::Child) -> anyhow::Result<u32> {
+    child.id().context("spawned child has no pid")
 }
 
 impl Provider {
@@ -132,11 +141,7 @@ impl Provider {
             .await
             .context("spawning subbit-claim")?;
 
-        Ok(Self {
-            gate,
-            index,
-            _claim: claim,
-        })
+        Ok(Self { gate, index, claim })
     }
 
     pub fn base_url(&self) -> String {
@@ -154,5 +159,19 @@ impl Provider {
     /// request-serving `base_url`.
     pub fn metrics_url(&self) -> String {
         self.gate.metrics_url()
+    }
+
+    /// Where the telemetry loop scrapes and samples each of the three processes.
+    pub fn telemetry_targets(&self) -> crate::telemetry::Targets {
+        crate::telemetry::Targets {
+            gate_metrics: self.gate.metrics_url(),
+            index_metrics: self.index.metrics_url(),
+            claim_base: self.claim.telemetry_url(),
+            pids: vec![
+                ("gate", self.gate.pid()),
+                ("index", self.index.pid()),
+                ("claim", self.claim.pid()),
+            ],
+        }
     }
 }

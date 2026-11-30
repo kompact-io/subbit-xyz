@@ -101,7 +101,9 @@ async fn dispatch(
             let mut wallet = submitter(ctx, subbit_wallet::Policy::DEFAULT).await?;
             *dirty = true;
             r.note("submitting -- waiting for it to land");
-            let hash = crate::sync_and_submit(&mut wallet, &mut backend, ctx).await?;
+            let clock = wallet.clock().clone();
+            let hash =
+                crate::sync_and_submit(wallet.wallet_mut(), &mut backend, &clock, ctx).await?;
             r.out(&json!({ "tx": hash.to_string() }))?;
         }
         Cmd::Providers(p) => match p {

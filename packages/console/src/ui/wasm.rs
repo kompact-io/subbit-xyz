@@ -1320,10 +1320,13 @@ impl JsWallet {
         let result = match floe_client::http::json::Client::connect(&job.work.config().floe_url)
             .await
         {
-            Ok(mut client) => crate::sync_and_submit(&mut self.mule, &mut client, &mut job.work)
-                .await
-                .map(|h| h.to_string())
-                .map_err(|e| e.to_string()),
+            Ok(mut client) => {
+                let clock = self.mule.clock().clone();
+                crate::sync_and_submit(self.mule.wallet_mut(), &mut client, &clock, &mut job.work)
+                    .await
+                    .map(|h| h.to_string())
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => Err(e.to_string()),
         };
         job.result = Some(result);

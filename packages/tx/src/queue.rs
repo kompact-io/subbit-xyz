@@ -61,8 +61,9 @@ pub struct BuildConfig {
     pub max_tx_size: usize,
     pub min_collateral_value: u64,
     pub fee_buffer: Lovelace,
-    /// If exceeds `max_tx_size`, the next attempt's budget is
-    /// `attempt_max * backoff / 256`
+    /// If the scripts exceed the ExUnits budget, the next attempt's budget is
+    /// `attempt_max * shrink_factor / 256`. (A size overrun shrinks by the overrun itself, see
+    /// [`back_off`].) 0 turns both shrinks off: an overrun is an error.
     pub shrink_factor: u8,
     /// How many times `build` will shrink-and-retry (via `backoff`)
     pub retries: u8,
@@ -103,6 +104,24 @@ const EXTRA_MARGIN: usize = 150;
 /// batch (near the ExUnits ceiling) cost about 2.02 ADA live (canary stage 4) and left
 /// 977,980 lovelace of change against a 978,370 minimum, failing the build.
 const MIN_CHANGE: Lovelace = 1_000_000;
+
+/// The size `tx` will have once signed: what is built carries no key witnesses, and each
+/// required signer adds one (canary: one per consumer whose Close or Add is in the batch).
+/// The wallet's own witness is not counted here: [`default_max_tx_size`] reserves it.
+/// Measured unsigned, a batch of 48 Opens and 16 consumer Wills passed this check and the
+/// node refused it as over 16,384 bytes (endurance, 27 Nov).
+fn signed_size(tx: &Transaction<ReadyForSigning>, signers: usize) -> usize {
+    tx.to_cbor().len() + signers * step::vkey_witness_bytes()
+}
+
+/// The one size back-off: `attempt` shrunk by how far `supplied` overran `limit`, less 5% for
+/// safety, and always by at least one byte. Both the local check in [`Queue::build_within`]
+/// (the measured signed size) and a node's size rejection (the size it measured) use it:
+/// every retry shrinks by the gap, never by a byte at a time. Never below 1.
+pub fn back_off(attempt: usize, supplied: usize, limit: usize) -> usize {
+    let scaled = attempt as u128 * limit as u128 * 95 / (supplied.max(1) as u128 * 100);
+    (scaled as usize).clamp(1, attempt.saturating_sub(1).max(1))
+}
 
 pub fn default_max_tx_size() -> usize {
     MAX_TX_SIZE - step::vkey_witness_bytes() - EXTRA_MARGIN
@@ -283,7 +302,7 @@ pub struct Forgotten {
     pub dropped: BTreeMap<Ref, Want>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Batch {
     #[cfg_attr(feature = "serde", serde(with = "as_pairs"))]
@@ -295,6 +314,14 @@ impl Batch {
     fn is_empty(&self) -> bool {
         self.wants.is_empty() && self.opens.is_empty()
     }
+
+    pub fn wants(&self) -> &BTreeMap<Ref, Want> {
+        &self.wants
+    }
+
+    pub fn opens(&self) -> &BTreeMap<String, Open> {
+        &self.opens
+    }
 }
 
 /// What `pick` selected, plus the `Bounds` it was selected against and
@@ -305,6 +332,9 @@ impl Batch {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct Picked {
     bounds: Bounds,
+    /// Channel inputs `pick_within` was told to leave alone, kept for `build`'s re-picks.
+    #[cfg_attr(feature = "serde", serde(default))]
+    exclude: BTreeSet<Input>,
     #[cfg_attr(feature = "serde", serde(with = "as_pairs"))]
     wills: BTreeMap<Input, Will>,
     batch: Batch,
@@ -624,14 +654,30 @@ impl Queue {
     /// if a pick is already pending, or if nothing ends up eligible.
     pub fn pick(&mut self, bounds: Bounds) -> Result<(), BuildError> {
         let max_size = self.settings.build_config().max_tx_size;
-        self.pick_at(bounds, max_size)
+        self.pick_within(bounds, max_size, &BTreeSet::new())
+    }
+
+    /// `pick` against an explicit byte budget, leaving out every want whose channel utxo is
+    /// in `exclude` (inputs a tx already sent spends: they wait for its outcome).
+    pub fn pick_within(
+        &mut self,
+        bounds: Bounds,
+        max_size: usize,
+        exclude: &BTreeSet<Input>,
+    ) -> Result<(), BuildError> {
+        self.pick_at(bounds, max_size, exclude.clone())
     }
 
     /// `pick`'s own body, against an explicit `max_size` rather than
     /// always reading `build_config().max_tx_size` -- the seam
     /// `build`'s own backoff loop re-picks through at a shrunk
     /// budget, without needing to mutate `settings` to do it.
-    fn pick_at(&mut self, bounds: Bounds, max_size: usize) -> Result<(), BuildError> {
+    fn pick_at(
+        &mut self,
+        bounds: Bounds,
+        max_size: usize,
+        exclude: BTreeSet<Input>,
+    ) -> Result<(), BuildError> {
         if !self.picked.is_empty() {
             return Err(BuildError::AlreadyPicked);
         }
@@ -656,6 +702,9 @@ impl Queue {
             .iter()
             .filter_map(|(r, want)| {
                 let (input, channel) = resolve_ref(r, &self.channels)?;
+                if exclude.contains(&input) {
+                    return None;
+                }
                 // A `Close`/`Elapse` that needs a side of `bounds` the
                 // caller didn't give comes back `Err` here (see
                 // `Channel::try_will`'s own doc) and is simply never a
@@ -750,6 +799,7 @@ impl Queue {
         };
         self.picked = Picked {
             bounds: picked_bounds,
+            exclude,
             wills,
             batch: Batch {
                 wants: picked_wants,
@@ -905,7 +955,8 @@ impl Queue {
     }
 
     /// `assemble`'s own result is measured against `max_tx_size`
-    /// directly -- the *real* CBOR length, not `pick`'s own
+    /// directly -- the *real* CBOR length plus one key witness per
+    /// required signer ([`signed_size`]), not `pick`'s own
     /// `accounting::Accounting` estimate (which deliberately never
     /// accounted for fuel/collateral/change/fee in the first place;
     /// see `accounting.rs`'s module doc) -- so this is the first
@@ -927,9 +978,22 @@ impl Queue {
     /// (already evicted from `batch` by `pick`) into `in_flight`
     /// keyed by the built tx's id.
     pub fn build(&mut self, fuel: &Utxos) -> Result<Transaction<ReadyForSigning>, BuildError> {
+        let limit = self.settings.build_config().max_tx_size;
+        self.build_within(fuel, limit)
+    }
+
+    /// `build` against an explicit size `limit` instead of `BuildConfig::max_tx_size`: the
+    /// caller's own back-off after a node size rejection (see [`back_off`]). The local
+    /// overrun check shrinks a pick by the same rule.
+    pub fn build_within(
+        &mut self,
+        fuel: &Utxos,
+        limit: usize,
+    ) -> Result<Transaction<ReadyForSigning>, BuildError> {
         let build_config = self.settings.build_config().clone();
         let bounds = self.picked.bounds.clone();
-        let mut attempt_max = build_config.max_tx_size;
+        let exclude = self.picked.exclude.clone();
+        let mut attempt_max = limit;
         let mut retries_left = build_config.retries;
 
         loop {
@@ -957,33 +1021,30 @@ impl Queue {
                     );
                     attempt_max = next_max;
                     self.unpick();
-                    self.pick_at(bounds.clone(), attempt_max)?;
+                    self.pick_at(bounds.clone(), attempt_max, exclude.clone())?;
                     continue;
                 }
                 Err(e) => return Err(e),
             };
-            let actual = tx.to_cbor().len();
-            if actual > build_config.max_tx_size {
-                if build_config.shrink_factor > 0 && retries_left > 0 {
+            let actual = signed_size(&tx, self.tx_signers().len());
+            if actual > limit {
+                if build_config.shrink_factor > 0 && retries_left > 0 && attempt_max > 1 {
                     retries_left -= 1;
-                    let next_max = attempt_max * build_config.shrink_factor as usize / 256;
+                    let next_max = back_off(attempt_max, actual, limit);
                     tracing::warn!(
                         actual,
-                        limit = build_config.max_tx_size,
+                        limit,
                         attempt_max,
                         next_max,
                         retries_left,
-                        "build: real tx exceeds max_tx_size, shrinking and re-picking"
+                        "build: real tx exceeds its size limit, shrinking and re-picking"
                     );
                     attempt_max = next_max;
                     self.unpick();
-                    self.pick_at(bounds.clone(), attempt_max)?;
+                    self.pick_at(bounds.clone(), attempt_max, exclude.clone())?;
                     continue;
                 }
-                return Err(BuildError::Oversized {
-                    actual,
-                    limit: build_config.max_tx_size,
-                });
+                return Err(BuildError::Oversized { actual, limit });
             }
 
             let picked = std::mem::take(&mut self.picked);
@@ -1013,13 +1074,35 @@ impl Queue {
         self.in_flight.remove(&id).is_some()
     }
 
+    /// Puts a built tx's batch back to staged. Anything staged since for the same `Ref` or
+    /// keytag is newer (a fresher IOU, say) and is kept over the rolled-back one.
     pub fn rollback(&mut self, id: Hash<32>) -> bool {
         let Some(batch) = self.in_flight.remove(&id) else {
             return false;
         };
-        self.batch.wants.extend(batch.wants);
-        self.batch.opens.extend(batch.opens);
+        for (r, want) in batch.wants {
+            self.batch.wants.entry(r).or_insert(want);
+        }
+        for (keytag, open) in batch.opens {
+            self.batch.opens.entry(keytag).or_insert(open);
+        }
         true
+    }
+
+    /// The batch a built tx carries, while it is in flight.
+    pub fn in_flight_batch(&self, id: &Hash<32>) -> Option<&Batch> {
+        self.in_flight.get(id)
+    }
+
+    /// Takes a built tx's batch out of the queue without staging it again: work that will
+    /// never be built as asked (refused), handed to the caller to report.
+    pub fn drop_in_flight(&mut self, id: Hash<32>) -> Option<Batch> {
+        self.in_flight.remove(&id)
+    }
+
+    /// The channel input `r` resolves to now, if any.
+    pub fn resolve(&self, r: &Ref) -> Option<Input> {
+        resolve_ref(r, &self.channels).map(|(input, _)| input)
     }
 
     /// Continuing outputs (from `self.picked.wills`) followed by
@@ -2114,6 +2197,62 @@ mod tests {
 
         // The same batch builds once one big-enough utxo is free.
         assert!(queue.build(&fuel()).is_ok());
+    }
+
+    /// A consumer Will is signed by its consumer after the tx is built. The size check must
+    /// count that witness: measured unsigned, a batch can pass it and still be over the
+    /// ceiling once signed (endurance, 27 Nov: 48 Opens and 16 consumer Wills, refused by
+    /// the node as over 16,384 bytes).
+    #[test]
+    fn the_size_check_counts_a_witness_for_every_signer() {
+        let queue_with = |max_tx_size: usize| {
+            let config = BuildConfig {
+                max_tx_size,
+                shrink_factor: 0,
+                ..BuildConfig::default()
+            };
+            let mut queue = Queue::new(network_parameters(), config);
+            queue.settings_mut().set_change_address(change_address());
+            queue
+                .settings_mut()
+                .set_reference_utxo(
+                    Input::new(Hash::<32>::from([99u8; 32]), 0),
+                    Output::new(change_address(), Value::new(5_000_000))
+                        .with_plutus_script(crate::VALIDATOR.script.clone()),
+                )
+                .unwrap();
+            let validator_address: Address<kind::Any> =
+                validator::address(network_parameters().network_id, None).into();
+            let input = Input::new(Hash::<32>::from([1u8; 32]), 0);
+            queue
+                .add_utxos(BTreeMap::from([(
+                    input.clone(),
+                    channel_output(&validator_address, &opened_channel(1)),
+                )]))
+                .unwrap();
+            queue
+                .propose(input, Want::Add { amount: 1_000_000 })
+                .unwrap();
+            queue.pick(Bounds::default()).unwrap();
+            queue
+        };
+
+        let unsigned = queue_with(BuildConfig::default().max_tx_size)
+            .build(&fuel())
+            .unwrap()
+            .to_cbor()
+            .len();
+
+        // The unsigned tx fits; with its consumer's witness it does not.
+        let max_tx_size = unsigned + step::vkey_witness_bytes() - 1;
+        assert!(matches!(
+            queue_with(max_tx_size).build(&fuel()),
+            Err(BuildError::Oversized { actual, limit })
+                if actual == unsigned + step::vkey_witness_bytes() && limit == max_tx_size
+        ));
+
+        // Room for the witness too: it builds.
+        assert!(queue_with(max_tx_size + 1).build(&fuel()).is_ok());
     }
 
     fn channel_output(validator_address: &Address<kind::Any>, channel: &Channel) -> Output {

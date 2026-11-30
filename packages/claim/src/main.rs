@@ -1,17 +1,27 @@
+//! The claim service: one poller that turns this provider's channels' IOUs into `Sub`/
+//! `Settle` txs.
+//!
+//! The service holds exactly one [`Lifecycle`] for its whole life: built at startup, never
+//! rebuilt. It owns the queue, the tx being built, and every tx sent and not yet final. A
+//! tick only refreshes the lifecycle's view of our channels, stages what it decides
+//! (a fresher want for a channel replaces the staged one), and then drives the lifecycle
+//! until the next tick is due: building, signing, submitting, rechecking and observing all
+//! happen in that drive. See `docs/design/submit-lifecycle.md`.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::Context;
-use cardano_sdk::{Address, Hash, Input, Output, SigningKey, address::kind};
+use cardano_sdk::{Hash, SigningKey};
 use clap::{Parser, Subcommand};
 use subbit_tx::{
-    Bounds, NetworkParameters,
-    queue::{BuildConfig, BuildError, Queue},
+    Bounds,
+    lifecycle::{self, Event, Lifecycle},
+    queue::Queue,
 };
-use subbit_wallet::{Clock, Embedded, Event, Mule, Policy, Resolution, Wallet};
-use tokio::time::{Duration as TokioDuration, interval};
+use subbit_wallet::{Clock, Embedded, Note, Until, Wallet, drive};
 use tracing::{debug, info, warn};
 
 use subbit_claim::client::Client;
@@ -21,10 +31,9 @@ use subbit_claim::floe;
 use subbit_claim::keyring::Keyring;
 use subbit_claim::keytag::is_ours;
 use subbit_claim::metrics::{Metrics, Rebroadcast};
+use subbit_claim::stage;
 
 type FloeClient = floe_client::grpc::Client;
-
-type ClaimMule = Mule<Embedded<FloeClient>, FloeClient>;
 
 #[derive(Parser)]
 #[command(
@@ -58,34 +67,34 @@ fn now() -> subbit_core::Instant {
 
 /// Why a tick stopped before deciding. Each is a `warn` and a retry
 /// next tick; readiness goes 503 once they persist past two poll
-/// intervals. Failures inside the batch loop are not tick failures:
-/// the tick did its job, one batch did not go out.
+/// intervals. A tx that does not go out is not a tick failure: the
+/// lifecycle keeps it and reports what happened to it.
 #[derive(Debug, thiserror::Error)]
 enum TickError {
     #[error("searching Floe: {0}")]
     Search(anyhow::Error),
     #[error("fetching channel summaries: {0}")]
     Summaries(#[from] subbit_claim::client::Error),
-    #[error("reference utxo rejected: {0}")]
-    RefUtxo(anyhow::Error),
     #[error("staging channel utxos: {0}")]
     Stage(anyhow::Error),
 }
 
+/// The service: one [`Lifecycle`] for its whole life, with the wallet and Floe connections
+/// it is driven through.
 struct Claimer {
+    /// Channel search.
     floe: FloeClient,
+    /// The driver's backend: reads what the chain shows about what we sent.
+    backend: FloeClient,
     client: Client,
     keyring: Keyring,
-    sub: ClaimMule,
-    /// Where change goes, Sub/Settle proceeds included: `Config::change_address`, or
-    /// this service's own wallet.
-    change_address: Address<kind::Any>,
-    /// This service's own wallet, kept topped up with fuel utxos.
-    fuel_address: Address<kind::Any>,
-    ref_script: (Input, Output),
-    network_parameters: NetworkParameters,
-    build_config: BuildConfig,
+    /// This service's own wallet: pays fees, supplies collateral, signs, submits.
+    wallet: Embedded<FloeClient>,
+    clock: Clock,
+    /// Built once, kept for the service's life: never replaced per tick.
+    lifecycle: Lifecycle,
     decision_cfg: DecisionConfig,
+    poll_interval: StdDuration,
     metrics: Arc<Metrics>,
 }
 
@@ -104,227 +113,162 @@ impl Claimer {
             })
             .collect();
 
-        self.follow_in_flight().await;
+        // The view the lifecycle works from: every channel of ours, including those a sent
+        // tx spends (it must still know them to follow that tx).
+        let outputs: BTreeMap<_, _> = utxos
+            .iter()
+            .filter_map(|utxo| floe::to_input_output(utxo).ok())
+            .filter(|(input, _)| all_channels.contains_key(input))
+            .collect();
+        let (staged, events) = stage::refresh(&mut self.lifecycle, outputs);
+        self.report(events);
+        let staged = staged.map_err(|e| TickError::Stage(e.into()));
         self.metrics
-            .observe(self.sub.tracker().len(), all_channels.len());
+            .observe(self.lifecycle.in_flight(), all_channels.len());
+        staged?;
 
-        // Anything an in-flight tx already spends must not be re-proposed
-        // until that tx either lands or is dead. (Fuel is left out by the
-        // submitter's own `utxos`.)
-        let blocked = self.sub.in_flight_inputs();
+        // A channel a sent tx spends is not decided again until that tx resolves.
+        let locked = self.lifecycle.locked();
         let channels: BTreeMap<_, _> = all_channels
             .into_iter()
-            .filter(|(input, _)| !blocked.contains(input))
+            .filter(|(input, _)| !locked.contains(input))
             .collect();
 
         let summaries = self.client.channel_summaries().await?;
-
         let wants = decide::decide(&channels, &summaries, &self.decision_cfg, now());
         if wants.is_empty() {
-            debug!(pending = self.sub.tracker().len(), "nothing to claim");
-            return Ok(());
-        }
-        info!(
-            count = wants.len(),
-            pending = self.sub.tracker().len(),
-            "submitting claims"
-        );
-
-        let channel_outputs: BTreeMap<_, _> = utxos
-            .iter()
-            .filter_map(|utxo| floe::to_input_output(utxo).ok())
-            .filter(|(input, _)| channels.contains_key(input))
-            .collect();
-
-        let mut queue = Queue::new(self.network_parameters.clone(), self.build_config.clone());
-        queue
-            .settings_mut()
-            .set_change_address(self.change_address.clone());
-        queue
-            .settings_mut()
-            .set_fuel_address(self.fuel_address.clone());
-        queue
-            .settings_mut()
-            .set_reference_utxo(self.ref_script.0.clone(), self.ref_script.1.clone())
-            .map_err(|e| TickError::RefUtxo(e.into()))?;
-        queue
-            .add_utxos(channel_outputs)
-            .map_err(|e| TickError::Stage(e.into()))?;
-        for (input, want) in wants {
-            self.metrics.proposed(&want);
-            if let Err(e) = queue.propose(input.clone(), want) {
+            debug!(pending = self.lifecycle.in_flight(), "nothing to claim");
+        } else {
+            info!(
+                count = wants.len(),
+                pending = self.lifecycle.in_flight(),
+                "staging claims"
+            );
+            for (_, want) in &wants {
+                self.metrics.proposed(want);
+            }
+            let (skipped, events) = stage::propose(&mut self.lifecycle, wants);
+            self.report(events);
+            for (input, e) in skipped {
                 warn!(%input, error = ?e, "a claim candidate no longer validates, skipping it");
             }
         }
 
-        self.submit_batches(&mut queue).await;
         Ok(())
     }
 
-    /// Resubmit what is due and observe what happened to earlier batches. All
-    /// of the retry, backoff and dead-detection policy lives in the submitter;
-    /// this only turns what it reports into metrics and logs.
-    async fn follow_in_flight(&mut self) {
-        let report = self.sub.step().await;
-        for event in report.events {
-            match event {
-                Event::Resubmitted(id) => {
-                    self.metrics.rebroadcast(Rebroadcast::Ok);
-                    info!(%id, "rebroadcast in-flight claim batch");
+    /// Builds, signs, submits, rechecks and observes until the next tick is due. Runs after
+    /// every tick, failed or not: what was already sent is still followed.
+    async fn drive(&mut self) {
+        let until = Until::Deadline(self.clock.now() + self.poll_interval);
+        let keyring = &self.keyring;
+        let metrics = &self.metrics;
+        if let Err(e) = drive(
+            &mut self.lifecycle,
+            &mut self.wallet,
+            &mut self.backend,
+            &self.clock,
+            until,
+            Bounds::default,
+            |tx| {
+                if let Err(e) = keyring.sign(tx) {
+                    warn!(error = ?e, "signing claim batch failed");
                 }
-                Event::AlreadyKnown(id) => {
-                    self.metrics.rebroadcast(Rebroadcast::Duplicate);
-                    debug!(
-                        %id,
-                        "rebroadcast rejected as a duplicate -- already landed or still \
-                         pending under amaru's own view, backing off"
-                    );
-                }
-                Event::ResubmitFailed {
-                    id,
-                    rejection,
-                    message,
-                } => {
-                    self.metrics.rebroadcast(Rebroadcast::Err);
-                    warn!(
-                        %id, ?rejection, %message,
-                        "rebroadcasting an in-flight claim batch failed, will retry"
-                    );
-                }
-                Event::ObserveFailed(message) => warn!(
-                    %message,
-                    "observing in-flight claim batches failed, leaving them pending"
-                ),
-            }
+            },
+            |note| report_note(metrics, note),
+        )
+        .await
+        {
+            warn!(error = %e, "driving the lifecycle failed, it is kept and continues next tick");
         }
-        self.report_resolved(&report.resolved);
+        self.metrics.observe(
+            self.lifecycle.in_flight(),
+            self.lifecycle.queue().channels().len(),
+        );
+        self.metrics.tip(self.lifecycle.tip());
     }
 
-    /// Turns what the submitter resolved into metrics and logs. The one reading of a
-    /// [`Resolution`], whether it came from a tick or straight from a submit.
-    fn report_resolved(&self, resolved: &[(Hash<32>, Resolution)]) {
-        for (id, resolution) in resolved {
-            match resolution {
-                Resolution::Landed => {
-                    self.metrics.landed();
-                    info!(%id, "in-flight claim batch confirmed");
-                }
-                Resolution::Dead { .. } | Resolution::TimedOut => {
-                    self.metrics.dead();
-                    warn!(
-                        %id, ?resolution,
-                        "claim batch can no longer land -- one of its inputs (channel or \
-                         fuel) was spent by another tx; freeing its inputs for a fresh \
-                         attempt"
-                    );
-                }
-                Resolution::Oversize { .. } | Resolution::Refused(_) => {
-                    self.metrics.dead();
-                    warn!(
-                        %id, ?resolution,
-                        "claim batch was refused as built; it is staged again next tick"
-                    );
-                }
-                // Backpressure, not a fault: the node's mempool is full. The batch goes
-                // back to the queue and this tick submits nothing more.
-                Resolution::Busy => info!(
-                    %id,
-                    "mempool full -- holding this claim batch for a later tick"
-                ),
-            }
+    fn report(&self, events: Vec<Event>) {
+        for event in events {
+            report_event(&self.metrics, event);
         }
     }
+}
 
-    /// One submitted tx per `Queue::pick` -- drained by its own
-    /// measured byte budget (`config.build_config.max_tx_size`), not a
-    /// fixed-count chunk -- until nothing more is staged or something
-    /// fails. A successful submission is tracked by the submitter rather
-    /// than waited on here, so the next tick can keep following it
-    /// while also making progress on other channels. Any failure
-    /// just warns and stops this tick's batching.
-    async fn submit_batches(&mut self, queue: &mut Queue) {
-        loop {
-            // `subbit-claim` only ever stages `Sub`/`Settle` -- neither looks at `bounds` at
-            // all (only `Close`/`Elapse` do, see `Queue::pick`'s own doc), so there's no
-            // real window to supply here.
-            if let Err(e) = queue.pick(Bounds::default()) {
-                if !matches!(e, BuildError::Empty) {
-                    warn!(error = ?e, "picking a claim batch failed, will retry next tick");
-                }
-                break;
-            }
+fn report_note(metrics: &Metrics, note: Note) {
+    match note {
+        Note::Event(event) => report_event(metrics, event),
+        Note::ObserveFailed(message) => warn!(
+            %message,
+            "observing in-flight claim batches failed, leaving them pending"
+        ),
+    }
+}
 
-            // The submitter leaves out inputs an in-flight batch already spends.
-            let fuel: BTreeMap<_, _> = match self.sub.utxos(None).await {
-                Ok(utxos) => utxos.unwrap_or_default(),
-                Err(e) => {
-                    warn!(error = ?e, "refetching fee-wallet utxos failed, will retry next tick");
-                    queue.unpick();
-                    break;
-                }
-            };
-
-            let mut built = match queue.build(&fuel) {
-                Ok(tx) => tx,
-                // Backpressure, not a fault: the wallet's collateral-sized utxo(s) are locked
-                // by our own in-flight batches (typically right after a sweep left just one)
-                // and come back as change when those land.
-                Err(BuildError::NoCollateral { min }) => {
-                    info!(
-                        min,
-                        pending = self.sub.tracker().len(),
-                        "no free collateral utxo -- waiting for an in-flight batch to land"
-                    );
-                    queue.unpick();
-                    break;
-                }
-                Err(e) => {
-                    warn!(error = ?e, "building claim batch failed, will retry next tick");
-                    queue.unpick();
-                    break;
-                }
-            };
-            let id = built.id();
-
-            if let Err(e) = self.keyring.sign(&mut built) {
-                warn!(error = ?e, "signing claim batch failed, will retry next tick");
-                queue.rollback(id);
-                break;
-            }
-            match self.sub.sign_tx(&built).await {
-                Ok((vkey, sig)) => built.add_witness(vkey, sig),
-                Err(e) => {
-                    warn!(error = ?e, "wallet signing claim batch failed, will retry next tick");
-                    queue.rollback(id);
-                    break;
-                }
-            };
-
-            match self.sub.submit(&built).await {
-                Ok(submitted) => {
-                    // The first attempt is classified like every later one, so it may
-                    // already have resolved: a batch that can never land goes back, not
-                    // forward.
-                    let resolved = self.sub.take_resolved();
-                    self.report_resolved(&resolved);
-                    if resolved
-                        .iter()
-                        .any(|(rid, r)| *rid == submitted && !matches!(r, Resolution::Landed))
-                    {
-                        queue.rollback(id);
-                        break;
-                    }
-                    self.metrics.submitted();
-                    info!(%submitted, "claim batch submitted; tracking until it lands");
-                    queue.finalize(submitted);
-                }
-                Err(e) => {
-                    warn!(error = ?e, "submitting claim batch failed, will retry next tick");
-                    queue.rollback(id);
-                    break;
-                }
-            }
+/// Turns what the lifecycle reports into metrics and logs.
+fn report_event(metrics: &Metrics, event: Event) {
+    match event {
+        Event::Accepted { id } => {
+            metrics.submitted();
+            info!(%id, "claim batch accepted; following it until final");
         }
+        Event::InBlock {
+            id,
+            height,
+            depth,
+            footprint,
+        } => {
+            metrics.in_block(lifecycle::Landed {
+                id,
+                height,
+                footprint,
+            });
+            debug!(%id, height, depth, ?footprint, "claim batch in a block");
+        }
+        Event::RolledBack { id } => {
+            metrics.rolled_back(id);
+            warn!(%id, "the block holding a claim batch was rolled back; following it again");
+        }
+        Event::Final { id } => {
+            metrics.landed();
+            info!(%id, "claim batch final");
+        }
+        Event::Dead { id, inputs, .. } => {
+            metrics.dead();
+            warn!(
+                %id, ?inputs,
+                "claim batch can no longer land -- an input (channel or fuel) was spent by \
+                 another tx; its claims are staged again"
+            );
+        }
+        Event::Abandoned { id } => {
+            metrics.dead();
+            warn!(%id, "claim batch left the mempool and never landed; staged again");
+        }
+        Event::Refused { id, message, .. } => {
+            metrics.dead();
+            warn!(%id, %message, "claim batch refused by the node; its claims are dropped");
+        }
+        Event::StillThere { id } => {
+            metrics.rebroadcast(Rebroadcast::Duplicate);
+            debug!(%id, "rebroadcast: the node still holds the claim batch");
+        }
+        Event::Rebroadcast { id } => {
+            metrics.rebroadcast(Rebroadcast::Ok);
+            info!(%id, "claim batch had dropped out of the mempool and went back in");
+        }
+        // Backpressure, not a fault.
+        Event::Busy { id, message } => {
+            info!(%id, %message, "node busy or unreachable -- submitting the claim batch again later")
+        }
+        Event::Scrapped { id, why } => {
+            warn!(%id, ?why, "next-in-line claim batch scrapped; its claims are staged again")
+        }
+        Event::Orphaned { id, message } => warn!(
+            %id, %message,
+            "claim batch is out of the mempool and the node will not take it back"
+        ),
+        other => debug!(event = ?other, "lifecycle"),
     }
 }
 
@@ -370,8 +314,9 @@ impl Cli {
         );
 
         // Separate connections: the client is `&mut`, and the wallet, the
-        // spent-input check and channel search each hold theirs.
+        // driver backend and channel search each hold theirs.
         let mut floe = config.floe.connect().await.context("connecting to Floe")?;
+        let backend = config.floe.connect().await.context("connecting to Floe")?;
         let wallet = Embedded::new(
             config.floe.connect().await.context("connecting to Floe")?,
             wallet_signing_key,
@@ -384,12 +329,6 @@ impl Cli {
             .clone()
             .map(Into::into)
             .unwrap_or_else(|| fuel_address.clone());
-        let sub = Mule::new(
-            wallet,
-            config.floe.connect().await.context("connecting to Floe")?,
-            Policy::service(StdDuration::from_secs(config.wait_interval_secs)),
-            Clock::tokio(),
-        );
 
         let host_pay_hash = match &config.ref_script_host {
             Some(host) => <[u8; 28]>::from(host.payment().select(|h| h, |h| h)),
@@ -417,7 +356,8 @@ impl Cli {
             let router = subbit_telemetry::health_router(ready, subbit_build_info::version_line!())
                 .merge(subbit_telemetry::metrics_router(move || {
                     render_metrics.render()
-                }));
+                }))
+                .merge(subbit_claim::metrics::landed_router(Arc::clone(&metrics)));
             tokio::spawn(async move {
                 if let Err(e) = subbit_telemetry::serve(listen, router).await {
                     tracing::error!(error = %e, "telemetry listener exited");
@@ -425,28 +365,44 @@ impl Cli {
             });
         }
 
+        let lifecycle = {
+            let mut queue = Queue::new(network_parameters, config.build_config.clone());
+            queue.settings_mut().set_change_address(change_address);
+            queue.settings_mut().set_fuel_address(fuel_address);
+            queue
+                .settings_mut()
+                .set_reference_utxo(ref_script.0, ref_script.1)
+                .context("reference utxo rejected")?;
+            Lifecycle::new(
+                queue,
+                lifecycle::Config {
+                    max_in_flight: config.max_in_flight,
+                    recheck: StdDuration::from_secs(config.wait_interval_secs),
+                    ..Default::default()
+                },
+            )
+        };
+
         let mut claimer = Claimer {
             floe,
+            backend,
             client: Client::new(config.server_endpoint.clone()),
             keyring,
-            sub,
-            change_address,
-            fuel_address,
-            ref_script,
-            network_parameters,
-            build_config: config.build_config.clone(),
+            wallet,
+            clock: Clock::tokio(),
+            lifecycle,
             decision_cfg: DecisionConfig {
                 min_total: config.min_total,
                 min_single: config.min_single,
                 panic_settle: subbit_core::Duration::from_millis(config.panic_settle_ms),
             },
+            poll_interval,
             metrics,
         };
 
-        let mut ticker = interval(TokioDuration::from_secs(config.poll_interval_secs));
+        // No timer here: each tick drives the lifecycle until the next one is due.
         let mut n = 0u64;
         loop {
-            ticker.tick().await;
             n += 1;
             let started = Instant::now();
             match claimer.tick(n).await {
@@ -456,6 +412,7 @@ impl Cli {
                     warn!(tick = n, error = %e, "tick failed, will retry next tick");
                 }
             }
+            claimer.drive().await;
         }
     }
 }

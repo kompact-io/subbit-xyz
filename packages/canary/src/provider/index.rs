@@ -17,6 +17,8 @@ pub(crate) struct Process {
     _child: Child,
     _dir: tempfile::TempDir,
     addr: SocketAddr,
+    telemetry: SocketAddr,
+    pid: u32,
 }
 
 impl Process {
@@ -33,11 +35,22 @@ impl Process {
         let dir = tempfile::tempdir()?;
         let mut child = spawn_with_config(&dir, "lineage-index", &config, &["run"])?;
         wait_ready(&mut child, telemetry).await?;
+        let pid = super::pid(&child)?;
         Ok(Self {
             _child: child,
             _dir: dir,
             addr,
+            telemetry,
+            pid,
         })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn metrics_url(&self) -> String {
+        format!("http://{}/metrics", self.telemetry)
     }
 
     /// Where `POST /query/search-channels` is served from.

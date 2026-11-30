@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use cardano_sdk::{Hash, Input};
+use subbit_floe::Overrun;
 
 use super::observe::InputStatus;
 use super::policy::Policy;
@@ -20,9 +21,9 @@ pub enum Resolution {
     Dead { inputs: BTreeSet<Input> },
     /// `Policy::give_up_after` elapsed with neither.
     TimedOut,
-    /// Too big, or over the script budget: only a smaller tx can land. `limit` is the
-    /// ceiling in bytes where the backend named one.
-    Oversize { limit: Option<u64> },
+    /// Too big, or over the script budget: only a smaller tx can land. `bytes` is set when
+    /// the backend named the size it measured and the ceiling.
+    Oversize { bytes: Option<Overrun> },
     /// The backend refused it for a reason resubmitting cannot change.
     Refused(String),
     /// The backend had no room for it on its first submit (a full mempool), so it was

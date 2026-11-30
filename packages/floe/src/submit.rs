@@ -5,9 +5,11 @@
 
 mod convert;
 mod reject;
+mod sight;
 
 pub use convert::{
     OutputError, find_ref_script, live_map, out_ref_to_input, to_input, to_input_output, to_output,
     to_txo_ref,
 };
-pub use reject::{OutRef, Rejection, classify, classify_message, classify_other};
+pub use reject::{OutRef, Overrun, Rejection, classify, classify_message, classify_other};
+pub use sight::{Seen, Sighting, sight};

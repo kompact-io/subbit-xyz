@@ -45,6 +45,10 @@ pub struct Settings {
     pub discovery_give_up_after: std::time::Duration,
     pub reclaim_max_inputs_per_tx: usize,
     pub reclaim_margin_lovelace: u64,
+    /// Depth at which the canary's own L1 txs count as final.
+    pub finality_depth: u64,
+    /// Most of the canary's own txs in the mempool at once.
+    pub max_in_flight: usize,
 }
 
 /// Caps the doubling backoff below -- uncapped, a few doublings would eat the whole
@@ -140,6 +144,8 @@ impl Chain {
         // out `Elapse`. Canary is both sides of every channel, so it is always on.
         let mut ctx = Ctx::default();
         ctx.config_set_provider_mode(true);
+        ctx.config_set_finality_depth(settings.finality_depth);
+        ctx.config_set_max_in_flight(settings.max_in_flight);
         let mut chain = Self {
             ctx,
             wallet,
@@ -369,31 +375,39 @@ impl Chain {
         self.ctx.queue_propose_by_id(keytag, want).is_ok()
     }
 
-    /// Submits every currently staged Open/Will, batched/retried, then refreshes.
+    /// Submits every currently staged Open/Will and follows each tx until it is final, dead
+    /// or refused (`subbit_console::submit`, over the `Ctx`'s one lifecycle), then refreshes.
     pub async fn flush(&mut self) -> anyhow::Result<()> {
-        if !self.ctx.queue_has_staged() {
+        if !self.ctx.queue_has_staged() && !self.ctx.queue_in_flight() {
             return Ok(());
         }
-        // `NothingStaged` can surface *mid-submit* too, not just from the empty-queue
-        // check above: a staged want can turn out stale (its channel was spent by a
-        // concurrent step, `subbit-claim`'s say) and be dropped once `submit` is already
-        // underway, leaving nothing to send. That is the race resolving itself, not a
-        // failure. Whether a submitted tx can still land is `submit`'s to settle, from the
-        // chain: nothing here second-guesses it.
-        // A full mempool is backpressure: what it held back stays queued for the next flush.
-        match subbit_console::submit(&mut self.wallet, &mut self.ctx).await {
-            Ok(_)
-            | Err(subbit_console::Error::NothingStaged | subbit_console::Error::MempoolFull) => {}
+        // `NothingStaged`: nothing went final this flush. What is staged waits on a later view
+        // (a want whose channel a concurrent `subbit-claim` step moved): the race resolving
+        // itself, not a failure. Whether a tx can still land is the lifecycle's to decide,
+        // from the chain: nothing here second-guesses it.
+        let clock = self.wallet.clock().clone();
+        match subbit_console::submit(
+            self.wallet.wallet_mut(),
+            &mut self.discovery,
+            &clock,
+            &mut self.ctx,
+        )
+        .await
+        {
+            Ok(_) | Err(subbit_console::Error::NothingStaged) => {}
             Err(e) => return Err(e.into()),
         }
-        // `submit` follows every tx it sent to a resolution before returning. One still in
-        // flight would hold its consumer's step in the queue for good (skipped every round):
-        // a bug in the code under test, so fail here rather than strand it.
-        anyhow::ensure!(
-            !self.ctx.queue_in_flight(),
-            "submit returned with a tx still in flight: its consumers would be skipped forever"
-        );
         self.refresh().await
+    }
+
+    /// Our txs seen landing (or rolling back) since the last call, for telemetry.
+    pub fn take_landed(&mut self) -> Vec<subbit_console::Landing> {
+        self.ctx.take_landed()
+    }
+
+    /// Floe's tip at the lifecycle's last sighting (0 before the first).
+    pub fn tip(&self) -> u64 {
+        self.ctx.lifecycle_tip()
     }
 
     /// Keytags of the channels with a step still in the queue (staged, picked or in

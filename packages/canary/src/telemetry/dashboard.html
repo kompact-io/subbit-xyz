@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Canary run</title>
+    <link rel="stylesheet" href="vendor/uPlot.min.css" />
+    <style>
+      /* After subbit-app (packages/app/src/style.css): monospace, black on white, thin rules. */
+      :root {
+        --bg: #fff;
+        --fg: #111;
+        --dim: #6b7280;
+        --line: #d1d5db;
+        --accent: #111;
+        --ok: #15803d;
+        --warn: #b45309;
+        --bad: #b91c1c;
+        --mono:
+          "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111;
+          --fg: #eee;
+          --dim: #9ca3af;
+          --line: #333;
+          --accent: #eee;
+          --ok: #4ade80;
+          --warn: #fbbf24;
+          --bad: #f87171;
+        }
+      }
+      /* Two more muted series hues, for charts with more series than the tokens above. */
+      :root {
+        --s6: #4b6a9b;
+        --s7: #8a5a83;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --s6: #8fa8d4;
+          --s7: #c79bc0;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.5 var(--mono);
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 0;
+      }
+      .dim,
+      small {
+        color: var(--dim);
+      }
+      .err {
+        color: var(--bad);
+      }
+      .page {
+        max-width: 1280px;
+        margin: 0 auto;
+        padding: 0 0.75rem calc(1rem + env(safe-area-inset-bottom));
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.25rem 1rem;
+        padding: 0.75rem 0;
+      }
+      h1 {
+        font-size: 1rem;
+        font-weight: 600;
+        margin: 0;
+      }
+      h2 {
+        font-size: 0.9rem;
+        font-weight: 600;
+        margin: 0 0 0.25rem;
+      }
+      #status {
+        font-size: 0.85rem;
+        overflow-wrap: anywhere;
+      }
+      #errors:empty,
+      #nouplot[hidden],
+      #charts[hidden] {
+        display: none;
+      }
+      #errors,
+      #nouplot {
+        margin: 0.5rem 0;
+        font-size: 0.85rem;
+      }
+      .tiles {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr));
+        gap: 0.75rem 1.5rem;
+        padding: 0.75rem 0;
+      }
+      .tile {
+        min-width: 0;
+      }
+      .tile .label,
+      .tile .sub {
+        color: var(--dim);
+        font-size: 0.8rem;
+      }
+      .tile .value {
+        font-size: 1.25rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+      .tile .sub {
+        overflow-wrap: anywhere;
+      }
+      .charts {
+        display: grid;
+        grid-template-columns: 1fr;
+      }
+      @media (min-width: 900px) {
+        .charts {
+          grid-template-columns: 1fr 1fr;
+          column-gap: 1.5rem;
+        }
+      }
+      .chart {
+        min-width: 0;
+        padding: 0.75rem 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .plot {
+        width: 100%;
+        overflow: hidden;
+      }
+      .chart h2 {
+        display: flex;
+        align-items: baseline;
+        gap: 0.75rem;
+      }
+      .chart h2 .reset {
+        font: inherit;
+        font-size: 0.75rem;
+        font-weight: 400;
+        color: var(--dim);
+        background: none;
+        border: 1px solid var(--line);
+        border-radius: 3px;
+        padding: 0 0.4rem;
+        cursor: pointer;
+      }
+      .chart h2 .reset:hover {
+        color: var(--fg);
+      }
+      .chart h2 .reset[hidden] {
+        display: none;
+      }
+      .help {
+        font: inherit;
+        font-size: 0.75em;
+        font-weight: 400;
+        color: var(--dim);
+        background: none;
+        border: 0;
+        padding: 0 0.15rem;
+        cursor: pointer;
+      }
+      .help:hover,
+      .help:focus-visible {
+        color: var(--fg);
+      }
+      dialog {
+        max-width: min(36rem, calc(100vw - 2rem));
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 1rem 1.25rem;
+        font-size: 0.85rem;
+      }
+      dialog::backdrop {
+        background: rgb(0 0 0 / 0.35);
+      }
+      dialog h2 {
+        margin-bottom: 0.5rem;
+      }
+      dialog p {
+        margin: 0 0 0.6rem;
+      }
+      dialog form {
+        text-align: right;
+      }
+      dialog form button {
+        font: inherit;
+        background: none;
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 3px;
+        padding: 0.1rem 0.75rem;
+        cursor: pointer;
+      }
+      /* uPlot: keep its layout, take the page's type and colours. */
+      .uplot,
+      .uplot * {
+        font-family: var(--mono);
+      }
+      .uplot .u-legend {
+        font-size: 0.75rem;
+        text-align: left;
+        color: var(--fg);
+      }
+      .uplot .u-legend .u-series > * {
+        padding: 1px 6px 1px 0;
+      }
+      /* Fixed-width values: the legend keeps its line breaks, so its height never changes while hovering. */
+      .uplot .u-legend .u-value {
+        color: var(--dim);
+        font-variant-numeric: tabular-nums;
+        display: inline-block;
+        min-width: 12ch;
+      }
+      .legend {
+        min-height: 1.2rem;
+        margin-bottom: 0.25rem;
+      }
+      .uplot .u-select {
+        background: color-mix(in srgb, var(--dim) 18%, transparent);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <header>
+        <h1>canary run</h1>
+        <span class="dim" id="status">loading…</span>
+      </header>
+      <hr />
+      <p id="nouplot" hidden>
+        uPlot not found next to the canary binary — build with `cargo xtask
+        build`
+      </p>
+      <p id="errors" class="err"></p>
+      <section class="tiles" id="tiles"></section>
+      <hr />
+      <section class="charts" id="charts"></section>
+    </div>
+    <dialog id="help">
+      <h2></h2>
+      <div></div>
+      <form method="dialog"><button>close</button></form>
+    </dialog>
+    <script src="vendor/uPlot.iife.min.js"></script>
+    <script>
+      "use strict";
+      // Draws what canary derived (telemetry/derive.rs). Fetches, picks fields, formats and draws:
+      // every number is computed server-side.
+      const pct = (v) => (v == null ? null : v * 100);
+      const fmt = (v, d = 1) =>
+        v == null || Number.isNaN(v)
+          ? "–"
+          : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
+      const ada = (l) => (l == null ? "–" : fmt(l / 1e6, 3) + " ₳");
+      const PROCS = ["gate", "index", "claim", "canary"];
+
+      let snaps = [];
+      let interval = 15;
+
+      // unit: suffix for hover values; axis: the y axis label.
+      const CHARTS = [
+        {
+          title: "Accepted spends / s",
+          unit: "/s",
+          axis: "spends / s",
+          series: [
+            { name: "per interval", get: (s) => s.l2.spends_per_s },
+            { name: "15-min avg", get: (s) => s.l2.spends_per_s_window },
+          ],
+        },
+        {
+          title: "Rejected spends / s, by reason",
+          unit: "/s",
+          axis: "spends / s",
+          dynamic: (s) =>
+            Object.entries(s.l2.rejections_per_s || {})
+              .filter(([, v]) => v > 0)
+              .map(([k]) => k),
+          getFor: (r) => (s) => (s.l2.rejections_per_s || {})[r],
+        },
+        {
+          title: "Our share of block capacity, 15-min window",
+          unit: "%",
+          axis: "% of block limit",
+          yMax: 100,
+          series: [
+            {
+              name: "steps mean",
+              get: (s) => pct(s.l1.window?.steps_share?.mean),
+            },
+            {
+              name: "steps p90",
+              get: (s) => pct(s.l1.window?.steps_share?.p90),
+            },
+            {
+              name: "bytes mean",
+              get: (s) => pct(s.l1.window?.bytes_share?.mean),
+            },
+          ],
+        },
+        {
+          title: "Our txs per block, 15-min window",
+          unit: "",
+          axis: "txs / block",
+          series: [
+            { name: "canary", get: (s) => s.l1.window?.txs_per_block.canary },
+            { name: "claim", get: (s) => s.l1.window?.txs_per_block.claim },
+          ],
+        },
+        {
+          title: "Claim pending batches",
+          unit: "",
+          axis: "batches",
+          series: [{ name: "pending", get: (s) => s.l1.claim?.pending }],
+        },
+        {
+          title: "CPU % of one core",
+          unit: "%",
+          axis: "% of one core",
+          series: PROCS.map((p) => ({
+            name: p,
+            get: (s) => s.procs[p]?.cpu_pct,
+          })),
+        },
+        {
+          title: "RSS (MB)",
+          unit: " MB",
+          axis: "MB",
+          series: PROCS.map((p) => ({
+            name: p,
+            get: (s) => s.procs[p]?.rss_mb,
+          })),
+        },
+        {
+          title: "Index age (s)",
+          unit: " s",
+          axis: "s",
+          series: [
+            {
+              name: "gate's last lineage report",
+              get: (s) => s.l2.gate_index_age_s,
+            },
+            {
+              name: "index's last good tick",
+              get: (s) => s.l2.index_last_ok_age_s,
+            },
+          ],
+        },
+      ];
+
+      // The (?) text for every tile and chart, keyed by its title. "Ours" means canary's and
+      // subbit-claim's txs, from our own record of what landed, not read from the chain.
+      const WINDOW = "the last 15 minutes (a sliding window)";
+      const OURS =
+        "Counted from our own record of landed txs (canary's and subbit-claim's), not read from the chain. On preprod our txs are nearly everything in the blocks we use, so this approximates how full the blocks are.";
+      const HELP = {
+        "Spends / s": [
+          `Spends gate accepted per second, averaged over ${WINDOW}.`,
+          "A spend is one paid request: a consumer's signed receipt that gate checked and accepted.",
+        ],
+        "Live consumers": [
+          "Canary consumers that have not yet finished their lifecycle (opened, spending, or closing).",
+          "Below: the total spends gate has accepted since gate started.",
+        ],
+        "Our steps share, mean": [
+          `For each block in ${WINDOW}: the script execution steps our txs used, as a share of the block's step limit (20 billion). This is the mean over those blocks, empty ones included. p50 and p90 are the median and 90th percentile.`,
+          OURS,
+        ],
+        "Our txs / block": [
+          `Our landed txs per block over ${WINDOW}, empty blocks included.`,
+          "canary: the consumers' own txs (open, close and so on). claim: subbit-claim's batch claims.",
+        ],
+        "Blocks with ≥1 of ours": [
+          `The share of blocks in ${WINDOW} that hold at least one of our txs. Below: the share holding at least three, and how many blocks are in the window.`,
+          OURS,
+        ],
+        "Fee per spend": [
+          "The fees of all our landed txs this run, divided by the spends gate has accepted.",
+          "Below: the run's total fees.",
+        ],
+        "Run blocks": [
+          "How many blocks there have been since the run started (since canary first saw a tip).",
+          "Below: the current tip height, and the median size of our txs as a share of the 16,384-byte tx limit.",
+        ],
+        "Host load": [
+          "The Linux load average over the last 1, 5 and 15 minutes: how many tasks were running or waiting for a CPU (or blocked on disk) on average.",
+          "Compare it with how many CPU threads the host has: below that count, CPUs sit idle some of the time; above it, work is queuing for a CPU. It covers the whole host, not only our processes.",
+        ],
+        "Accepted spends / s": [
+          "Spends gate accepted per second.",
+          `per interval: since the previous sample. 15-min avg: over ${WINDOW}.`,
+        ],
+        "Rejected spends / s, by reason": [
+          "Spends gate rejected per second since the previous sample, one line per rejection reason gate reported.",
+          "A reason first appears once its rate is above zero, and keeps its colour after that.",
+        ],
+        "Our share of block capacity, 15-min window": [
+          `For each block in ${WINDOW}: what our txs used as a share of the block's limit. The steps lines use the execution step limit (20 billion); the bytes line uses the block body size limit (90,112 bytes). Mean and p90 (90th percentile) are taken over the window's blocks, empty ones included.`,
+          OURS,
+        ],
+        "Our txs per block, 15-min window": [
+          `Our landed txs per block over ${WINDOW}, empty blocks included.`,
+          "canary: the consumers' own txs. claim: subbit-claim's batch claims.",
+        ],
+        "Claim pending batches": [
+          "Batches subbit-claim has submitted that have neither landed nor been given up on.",
+          "If this keeps rising, claim txs are not landing.",
+        ],
+        "CPU % of one core": [
+          "The CPU time each process used since the previous sample (user plus kernel), as a percentage of one core.",
+          "100% means one core was fully busy. It can go above 100% when a process runs on several cores.",
+        ],
+        "RSS (MB)": [
+          "Each process's resident memory: how much RAM it is actually using.",
+          "If it keeps rising over a long run, something is growing without bound.",
+        ],
+        "Index age (s)": [
+          "How stale the lineage data is.",
+          "gate's last lineage report: seconds since gate last applied a report from the index. index's last good tick: seconds since the index last finished a pass over Floe.",
+          "A sawtooth that resets at the polling interval is normal. A line that keeps rising means data has stopped flowing.",
+        ],
+      };
+      const helpBtn = (k) =>
+        HELP[k]
+          ? `<button type="button" class="help" data-help="${k}" aria-label="About ${k}">(?)</button>`
+          : "";
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest(".help");
+        const dlg = document.getElementById("help");
+        if (b) {
+          dlg.querySelector("h2").textContent = b.dataset.help;
+          dlg
+            .querySelector("div")
+            .replaceChildren(
+              ...HELP[b.dataset.help].map((t) =>
+                Object.assign(document.createElement("p"), { textContent: t }),
+              ),
+            );
+          dlg.showModal();
+        } else if (e.target === dlg) dlg.close(); // click on the backdrop
+      });
+
+      // Rejection reasons keep the colour of their first appearance.
+      // Reasons appear once first nonzero, and keep that colour.
+      const reasonOrder = [];
+
+      function tiles(s) {
+        const w = s.l1.window,
+          r = s.l1.run;
+        const items = [
+          ["Spends / s", fmt(s.l2.spends_per_s_window), "15-min average"],
+          [
+            "Live consumers",
+            fmt(s.l2.live_consumers, 0),
+            `${fmt(s.l2.accepted_total, 0)} spends accepted`,
+          ],
+          [
+            "Our steps share, mean",
+            w?.steps_share ? fmt(pct(w.steps_share.mean)) + "%" : "–",
+            `15 min · p50 ${w?.steps_share ? fmt(pct(w.steps_share.p50)) + "%" : "–"} · p90 ${w?.steps_share ? fmt(pct(w.steps_share.p90)) + "%" : "–"}`,
+          ],
+          [
+            "Our txs / block",
+            fmt(w?.txs_per_block.total, 2),
+            `15 min · canary ${fmt(w?.txs_per_block.canary, 2)} · claim ${fmt(w?.txs_per_block.claim, 2)}`,
+          ],
+          [
+            "Blocks with ≥1 of ours",
+            w ? fmt(pct(w.with_1), 0) + "%" : "–",
+            `≥3: ${w ? fmt(pct(w.with_3), 0) + "%" : "–"} · ${fmt(w?.blocks, 0)} blocks`,
+          ],
+          [
+            "Fee per spend",
+            s.l1.fee_per_spend == null
+              ? "–"
+              : fmt(s.l1.fee_per_spend, 0) + " lovelace",
+            `run fees ${ada(r?.fees_lovelace)}`,
+          ],
+          [
+            "Run blocks",
+            fmt(r?.blocks, 0),
+            `tip ${fmt(s.l1.tip, 0)} · tx size p50 ${r?.tx_size_share ? fmt(pct(r.tx_size_share.p50), 0) + "%" : "–"} of max`,
+          ],
+          [
+            "Host load",
+            s.loadavg ? s.loadavg.map((v) => fmt(v, 2)).join(" · ") : "–",
+            "1 · 5 · 15 min",
+          ],
+        ];
+        document.getElementById("tiles").innerHTML = items
+          .map(
+            ([l, v, sub]) =>
+              `<div class="tile"><div class="label">${l} ${helpBtn(l)}</div><div class="value">${v}</div><div class="sub">${sub}</div></div>`,
+          )
+          .join("");
+      }
+
+      function seriesOf(c) {
+        if (!c.dynamic) return c.series;
+        for (const s of snaps)
+          for (const r of c.dynamic(s))
+            if (!reasonOrder.includes(r)) reasonOrder.push(r);
+        return reasonOrder.map((r) => ({ name: r, get: c.getFor(r) }));
+      }
+
+      // ---- charts (uPlot) ----
+      const HAVE_UPLOT = typeof uPlot !== "undefined";
+      const HEIGHT = 200;
+      const css = (name) =>
+        getComputedStyle(document.documentElement)
+          .getPropertyValue(name)
+          .trim();
+      const palette = () =>
+        ["--fg", "--ok", "--warn", "--bad", "--dim", "--s6", "--s7"].map(css);
+      const SYNC = HAVE_UPLOT ? uPlot.sync("canary") : null;
+
+      const charts = CHARTS.map((c) => {
+        const card = document.createElement("div");
+        card.className = "chart";
+        card.innerHTML =
+          `<h2><span>${c.title} ${helpBtn(c.title)}</span><button type="button" class="reset" hidden>reset zoom</button></h2>` +
+          `<div class="legend"></div><div class="plot" role="img" aria-label="${c.title}"></div>`;
+        document.getElementById("charts").appendChild(card);
+        const ch = {
+          c,
+          el: card.querySelector(".plot"),
+          legend: card.querySelector(".legend"),
+          reset: card.querySelector(".reset"),
+          plot: null,
+          sig: "",
+          width: 0,
+        };
+        ch.reset.addEventListener("click", () => {
+          const xs = ch.plot?.data[0];
+          if (xs?.length)
+            ch.plot.setScale("x", { min: xs[0], max: xs[xs.length - 1] });
+        });
+        if (HAVE_UPLOT)
+          new ResizeObserver(() => {
+            const w = ch.el.clientWidth;
+            if (ch.plot && w > 0 && w !== ch.width) {
+              ch.width = w;
+              ch.plot.setSize({ width: w, height: HEIGHT });
+            }
+          }).observe(ch.el);
+        return ch;
+      });
+
+      const isZoomed = (u) => {
+        const xs = u.data[0],
+          x = u.scales.x;
+        return xs.length > 1 && (x.min > xs[0] || x.max < xs[xs.length - 1]);
+      };
+      // Off the plot, the legend shows the latest sample instead of blanking.
+      const legendLatest = (u) => {
+        if (u.cursor.idx == null && u.data[0].length)
+          u.setLegend({ idx: u.data[0].length - 1 });
+      };
+
+      function options(ch, series) {
+        const c = ch.c;
+        const pal = palette(),
+          dim = css("--dim"),
+          line = css("--line");
+        const font = `11px ${css("--mono")}`;
+        const axis = {
+          stroke: dim,
+          font,
+          labelFont: font,
+          grid: { stroke: line, width: 1 },
+          ticks: { stroke: line, width: 1, size: 4 },
+        };
+        const yRange =
+          c.yMax != null
+            ? () => [0, c.yMax]
+            : (u, lo, hi) => [
+                0,
+                hi > 0 ? uPlot.rangeNum(0, hi, 0.1, true)[1] : 1,
+              ];
+        return {
+          width: 0,
+          height: HEIGHT,
+          cursor: { sync: { key: SYNC.key }, drag: { x: true, y: false } },
+          // Legend sits above the plot, so it stays in view while hovering.
+          legend: {
+            live: true,
+            mount: (u, el) => ch.legend.replaceChildren(el),
+          },
+          hooks: {
+            setCursor: [legendLatest],
+            setData: [legendLatest],
+            setScale: [
+              (u, key) => {
+                if (key === "x") ch.reset.hidden = !isZoomed(u);
+              },
+            ],
+          },
+          scales: { x: { time: true }, y: { range: yRange } },
+          axes: [
+            // One row of 24h ticks; seconds only on a wide plot of a run shorter than an hour.
+            {
+              ...axis,
+              space: 55,
+              values: (u, vals) => {
+                const secs =
+                  u.scales.x.max - u.scales.x.min < 3600 && u.width > 480;
+                const o = {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  hourCycle: "h23",
+                  ...(secs ? { second: "2-digit" } : {}),
+                };
+                return vals.map((v) =>
+                  new Date(v * 1000).toLocaleTimeString([], o),
+                );
+              },
+            },
+            {
+              ...axis,
+              label: c.axis,
+              labelSize: 16,
+              size: 56,
+              values: (u, vals) => vals.map((v) => fmt(v, 3)),
+            },
+          ],
+          series: [
+            {
+              label: "time",
+              value: (u, v) =>
+                v == null ? "–" : new Date(v * 1000).toLocaleTimeString(),
+            },
+            ...series.map((s, i) => ({
+              label: s.name,
+              stroke: pal[i % pal.length],
+              dash: i >= pal.length ? [6, 3] : undefined,
+              width: 1.5,
+              points: { show: false },
+              value: (u, v) => (v == null ? "–" : fmt(v, 3) + c.unit),
+            })),
+          ],
+        };
+      }
+
+      function draw(ch) {
+        const series = seriesOf(ch.c);
+        const data = [
+          snaps.map((p) => p.ts),
+          ...series.map((s) => snaps.map((p) => s.get(p) ?? null)),
+        ];
+        const sig = series.map((s) => s.name).join("\n");
+        if (ch.plot && sig === ch.sig) {
+          // Keep a drag-zoom across polls; double-click resets it.
+          ch.plot.setData(data, !isZoomed(ch.plot));
+          return;
+        }
+        if (ch.plot) ch.plot.destroy();
+        const opts = options(ch, series);
+        ch.width = opts.width = ch.el.clientWidth;
+        ch.plot = new uPlot(opts, data, ch.el);
+        ch.sig = sig;
+      }
+
+      // Colours come from the CSS tokens: rebuild every plot when the scheme flips.
+      function rebuildAll() {
+        for (const ch of charts) {
+          if (ch.plot) ch.plot.destroy();
+          ch.plot = null;
+        }
+        render();
+      }
+      matchMedia("(prefers-color-scheme: dark)").addEventListener(
+        "change",
+        rebuildAll,
+      );
+
+      function render() {
+        if (snaps.length === 0) return;
+        const last = snaps[snaps.length - 1];
+        tiles(last);
+        if (HAVE_UPLOT) charts.forEach(draw);
+        const errs = Object.entries(last.errors || {});
+        document.getElementById("errors").textContent = errs
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(" · ");
+        document.getElementById("status").textContent =
+          `updated ${new Date(last.ts * 1000).toLocaleTimeString()} · every ${fmt(interval, 0)} s · ${snaps.length} samples`;
+      }
+
+      async function poll() {
+        try {
+          const since = snaps.length ? snaps[snaps.length - 1].ts : 0;
+          const r = await fetch(`api/snapshots?since=${since}`);
+          const body = await r.json();
+          interval = body.interval_secs;
+          snaps = snaps.concat(body.snapshots);
+          render();
+        } catch (e) {
+          document.getElementById("status").textContent = `fetch failed: ${e}`;
+        }
+        setTimeout(poll, interval * 1000);
+      }
+
+      if (!HAVE_UPLOT) {
+        document.getElementById("nouplot").hidden = false;
+        document.getElementById("charts").hidden = true;
+      }
+      poll();
+    </script>
+  </body>
+</html>

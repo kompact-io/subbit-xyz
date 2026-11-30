@@ -4,7 +4,7 @@ use crate::Channel;
 
 /// A new channel being created in this batch: the channel state itself,
 /// plus the optional stake credential its output address should carry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Open {
     channel: Channel,

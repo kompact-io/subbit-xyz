@@ -8,12 +8,14 @@
 //! Any `Wallet` can be mule'd, so long as its `Error` implements `Classify`
 //! (how that error reads as a submit rejection).
 
+pub mod drive;
 pub mod mule;
 pub mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod wallet;
 
+pub use drive::{Note, Until, drive};
 pub use mule::{
     Backoff, Clock, Event, InputStatus, Mule, Observation, Outcome, Policy, Resolution, Sleep,
     StepReport, Tracker,
