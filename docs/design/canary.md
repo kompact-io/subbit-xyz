@@ -192,19 +192,23 @@ is the only backstop.
 
 ## Reconciliation
 
-At the end of a run canary prints, after the per-dialect summary:
+Canary's output is JSON events (one per line, the message is the event name) and Prometheus
+series prefixed `canary_` on its private `/metrics` (`telemetry.listen`). The vocabulary is in
+`notes/plan-canary-consumer-only.md`.
 
-- `L1 steps`: for each step kind, how many were staged, how many landed (their flush
-  confirmed), and the difference. `Open` is re-staged every round until it lands, so its
-  staged count exceeds the number of consumers.
-- The consumers' totals, by dialect: accepted, `committed`, `spent` and each rejection reason.
-  Comparing them with gate's counters is a query over gate's `/metrics`, not canary's job.
+- At the end of a run, one `steps` event per step kind: how many were staged and how many
+  landed (showed on chain). `Open` is re-staged every round until it lands, so its staged
+  count exceeds the number of consumers. `canary_steps_{staged,landed,dropped}_total` carry
+  the same counts live.
+- The consumers' totals: `canary_spends_total{dialect}` and `canary_rejections_total{kind}`,
+  over every consumer spawned. Comparing them with gate's counters is a query over both
+  `/metrics`, not canary's job.
 
-**Pipelined personas.** While several requests are in flight the stamp's `spent` is only an upper bound (up to about `(W-1) * cost` above gate's), so a pipelined consumer's tally does not read it. Its `spent` is the sum of the costs of the requests it saw served, a fact it has exactly. `committed` is the highest value read from the stamp. One-at-a-time personas keep the stamp's own `spent`, unchanged. The tally also carries `peak_in_flight`, the most requests the stamp had outstanding at once as seen when a request settled (a lower bound on real overlap); the per-consumer end lines and the summary print it, and a pipelined run showing `peak_in_flight=1` means pipelining did not happen.
+**Pipelined personas.** While several requests are in flight the stamp's `spent` is only an upper bound (up to about `(W-1) * cost` above gate's), so a pipelined consumer's tally does not read it. Its `spent` is the sum of the costs of the requests it saw served, a fact it has exactly. `committed` is the highest value read from the stamp. One-at-a-time personas keep the stamp's own `spent`, unchanged. The tally also carries `peak_in_flight`, the most requests the stamp had outstanding at once as seen when a request settled (a lower bound on real overlap); each consumer's `ended` event carries it, and a pipelined run showing `peak_in_flight=1` means pipelining did not happen.
 
-**Flat-L2 guard.** Every round the orchestrator sums accepted spends over the whole run (live consumers plus finished ones; the round log prints both "by live consumers" and "cumulative"). If that sum has not risen for `l2_flat_rounds` consecutive rounds (default 10, 0 = off) while at least one consumer is spending and not closing, it prints `canary: L2 FLAT ...` each round. A run that ever tripped it prints `canary: FAILED -- L2 FLAT ...` after the summary and exits non-zero. Plain reconciliation cannot see a dead L2, since consumers and gate agree about the rejections.
+**Flat-L2 guard.** Every round the orchestrator sums accepted spends over the whole run (live consumers plus finished ones; the `round` event carries both, as `spends` and `spends_total`). If that sum has not risen for `l2_flat_rounds` consecutive rounds (default 10, 0 = off) while at least one consumer is spending and not closing, it warns `l2_flat` each round. A run that ever tripped it ends with `stopped` `reason=failed` and exits non-zero. Plain reconciliation cannot see a dead L2, since consumers and gate agree about the rejections.
 
-Every consumer ends with exactly one `spend loop stopped (...)` line, or `spend loop never ran`: a consumer reaped (or drained) before its loop published a stop reason prints `killed: <why>`.
+Every consumer reports exactly one `consumer` event with `transition=ended`. Its `reason` is the loop's stop reason, or `never_ran`, or `killed` for a consumer reaped (or drained) before its loop published one; those two carry `why`.
 
 ## Open items
 

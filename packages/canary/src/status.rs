@@ -48,7 +48,8 @@ impl Census {
         })
     }
 
-    pub fn print(&self) {
+    /// The `channels` event.
+    pub fn report(&self) {
         let (mut opened, mut closed, mut settled) = (0, 0, 0);
         for channel in &self.ours {
             match channel.variables().stage() {
@@ -57,12 +58,14 @@ impl Census {
                 Stage::Settled => settled += 1,
             }
         }
-        println!(
-            "canary status: {} utxo(s) at the validator address, belong {} (opened {opened}, \
-             closed {closed}, settled {settled}), unrecognized {}",
-            self.total,
-            self.ours.len(),
-            self.total - self.ours.len()
+        tracing::info!(
+            total = self.total,
+            belong = self.ours.len(),
+            opened,
+            closed,
+            settled,
+            unrecognized = self.total - self.ours.len(),
+            "channels"
         );
     }
 }

@@ -14,6 +14,15 @@ nix run .#canary-stack -- -t=false     # headless
 Run it from the repo root: config paths are relative to it. State (the gate's db) lives
 in `.canary-stack/`.
 
+Everything listens on `127.0.0.1`:
+
+| Process         | Service | Health / metrics                  |
+| --------------- | ------- | --------------------------------- |
+| `lineage-index` | 7823    | 9823                              |
+| `subbit-gate`   | 7822    | 9822 (`/metrics`; health on 7822) |
+| `subbit-claim`  | none    | 9824                              |
+| `canary`        | none    | 9825 (`/metrics` only)            |
+
 ## Config layering
 
 Each process loads its config with `subbit-config`, in this order (later wins):
@@ -36,6 +45,8 @@ for every `Open` and hosts the validator's reference script.
 - **Scenario.** `CANARY_SCENARIO` is the base config path, by default
   `stack/preprod/canary/smoke.toml`. The scenario runs when the stack starts, and the canary
   process exits when it is done.
+- **Output.** One JSON event per line (the message is the event name; `stopped` ends every
+  run), and Prometheus series prefixed `canary_` on `/metrics`.
 - **Stopping.** `process-compose process stop canary` interrupts it (SIGINT). Its channels
   stay open.
 - **Tidying.** `process-compose process start canary-tidy` takes every channel of canary's

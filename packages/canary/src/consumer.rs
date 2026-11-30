@@ -18,7 +18,7 @@ pub use any_stamp::Dialect;
 pub(crate) use behaviour::Span;
 pub use l2::Tuning as AgentTuning;
 pub use persona::{Persona, Plan};
-pub use tally::Tally;
+pub use tally::{Reject, Tally};
 
 use l1::L1;
 use l2::L2;
@@ -252,9 +252,11 @@ impl Consumer {
             self.stall.last_progress = std::time::Instant::now();
         }
         if self.stall.last_progress.elapsed() >= stall_timeout {
-            println!(
-                "canary: consumer #{idx}: spend loop produced no event for {stall_timeout:?} \
-                 (stuck at {events} event(s)) -- killing it"
+            tracing::warn!(
+                index = idx,
+                events,
+                timeout_s = stall_timeout.as_secs_f64(),
+                "stalled"
             );
             l2.kill();
             self.stall.killed = true;
@@ -263,10 +265,10 @@ impl Consumer {
 }
 
 impl Consumer {
-    /// Kills the spend loop and makes sure the consumer has printed exactly one end line:
+    /// Kills the spend loop and makes sure the consumer has reported exactly one `ended`:
     /// its stop reason if the loop published one, else that it was killed (`why`), else that
     /// it never ran. A consumer reaped or drained before its loop published a stop reason
-    /// would otherwise print nothing, because the abort pre-empts the loop's last publish.
+    /// would otherwise report nothing, because the abort pre-empts the loop's last publish.
     pub fn finish(&mut self, why: &str) {
         self.l2.kill();
         self.report_end(why);
@@ -279,15 +281,23 @@ impl Consumer {
         self.stall.reported = true;
         let idx = self.life.settings.index;
         let tally = self.l2.tally();
-        match (self.l2.stopped(), self.l2.started()) {
-            (Some(reason), _) => {
-                println!("canary: consumer #{idx}: spend loop stopped ({reason:?}): {tally}");
-            }
-            (None, true) => {
-                println!("canary: consumer #{idx}: spend loop stopped (killed: {why}): {tally}")
-            }
-            (None, false) => println!("canary: consumer #{idx}: spend loop never ran ({why})"),
-        }
+        let (reason, why) = match (self.l2.stopped(), self.l2.started()) {
+            (Some(reason), _) => (reason.name(), None),
+            (None, true) => ("killed", Some(why)),
+            (None, false) => ("never_ran", Some(why)),
+        };
+        tracing::info!(
+            index = idx,
+            transition = "ended",
+            reason,
+            why,
+            ok = tally.ious,
+            ko = tally.ko(),
+            committed = tally.committed,
+            spent = tally.spent,
+            peak_in_flight = tally.peak_in_flight,
+            "consumer"
+        );
     }
 }
 

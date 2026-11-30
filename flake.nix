@@ -164,6 +164,7 @@
             gate = 7822;
             gate-metrics = 9822;
             claim-telemetry = 9824;
+            canary-metrics = 9825;
           };
           addr = p: "${host}:${toString p}";
           service = {
@@ -208,6 +209,7 @@
               SUBBIT_CANARY_FLOE_ENDPOINT = floe;
               SUBBIT_CANARY_GATE_URL = "http://${addr port.gate}";
               SUBBIT_CANARY_INDEX_URL = "http://${addr port.index}";
+              SUBBIT_CANARY_TELEMETRY__LISTEN = addr port.canary-metrics;
             };
             depends_on = lib.genAttrs ["lineage-index" "subbit-gate" "subbit-claim"] (_: {
               condition = "process_healthy";

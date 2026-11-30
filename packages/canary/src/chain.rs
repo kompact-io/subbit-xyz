@@ -103,6 +103,15 @@ pub struct Chain {
     settings: Settings,
     /// See [`Chain::mirror_store`].
     store_mirror: Option<StoreMirror>,
+    /// The funding wallet as of the last `refresh`.
+    funds: Funds,
+}
+
+/// What the funding wallet holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Funds {
+    pub lovelace: u64,
+    pub utxos: usize,
 }
 
 /// Where, and with which browser-reachable Floe URL, to mirror the console store.
@@ -142,10 +151,11 @@ impl Chain {
             network,
             settings,
             store_mirror: None,
+            funds: Funds::default(),
         };
         chain.refresh().await?;
         if chain.ctx.queue_reference_utxo().is_none() {
-            println!("canary: uploading subbit validator as a reference script");
+            tracing::info!("ref_script_upload");
             let hash =
                 subbit_console::upload_reference_script(&mut chain.wallet, chain.network, None)
                     .await?;
@@ -231,6 +241,10 @@ impl Chain {
             give_up_after,
             subbit_floe::search_live(&mut self.discovery, funding_pay_hash, None)
         );
+        self.funds = Funds {
+            lovelace: funding_utxos.iter().map(|u| u.output.coin).sum(),
+            utxos: funding_utxos.len(),
+        };
         match funding_utxos
             .into_iter()
             .find(|u| u.output.script.is_some())
@@ -242,6 +256,11 @@ impl Chain {
             None => self.ctx.queue_clear_reference_utxo(),
         }
         Ok(())
+    }
+
+    /// The funding wallet as of the last `refresh`.
+    pub fn funds(&self) -> Funds {
+        self.funds
     }
 
     /// Every txo currently known at the validator address.

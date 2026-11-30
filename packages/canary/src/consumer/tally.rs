@@ -25,6 +25,21 @@ pub enum Reject {
 }
 
 impl Reject {
+    pub const ALL: [Self; 12] = [
+        Reject::InsufficientFunds,
+        Reject::Inactive,
+        Reject::NoChannel,
+        Reject::OldAuth,
+        Reject::InvalidAuth,
+        Reject::NoIou,
+        Reject::OldIou,
+        Reject::InvalidIou,
+        Reject::RateLimited,
+        Reject::MutualNotSupported,
+        Reject::Other,
+        Reject::Transport,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Reject::InsufficientFunds => "insufficient_funds",
@@ -77,6 +92,19 @@ pub enum StopReason {
     /// The consumer staged its L1 `Close`: the loop stops issuing and ends once its in-flight
     /// requests are done.
     Closing,
+}
+
+impl StopReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            StopReason::Cutoff => "cutoff",
+            StopReason::Closed => "closed",
+            StopReason::Completed => "completed",
+            StopReason::Unsupported => "unsupported",
+            StopReason::TooManyFailures => "too_many_failures",
+            StopReason::Closing => "closing",
+        }
+    }
 }
 
 /// What a consumer's spend loop has observed, in the stamp's and gate's own vocabulary:
@@ -154,24 +182,6 @@ impl Tally {
     }
 }
 
-impl std::fmt::Display for Tally {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "ok={} committed={} spent={} ko={} peak_in_flight={}",
-            self.ious,
-            self.committed,
-            self.spent,
-            self.ko(),
-            self.peak_in_flight
-        )?;
-        for (reject, n) in &self.errors {
-            write!(f, " {}={n}", reject.name())?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +229,6 @@ mod tests {
         b.observe_in_flight(8);
         a.merge(&b);
         assert_eq!(a.peak_in_flight, 8);
-        assert!(a.to_string().contains("peak_in_flight=8"));
     }
 
     #[test]
@@ -240,5 +249,6 @@ mod tests {
         ];
         let rejects: BTreeSet<_> = all.into_iter().map(Reject::from).collect();
         assert_eq!(rejects.len(), all.len());
+        assert!(rejects.iter().all(|r| Reject::ALL.contains(r)));
     }
 }

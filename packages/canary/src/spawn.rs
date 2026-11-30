@@ -156,9 +156,16 @@ impl Spawner {
         let tag = identity::tag_for(&self.l2_seed, i);
         let behaviour_rng = rng_from_seed(&self.l2_seed, &format!("behaviour-{i}"));
         let plan = persona.sample(&mut self.plan_rng, behaviour_rng);
-        println!(
-            "canary: [{i}] {name} -- dialect={:?} deposit={} adds={:?} cutoff={:?}",
-            plan.dialect, plan.deposit, plan.add_amounts, plan.amount_cutoff,
+        tracing::info!(
+            index = i,
+            transition = "spawned",
+            persona = name.as_str(),
+            dialect = plan.dialect.name(),
+            deposit = plan.deposit,
+            adds = plan.add_amounts.len(),
+            add_lovelace = plan.add_amounts.iter().sum::<u64>(),
+            cutoff = plan.amount_cutoff,
+            "consumer"
         );
         let consumer = Consumer::spawn(
             i,

@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+subbit-build-info.workspace = true
 blake3.workspace = true
 clap = { workspace = true, features = ["derive"] }
 ed25519-dalek = { workspace = true, default-features = false, features = [
@@ -30,7 +31,6 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 cardano-sdk = { workspace = true, features = ["serde"] }
 floe-client = { workspace = true, default-features = false, features = [
@@ -43,6 +43,7 @@ subbit-floe = { workspace = true }
 subbit-wallet = { workspace = true, default-features = false, features = [
   "tokio",
 ] }
+subbit-telemetry = { workspace = true, features = ["http"] }
 subbit-stamp = { workspace = true, features = [
   "reqwest",
   "local",
@@ -52,6 +53,9 @@ subbit-stamp = { workspace = true, features = [
 subbit-l1-dto = { workspace = true, features = ["serde"] }
 subbit-l2-dto = { workspace = true, features = ["vanilla", "x402", "serde"] }
 subbit-tx = { workspace = true, features = ["serde"] }
+
+[build-dependencies]
+subbit-build-info.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

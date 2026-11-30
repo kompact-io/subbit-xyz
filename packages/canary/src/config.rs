@@ -24,8 +24,17 @@ pub struct Config {
     pub l2_seed_hex: String,
     /// Hex-encoded 32-byte signing key of the funded wallet that pays for every `Open`.
     pub wallet_skey: String,
+    /// Private `/metrics` listener. Absent, none is opened.
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
     #[serde(flatten)]
     pub scenario: Scenario,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelemetryConfig {
+    /// e.g. `127.0.0.1:9825`
+    pub listen: std::net::SocketAddr,
 }
 
 /// What this run does: who turns up, how they behave, and the bounds it runs under.
@@ -78,7 +87,7 @@ pub struct Scenario {
     /// the `Mule`'s, bounded by `Policy::DEFAULT`; this only catches a hang past that.
     pub chain_step_timeout_secs: u64,
     /// Rounds the cumulative accepted-spend count may stay flat while a consumer is spending
-    /// before canary prints `L2 FLAT` and fails the run. 0 turns the guard off.
+    /// before canary warns `l2_flat` and fails the run. 0 turns the guard off.
     pub l2_flat_rounds: u64,
 
     // --- chain ---

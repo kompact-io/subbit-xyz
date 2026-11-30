@@ -3,6 +3,7 @@ mod chain;
 mod config;
 mod consumer;
 mod identity;
+mod metrics;
 mod orchestrator;
 mod reconcile;
 mod spawn;
@@ -11,10 +12,12 @@ mod tidy;
 mod time;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
 use consumer::Terms;
+use metrics::Metrics;
 use orchestrator::Orchestrator;
 use status::Census;
 
@@ -31,7 +34,7 @@ struct Cli {
 enum Command {
     /// Run the scenario.
     Run,
-    /// Print which channels on chain are this run's, by stage.
+    /// Report which channels on chain are this run's, by stage.
     Status,
     /// Take every channel of this run's keys to its end.
     Tidy,
@@ -39,45 +42,73 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
-
-    // Debug-mode signing is ~50-60x slower -- throughput numbers from a debug run are meaningless.
-    if cfg!(debug_assertions) {
-        eprintln!("canary: WARNING -- debug build, throughput numbers are meaningless");
-    }
-
+    subbit_telemetry::init_tracing("info");
     let cli = Cli::parse();
+    let metrics = Arc::new(Metrics::default());
+
+    // Interrupting abandons the run: nothing is tidied.
+    let result = tokio::select! {
+        r = run(cli, Arc::clone(&metrics)) => r.map(|()| "done"),
+        _ = tokio::signal::ctrl_c() => Ok("interrupted"),
+    };
+    match &result {
+        Ok(reason) => tracing::info!(
+            reason,
+            rounds = metrics.rounds(),
+            consumers = metrics.consumers(),
+            spends_total = metrics.spends_total(),
+            "stopped"
+        ),
+        Err(e) => tracing::error!(
+            reason = "failed",
+            rounds = metrics.rounds(),
+            consumers = metrics.consumers(),
+            spends_total = metrics.spends_total(),
+            error = format!("{e:#}"),
+            "stopped"
+        ),
+    }
+    result.map(drop)
+}
+
+/// Loads the config and runs `cli.command`, serving `metrics` on `telemetry.listen` meanwhile.
+async fn run(cli: Cli, metrics: Arc<Metrics>) -> anyhow::Result<()> {
     let sources = cli
         .sources
         .into_sources(Path::new("subbit-canary-config.toml"));
     let config = config::Config::load(&sources)?;
-
-    // Interrupting abandons the run: nothing is tidied.
+    let listen = config.telemetry.as_ref().map(|t| t.listen);
     tokio::select! {
-        r = dispatch(config, cli.command) => r,
-        _ = tokio::signal::ctrl_c() => {
-            println!("canary: interrupted -- nothing tidied");
-            Ok(())
-        }
+        r = dispatch(config, cli.command, Arc::clone(&metrics)) => r,
+        Err(e) = serve_metrics(listen, metrics) => Err(e),
     }
 }
 
-async fn dispatch(config: config::Config, command: Command) -> anyhow::Result<()> {
+/// Serves `/metrics` on `listen` until it fails; never returns without one.
+async fn serve_metrics(
+    listen: Option<std::net::SocketAddr>,
+    metrics: Arc<Metrics>,
+) -> anyhow::Result<std::convert::Infallible> {
+    let Some(listen) = listen else {
+        return std::future::pending().await;
+    };
+    let router = subbit_telemetry::metrics_router(move || metrics.render());
+    subbit_telemetry::serve(listen, router)
+        .await
+        .map_err(|e| anyhow::anyhow!("metrics listener on {listen}: {e}"))?;
+    anyhow::bail!("metrics listener on {listen} exited")
+}
+
+async fn dispatch(
+    config: config::Config,
+    command: Command,
+    metrics: Arc<Metrics>,
+) -> anyhow::Result<()> {
     let l2_seed = config.l2_seed()?;
     let signing_key = config.wallet_skey()?;
     let scenario = config.scenario;
 
     let terms = Terms::fetch(&config.gate_url, config.network).await?;
-    println!(
-        "canary: provider {} on {:?}, close period {:?}",
-        terms.provider, config.network, terms.close_period
-    );
-
-    println!("canary: building chain session (Floe, wallet)");
     let mut chain = chain::Chain::build(
         config.network,
         config.floe_endpoint,
@@ -87,11 +118,27 @@ async fn dispatch(config: config::Config, command: Command) -> anyhow::Result<()
     .await?;
     chain.set_index_url(config.index_url);
     if let Some(path) = &scenario.app_store {
-        println!("canary: mirroring console store to {path} (for subbit-app)");
         chain.set_store_mirror(chain::StoreMirror {
             path: path.into(),
             floe_url: scenario.app_floe_url.clone(),
         });
+    }
+    let funds = chain.funds();
+    tracing::info!(
+        build = subbit_build_info::version_line!(),
+        network = ?config.network,
+        provider = %terms.provider,
+        close_period_s = terms.close_period.as_secs(),
+        consumers_planned = scenario.spawn.total,
+        main_lovelace = funds.lovelace,
+        main_utxos = funds.utxos,
+        debug = cfg!(debug_assertions),
+        app_store = scenario.app_store.as_deref(),
+        "started"
+    );
+    // Debug-mode signing is ~50-60x slower: throughput from a debug build means nothing.
+    if cfg!(debug_assertions) {
+        tracing::warn!("debug_build");
     }
 
     let census = Census::take(
@@ -101,11 +148,9 @@ async fn dispatch(config: config::Config, command: Command) -> anyhow::Result<()
         terms.provider,
     )
     .await?;
+    census.report();
     match command {
-        Command::Status => {
-            census.print();
-            Ok(())
-        }
+        Command::Status => Ok(()),
         Command::Tidy => {
             let mut identities = Vec::with_capacity(scenario.scan_consumers);
             for i in 0..scenario.scan_consumers {
@@ -133,7 +178,7 @@ async fn dispatch(config: config::Config, command: Command) -> anyhow::Result<()
                 scenario.agent_tuning(),
                 terms,
             )?;
-            Orchestrator::new(chain, scenario.limits(), terms.provider)
+            Orchestrator::new(chain, scenario.limits(), terms.provider, metrics)
                 .run(spawner, scenario.require_claim_win)
                 .await
         }

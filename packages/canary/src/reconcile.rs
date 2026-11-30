@@ -3,11 +3,16 @@
 
 use std::collections::BTreeMap;
 
-/// What the orchestrator staged versus what landed, by step kind.
+/// Every kind of step a consumer stages. `Sub` and `Settle` are `subbit-claim`'s.
+pub const STEP_KINDS: [&str; 5] = ["Open", "Add", "Close", "End", "Elapse"];
+
+/// What the orchestrator staged versus what landed, by step kind, and how many staged steps
+/// left the queue without showing on chain.
 #[derive(Debug, Default, Clone)]
 pub struct StepCounts {
     staged: BTreeMap<&'static str, u64>,
     landed: BTreeMap<&'static str, u64>,
+    dropped: u64,
 }
 
 impl StepCounts {
@@ -24,14 +29,29 @@ impl StepCounts {
         }
     }
 
-    pub fn report(&self) -> Vec<String> {
-        self.staged
-            .iter()
-            .map(|(k, s)| {
-                let l = self.landed.get(k).copied().unwrap_or(0);
-                format!("{k:<8} staged={s:<8} landed={l:<8} not-landed={}", s - l)
-            })
-            .collect()
+    /// `n` staged steps left the queue without showing on chain.
+    pub fn dropped(&mut self, n: usize) {
+        self.dropped += n as u64;
+    }
+
+    /// Staged and landed steps of `kind`.
+    pub fn of(&self, kind: &str) -> (u64, u64) {
+        let get = |m: &BTreeMap<&str, u64>| m.get(kind).copied().unwrap_or(0);
+        (get(&self.staged), get(&self.landed))
+    }
+
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped
+    }
+
+    /// One `steps` event per kind ever staged.
+    pub fn report(&self) {
+        for kind in STEP_KINDS {
+            let (staged, landed) = self.of(kind);
+            if staged > 0 {
+                tracing::info!(kind, staged, landed, "steps");
+            }
+        }
     }
 }
 
@@ -131,16 +151,8 @@ mod tests {
         let mut c = StepCounts::default();
         c.staged(&["Open", "Open", "Add"]);
         c.landed(&["Open", "Add"]);
-        let lines = c.report();
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("Open") && l.ends_with("not-landed=1"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("Add") && l.ends_with("not-landed=0"))
-        );
+        assert_eq!(c.of("Open"), (2, 1));
+        assert_eq!(c.of("Add"), (1, 1));
+        assert_eq!(c.of("Close"), (0, 0));
     }
 }

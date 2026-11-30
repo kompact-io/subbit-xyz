@@ -55,8 +55,8 @@ pub(crate) async fn tidy(
                 }
             }
         }
+        tracing::info!(staged, waiting, "tidy");
         if staged == 0 && waiting == 0 {
-            println!("canary: tidy complete -- no recognized channels left");
             return Ok(());
         }
         anyhow::ensure!(
@@ -66,11 +66,9 @@ pub(crate) async fn tidy(
             limits.max_loop_time
         );
         if staged == 0 {
-            println!("canary: tidy: {waiting} channel(s) waiting on their close period");
             tokio::time::sleep(limits.round).await;
             continue;
         }
-        println!("canary: tidy: flush: {staged} step(s), {waiting} channel(s) waiting");
         tokio::time::timeout(limits.chain_step_timeout, chain.flush())
             .await
             .map_err(|_| {

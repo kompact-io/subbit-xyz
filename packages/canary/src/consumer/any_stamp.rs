@@ -34,6 +34,17 @@ pub enum Dialect {
     X402,
 }
 
+impl Dialect {
+    pub const ALL: [Self; 2] = [Dialect::Vanilla, Dialect::X402];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dialect::Vanilla => "vanilla",
+            Dialect::X402 => "x402",
+        }
+    }
+}
+
 pub enum AnyStamp {
     Vanilla {
         middleware: Arc<VanillaMiddleware<Policy>>,

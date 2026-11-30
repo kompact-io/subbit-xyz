@@ -5538,6 +5538,7 @@ dependencies = [
  "reqwest-middleware",
  "serde",
  "serde_json",
+ "subbit-build-info",
  "subbit-config",
  "subbit-console",
  "subbit-core",
@@ -5545,12 +5546,12 @@ dependencies = [
  "subbit-l1-dto",
  "subbit-l2-dto",
  "subbit-stamp",
+ "subbit-telemetry",
  "subbit-tx",
  "subbit-wallet",
  "tokio",
  "toml 1.1.5+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

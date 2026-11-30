@@ -2,6 +2,7 @@
 //! and winds them down. A consumer owns its own behaviour; this only brings it up, asks
 //! what it wants each round, and submits it.
 
+use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
 use anyhow::Context;
@@ -11,6 +12,7 @@ use subbit_tx::step::{Can, Want};
 
 use crate::chain::Chain;
 use crate::consumer::{Consumer, Dialect, Request, Tally, View};
+use crate::metrics::{FlushOutcome, Metrics};
 use crate::reconcile::{FlatGuard, StepCounts};
 use crate::spawn::Spawner;
 
@@ -45,21 +47,32 @@ struct Group {
     tally: Tally,
 }
 
-/// Off-chain totals by dialect, kept for consumers already reaped.
+/// Off-chain totals by dialect over a set of consumers.
 #[derive(Clone, Default)]
-struct Totals {
+pub struct Totals {
     vanilla: Group,
     x402: Group,
 }
 
 impl Totals {
-    /// Accepted spends of the consumers already folded in.
+    /// Accepted spends of the consumers folded in.
     fn ious(&self) -> u64 {
         self.vanilla.tally.ious + self.x402.tally.ious
     }
-}
 
-impl Totals {
+    /// Consumers folded in.
+    pub fn consumers(&self) -> usize {
+        self.vanilla.consumers + self.x402.consumers
+    }
+
+    /// What `dialect`'s consumers observed.
+    pub fn tally(&self, dialect: Dialect) -> &Tally {
+        match dialect {
+            Dialect::Vanilla => &self.vanilla.tally,
+            Dialect::X402 => &self.x402.tally,
+        }
+    }
+
     fn add(&mut self, consumer: &Consumer) {
         let g = match consumer.settings().dialect {
             Dialect::Vanilla => &mut self.vanilla,
@@ -82,6 +95,7 @@ pub struct Orchestrator {
     steps: StepCounts,
     /// Dead-L2 detector (see `reconcile::FlatGuard`).
     flat: FlatGuard,
+    metrics: Arc<Metrics>,
 }
 
 /// Everything ever paid into a channel: its on-chain `amount` plus what has been subbed
@@ -141,7 +155,7 @@ fn offered(can: &[Can], now: subbit_core::Instant, margin: Duration) -> Vec<Can>
 }
 
 impl Orchestrator {
-    pub fn new(chain: Chain, limits: Limits, provider: Hash28) -> Self {
+    pub fn new(chain: Chain, limits: Limits, provider: Hash28, metrics: Arc<Metrics>) -> Self {
         Self {
             chain,
             consumers: Vec::new(),
@@ -150,6 +164,7 @@ impl Orchestrator {
             provider,
             steps: StepCounts::default(),
             flat: FlatGuard::new(limits.l2_flat_rounds),
+            metrics,
         }
     }
 
@@ -171,34 +186,35 @@ impl Orchestrator {
             "claim-win invariant failed: {elapsed} consumer Elapse want(s) were reached \
              before subbit-claim settled"
         );
-        println!("canary: full lifecycle complete");
-        self.print_summary();
+        self.steps.report();
         if let Some(failure) = self.flat.failure() {
-            println!("canary: FAILED -- {failure}");
             anyhow::bail!("{failure}");
         }
         Ok(())
     }
 
-    /// Builds whatever the spawner says is due, registering each with the chain. A failure
-    /// is logged and retried next round.
-    async fn spawn_due(&mut self, spawner: &mut Spawner) {
+    /// Builds whatever the spawner says is due, registering each with the chain.
+    async fn spawn_due(&mut self, spawner: &mut Spawner) -> anyhow::Result<()> {
         let unfinished = self.consumers.iter().filter(|c| !c.is_concluded()).count();
         for _ in 0..spawner.due(unfinished) {
-            let (consumer, seed) = match spawner.build().await {
-                Ok(built) => built,
-                Err(e) => {
-                    println!("canary: spawning a consumer failed (will retry next round): {e:#}");
-                    return;
-                }
-            };
+            let (consumer, seed) = spawner.build().await.context("spawning a consumer")?;
             let label = format!("consumer-{}", consumer.settings().index);
-            if let Err(e) = self.chain.register(label, seed) {
-                println!("canary: registering a spawned consumer failed: {e:#}");
-                return;
-            }
+            self.chain
+                .register(label, seed)
+                .context("registering a spawned consumer")?;
             self.consumers.push(consumer);
         }
+        Ok(())
+    }
+
+    /// Writes the run so far, `rounds` rounds in, to the metrics.
+    fn observe(&self, rounds: u64) {
+        let mut totals = self.retired.clone();
+        for consumer in &self.consumers {
+            totals.add(consumer);
+        }
+        self.metrics
+            .observe(rounds, self.consumers.len(), &totals, &self.steps);
     }
 
     /// Drops the record of what the chain saw land since the last call, so it does not grow
@@ -256,7 +272,7 @@ impl Orchestrator {
 
             let spawning = round <= limits.max_rounds && !spawner.exhausted();
             if spawning {
-                self.spawn_due(&mut spawner).await;
+                self.spawn_due(&mut spawner).await?;
             }
 
             let dashboard = self.chain.dashboard();
@@ -284,13 +300,8 @@ impl Orchestrator {
                 });
             self.steps
                 .landed(&landed.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>());
-            if !dropped.is_empty() {
-                println!(
-                    "canary: round {round}: {} step(s) left the queue without showing on chain \
-                     (stale; asked again)",
-                    dropped.len()
-                );
-            }
+            let steps_dropped = dropped.len();
+            self.steps.dropped(steps_dropped);
 
             let now = crate::time::now();
             let mut wants = Vec::new();
@@ -325,6 +336,7 @@ impl Orchestrator {
                 for consumer in self.consumers.iter_mut() {
                     consumer.finish("channel concluded");
                 }
+                self.observe(round + 1);
                 break;
             }
 
@@ -344,55 +356,32 @@ impl Orchestrator {
             }
             let submitted = staged.len();
             if self.chain.has_staged() {
-                // A failed submit puts its steps back in the queue and the next flush
-                // retries them, so only a flush with no `Open` in it is fatal.
                 let opens = self.chain.staged_opens();
                 let carried = pending.len();
-                println!(
-                    "canary: round {round}: flush start ({submitted} new step(s), {opens} \
-                     open(s) queued, {carried} channel(s) carried over)"
-                );
                 let kinds: Vec<&'static str> = staged.iter().map(|s| s.1).collect();
                 self.steps.staged(&kinds);
                 let flush_started = StdInstant::now();
-                let flushed = {
-                    let flush = tokio::time::timeout(limits.chain_step_timeout, self.chain.flush());
-                    tokio::pin!(flush);
-                    let mut beat = tokio::time::interval(StdDuration::from_secs(30));
-                    beat.tick().await;
-                    loop {
-                        tokio::select! {
-                            r = &mut flush => break r,
-                            _ = beat.tick() => println!(
-                                "canary: round {round}: still flushing after {:?} (timeout {:?})",
-                                flush_started.elapsed(),
-                                limits.chain_step_timeout
-                            ),
-                        }
-                    }
+                let flushed =
+                    tokio::time::timeout(limits.chain_step_timeout, self.chain.flush()).await;
+                let took = flush_started.elapsed();
+                let (outcome, error) = match &flushed {
+                    Ok(Ok(())) => (FlushOutcome::Ok, None),
+                    Ok(Err(e)) => (FlushOutcome::Failed, Some(format!("{e:#}"))),
+                    Err(_) => (FlushOutcome::Timeout, None),
                 };
-                println!(
-                    "canary: round {round}: flush done in {:?}",
-                    flush_started.elapsed()
-                );
+                self.metrics.flushed(outcome, took);
+                report_flush(round, submitted, opens, carried, outcome, took, error);
+                // A failed submit puts its steps back in the queue and the next flush
+                // retries them, so only a flush with no `Open` in it is fatal.
                 match flushed {
                     Err(_) if opens == 0 => anyhow::bail!(
                         "round {round}: flush timed out after {:?} (chain step hung)",
                         limits.chain_step_timeout
                     ),
-                    Err(_) => println!(
-                        "canary: round {round}: flush timed out after {:?} (queued steps \
-                         carry over)",
-                        limits.chain_step_timeout
-                    ),
-                    Ok(Ok(())) => {}
                     Ok(Err(e)) if opens == 0 => {
                         return Err(e).context("batched lifecycle step");
                     }
-                    Ok(Err(e)) => println!(
-                        "canary: round {round}: batched lifecycle step failed (queued steps \
-                         carry over): {e:#}"
-                    ),
+                    _ => {}
                 }
                 // Judged at a later round's refresh (see `awaiting` above).
                 awaiting.extend(
@@ -416,25 +405,41 @@ impl Orchestrator {
             // Finished consumers are in `retired`, so this only ever rises.
             let cumulative_ious = self.retired.ious() + live_ious;
 
-            report_round(round, live_ious, cumulative_ious, submitted, chain_elapsed);
+            // Skipped when nothing happened.
+            if cumulative_ious > 0 || submitted > 0 || steps_dropped > 0 {
+                tracing::info!(
+                    round,
+                    live = self.consumers.len(),
+                    spends = live_ious,
+                    spends_total = cumulative_ious,
+                    steps_submitted = submitted,
+                    steps_dropped,
+                    elapsed_s = chain_elapsed.as_secs_f64(),
+                    "round"
+                );
+            }
             if let Some(flat) = self.flat.observe(round, cumulative_ious, spending) {
-                println!(
-                    "canary: L2 FLAT: accepted spends stuck at {cumulative_ious} for {flat} \n                     round(s) while a consumer is spending -- is gate still accepting \n                     (index feed, 413s)?"
+                tracing::warn!(
+                    round,
+                    spends_total = cumulative_ious,
+                    rounds = flat,
+                    "l2_flat"
                 );
             }
 
             self.reap();
+            self.observe(round + 1);
 
             let last = limits.max_rounds.saturating_add(limits.drain_grace_rounds);
             match round.checked_add(1) {
                 Some(next) if next <= last => {
                     if next == limits.max_rounds.saturating_add(1) {
-                        println!("canary: round {round}: spawning stopped, draining");
+                        tracing::info!(round, "draining");
                     }
                     round = next;
                 }
                 _ => {
-                    println!("canary: drain grace exhausted -- killing every spend loop");
+                    tracing::warn!(round, "drain_grace_exhausted");
                     for consumer in self.consumers.iter_mut() {
                         consumer.finish("drain grace exhausted");
                     }
@@ -444,44 +449,42 @@ impl Orchestrator {
         }
         Ok(elapse_staged)
     }
-
-    /// Off-chain totals, by dialect.
-    fn print_summary(&self) {
-        let mut totals = self.retired.clone();
-        for consumer in &self.consumers {
-            totals.add(consumer);
-        }
-        let mut all = Tally::default();
-        let mut count = 0;
-        for (name, g) in [("Vanilla", &totals.vanilla), ("X402", &totals.x402)] {
-            println!(
-                "canary: summary -- {name}: {} consumer(s), {}",
-                g.consumers, g.tally
-            );
-            all.merge(&g.tally);
-            count += g.consumers;
-        }
-        println!("canary: summary -- {count} consumer(s), {all}");
-        for line in self.steps.report() {
-            println!("canary: L1 steps -- {line}");
-        }
-    }
 }
 
-/// One line per pass, skipped when nothing happened.
-fn report_round(
+/// The `flush` event: a warning unless it went through.
+fn report_flush(
     round: u64,
-    live_ious: u64,
-    cumulative_ious: u64,
-    submitted: usize,
-    chain_elapsed: StdDuration,
+    steps: usize,
+    opens_queued: usize,
+    carried: usize,
+    outcome: FlushOutcome,
+    took: StdDuration,
+    error: Option<String>,
 ) {
-    if cumulative_ious == 0 && submitted == 0 {
-        return;
+    let elapsed_s = took.as_secs_f64();
+    let outcome_name = outcome.name();
+    if outcome == FlushOutcome::Ok {
+        tracing::info!(
+            round,
+            steps,
+            opens_queued,
+            carried,
+            outcome = outcome_name,
+            elapsed_s,
+            "flush"
+        );
+    } else {
+        tracing::warn!(
+            round,
+            steps,
+            opens_queued,
+            carried,
+            outcome = outcome_name,
+            elapsed_s,
+            error,
+            "flush"
+        );
     }
-    println!(
-        "canary: round {round}: {live_ious} spend(s) by live consumers, {cumulative_ious} cumulative, {submitted} chain step(s) submitted in {chain_elapsed:?}"
-    );
 }
 
 #[cfg(test)]
