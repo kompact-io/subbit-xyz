@@ -1,27 +1,34 @@
 # stack
 
-The provider services (`lineage-index`, `subbit-gate`, `subbit-claim`) and the `canary`
-load generator as one process-compose stack, defined in `flake.nix` as `canary-stack`.
-Every binary is Nix-built. The stack starts the index, then the gate once the index is
-ready, then claim once the gate is ready, then canary once all three are. The providers are
-pinned to cpus 0-1 and canary to cpus 4-11. Each process logs JSON lines.
+The provider services (`lineage-index`, `subbit-gate`, `subbit-claim`), the `canary`
+load generator and the observation around them (VictoriaMetrics, `canary-stats`) as one
+process-compose stack, defined in `flake.nix` as `canary-stack`. Every binary is
+Nix-built. The stack starts the index, then the gate once the index is ready, then claim
+once the gate is ready, then canary once all three are. VictoriaMetrics and
+`canary-stats` start at once and depend on nothing. Each process logs JSON lines.
+
+Pinning: the providers run on cpus 0-1, canary on 4-11, and VictoriaMetrics and
+`canary-stats` on 2-3 (where builds go during a run), so the observation never competes
+with what it measures.
 
 ```sh
 nix run .#canary-stack                 # with the TUI
 nix run .#canary-stack -- -t=false     # headless
 ```
 
-Run it from the repo root: config paths are relative to it. State (the gate's db) lives
-in `.canary-stack/`.
+Run it from the repo root: config paths are relative to it. State (the gate's db,
+VictoriaMetrics' data) lives in `.canary-stack/`.
 
 Everything listens on `127.0.0.1`:
 
-| Process         | Service | Health / metrics                  |
-| --------------- | ------- | --------------------------------- |
-| `lineage-index` | 7823    | 9823                              |
-| `subbit-gate`   | 7822    | 9822 (`/metrics`; health on 7822) |
-| `subbit-claim`  | none    | 9824                              |
-| `canary`        | none    | 9825 (`/metrics` only)            |
+| Process           | Service | Health / metrics                  |
+| ----------------- | ------- | --------------------------------- |
+| `lineage-index`   | 7823    | 9823                              |
+| `subbit-gate`     | 7822    | 9822 (`/metrics`; health on 7822) |
+| `subbit-claim`    | none    | 9824                              |
+| `canary`          | none    | 9825 (`/metrics` only)            |
+| `victoriametrics` | 8428    | 8428 (`/health`)                  |
+| `canary-stats`    | 7826    | none                              |
 
 ## Config layering
 
@@ -53,6 +60,25 @@ for every `Open` and hosts the validator's reference script.
   keys to its end with consumer steps only: it closes, then waits for claim to settle or for
   the close period to pass. The providers must stay up while it runs. Canary refuses to start
   while any of its channels is on chain.
+
+## Observation
+
+- **Metrics.** VictoriaMetrics scrapes the four `/metrics` endpoints every 2 s, one job
+  per process (`job` label = the process name), and keeps 7 days. Every service also
+  reports its own `process_cpu_seconds_total`, `process_resident_memory_bytes`,
+  `process_open_fds`, `process_threads` and `process_start_time_seconds` (from
+  `subbit-telemetry`, Linux only). VMUI is at `http://127.0.0.1:8428/vmui`.
+- **canary-stats.** `http://127.0.0.1:7826/`: a static uPlot page (`stack/canary-stats/`)
+  whose charts are PromQL queries against VictoriaMetrics; `(?)` on a chart shows its
+  queries. Ranges: the last 15 min, 1 h, 6 h, or the last canary process (`run`).
+  `?vm=<url>` points it at another VictoriaMetrics, such as a reloaded archive.
+- **Archives.** Each launch is a run: `_runs/<UTC>-<scenario>/` (gitignored), with
+  `_runs/current` pointing at it. Each process writes its own lines there as
+  `<process>.log`. When canary ends (done, failed or stopped), `vm-snapshot` copies a
+  VictoriaMetrics snapshot into `<run>/vm`. Reload it on its own with
+  `victoria-metrics -storageDataPath=_runs/<run>/vm -httpListenAddr=127.0.0.1:8429` and open
+  `canary-stats` with `?vm=http://127.0.0.1:8429`. Each `nix run .#canary-stack`
+  starts a new run dir, so talk to a running stack with `process-compose` itself.
 
 ## Provider setup (once per network)
 

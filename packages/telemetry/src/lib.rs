@@ -6,6 +6,7 @@
 //! on one: `subbit-index` must stay free of `subbit-gate`.
 
 use std::{
+    fmt::Display,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -126,38 +127,39 @@ impl Heartbeat {
 #[derive(Default)]
 pub struct Render(String);
 
-/// One `(labels, value)` series of a metric.
-pub type Series<'a> = (&'a [(&'a str, &'a str)], u64);
+/// One `(labels, value)` series of a metric. The value is a number: `u64` for
+/// counts, `f64` where the unit is fractional (seconds).
+pub type Series<'a, V> = (&'a [(&'a str, &'a str)], V);
 
 impl Render {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn counter<'a>(
+    pub fn counter<'a, V: Display>(
         &mut self,
         name: &str,
         help: &str,
-        series: impl IntoIterator<Item = Series<'a>>,
+        series: impl IntoIterator<Item = Series<'a, V>>,
     ) -> &mut Self {
         self.metric("counter", name, help, series)
     }
 
-    pub fn gauge<'a>(
+    pub fn gauge<'a, V: Display>(
         &mut self,
         name: &str,
         help: &str,
-        series: impl IntoIterator<Item = Series<'a>>,
+        series: impl IntoIterator<Item = Series<'a, V>>,
     ) -> &mut Self {
         self.metric("gauge", name, help, series)
     }
 
-    fn metric<'a>(
+    fn metric<'a, V: Display>(
         &mut self,
         kind: &str,
         name: &str,
         help: &str,
-        series: impl IntoIterator<Item = Series<'a>>,
+        series: impl IntoIterator<Item = Series<'a, V>>,
     ) -> &mut Self {
         use std::fmt::Write;
         let _ = writeln!(self.0, "# HELP {name} {help}");
@@ -188,12 +190,154 @@ impl Render {
         self
     }
 
+    /// The standard Prometheus process series, read from `/proc/self` now.
+    /// Linux only: elsewhere, or when `/proc` can't be read, nothing.
+    pub fn process(&mut self) -> &mut Self {
+        #[cfg(target_os = "linux")]
+        if let Some(process) = process::Process::read() {
+            process.render(self);
+        }
+        self
+    }
+
     pub fn finish(self) -> String {
         self.0
     }
 }
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+// ---------------------------------------------------------------------------
+// Process series
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod process {
+    use super::Render;
+
+    /// The unit of `/proc`'s times. Linux fixes USER_HZ at 100 for userspace
+    /// (prometheus/procfs assumes the same).
+    const USER_HZ: f64 = 100.0;
+
+    #[derive(Debug, PartialEq)]
+    pub struct Process {
+        cpu_seconds: f64,
+        resident_bytes: u64,
+        open_fds: u64,
+        threads: u64,
+        start_time_seconds: f64,
+    }
+
+    impl Process {
+        pub fn read() -> Option<Self> {
+            let read = |path| std::fs::read_to_string(path).ok();
+            let open_fds = std::fs::read_dir("/proc/self/fd").ok()?.count() as u64;
+            Self::parse(
+                &read("/proc/self/stat")?,
+                &read("/proc/self/status")?,
+                &read("/proc/stat")?,
+                open_fds,
+            )
+        }
+
+        /// From `/proc/self/stat`, `/proc/self/status` and `/proc/stat`. The
+        /// command name (stat's field 2) may hold spaces and parentheses, so
+        /// fields count from after its last `)`.
+        fn parse(stat: &str, status: &str, proc_stat: &str, open_fds: u64) -> Option<Self> {
+            let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            // `fields[0]` is field 3, `state`.
+            let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
+            let rss_kb: u64 = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))?
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .ok()?;
+            let btime: u64 = proc_stat
+                .lines()
+                .find_map(|l| l.strip_prefix("btime "))?
+                .trim()
+                .parse()
+                .ok()?;
+            Some(Self {
+                cpu_seconds: (field(14)? + field(15)?) as f64 / USER_HZ,
+                resident_bytes: rss_kb * 1024,
+                open_fds,
+                threads: field(20)?,
+                start_time_seconds: btime as f64 + field(22)? as f64 / USER_HZ,
+            })
+        }
+
+        pub fn render(&self, out: &mut Render) {
+            out.counter(
+                "process_cpu_seconds_total",
+                "Total user and system CPU time spent in seconds.",
+                [(&[][..], self.cpu_seconds)],
+            )
+            .gauge(
+                "process_resident_memory_bytes",
+                "Resident memory size in bytes.",
+                [(&[][..], self.resident_bytes)],
+            )
+            .gauge(
+                "process_open_fds",
+                "Number of open file descriptors.",
+                [(&[][..], self.open_fds)],
+            )
+            .gauge(
+                "process_threads",
+                "Number of OS threads in the process.",
+                [(&[][..], self.threads)],
+            )
+            .gauge(
+                "process_start_time_seconds",
+                "Start time of the process since unix epoch in seconds.",
+                [(&[][..], self.start_time_seconds)],
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_proc_samples() {
+            let stat = "4242 (subbit gate) (x)) S 1 4242 4242 0 -1 4194560 2000 0 0 0 \
+                        150 55 0 0 20 0 12 0 5038707 100000000 5000 18446744073709551615";
+            let status = "Name:\tgate\nVmPeak:\t  999 kB\nVmRSS:\t   51234 kB\nThreads:\t12\n";
+            let proc_stat = "cpu  1 2 3 4\nintr 5\nctxt 6\nbtime 1796023023\nprocesses 7\n";
+            assert_eq!(
+                Process::parse(stat, status, proc_stat, 9),
+                Some(Process {
+                    cpu_seconds: 2.05,
+                    resident_bytes: 51234 * 1024,
+                    open_fds: 9,
+                    threads: 12,
+                    start_time_seconds: 1796023023.0 + 50387.07,
+                })
+            );
+        }
+
+        #[test]
+        fn renders_this_process() {
+            let mut out = Render::new();
+            out.process();
+            let body = out.finish();
+            for name in [
+                "process_cpu_seconds_total ",
+                "process_resident_memory_bytes ",
+                "process_open_fds ",
+                "process_threads ",
+                "process_start_time_seconds ",
+            ] {
+                assert!(body.contains(name), "{name} missing from:\n{body}");
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Routers
@@ -274,11 +418,15 @@ mod http {
         )
     }
 
+    /// A `/metrics` response: the service's `body`, then the process series
+    /// (`Render::process`), so every service reports its own CPU and memory.
     pub fn metrics_response(body: String) -> Response {
+        let mut out = super::Render(body);
+        out.process();
         (
             StatusCode::OK,
             [(header::CONTENT_TYPE, super::PROMETHEUS_CONTENT_TYPE)],
-            body,
+            out.finish(),
         )
             .into_response()
     }

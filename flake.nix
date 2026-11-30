@@ -117,6 +117,10 @@
         packages.echo-www = echoWwwNix;
         packages.console-www = consoleWwwNix.combined;
         packages.subbit-console-wasm = consoleWwwNix.consoleWasm;
+        packages.canary-stats = import ./nix/canary-stats.nix {
+          inherit pkgs;
+          page = ./stack/canary-stats/index.html;
+        };
         process-compose."echo-stack" = {
           settings.processes = {
             # Fresh config each run: `subbit-gate`'s and `echo-proxy`'s
@@ -151,12 +155,14 @@
             };
           };
         };
-        # The providers against preprod. Each service loads its committed base config from
-        # `stack/preprod/`, its untracked secrets overlay from `_configs/stack/preprod/`,
-        # then the env below under its prefix. See stack/README.md.
+        # The providers against preprod, canary, and the observation around them. Each service
+        # loads its committed base config from `stack/preprod/`, its untracked secrets overlay
+        # from `_configs/stack/preprod/`, then the env below under its prefix. See
+        # stack/README.md.
         process-compose."canary-stack" = let
           floe = "https://grpc.floe.kompact.io";
           state = ".canary-stack";
+          runs = "_runs";
           host = "127.0.0.1";
           port = {
             index = 7823;
@@ -165,8 +171,45 @@
             gate-metrics = 9822;
             claim-telemetry = 9824;
             canary-metrics = 9825;
+            victoriametrics = 8428;
+            canary-stats = 7826;
           };
           addr = p: "${host}:${toString p}";
+          # cpus 0-1: the providers; 4-11: canary; 2-3: the observation processes (and pinned
+          # builds), so neither competes with what is measured.
+          taskset = cpus: "${pkgs.util-linux}/bin/taskset -c ${cpus}";
+          # One scrape job per process, named after it (the `job` label). Every 2 s: canary
+          # moves once per round (seconds) and a smoke run lasts minutes, so a coarser interval
+          # leaves too few points for `rate()`; four local targets at 2 s cost VictoriaMetrics
+          # next to nothing.
+          scrapeConfig = (pkgs.formats.yaml {}).generate "canary-stack-scrape.yml" {
+            global.scrape_interval = "2s";
+            scrape_configs =
+              lib.mapAttrsToList (job: p: {
+                job_name = job;
+                static_configs = [{targets = [(addr p)];}];
+              }) {
+                lineage-index = port.index-telemetry;
+                subbit-gate = port.gate-metrics;
+                subbit-claim = port.claim-telemetry;
+                canary = port.canary-metrics;
+              };
+          };
+          victoriametrics = "http://${addr port.victoriametrics}";
+          # At the end of a run, VictoriaMetrics' data into the run's dir, so it can be
+          # reloaded on its own (`-storageDataPath=<run>/vm`).
+          vmSnapshot = pkgs.writeShellApplication {
+            name = "vm-snapshot";
+            runtimeInputs = [pkgs.curl pkgs.jq pkgs.coreutils];
+            text = ''
+              dest=${runs}/current/vm
+              mkdir "$dest"
+              snapshot=$(curl -sf "${victoriametrics}/snapshot/create" | jq -er .snapshot)
+              cp -rL "${state}/vm/snapshots/$snapshot/." "$dest"
+              curl -sf "${victoriametrics}/snapshot/delete?snapshot=$snapshot" > /dev/null
+              readlink -f "$dest"
+            '';
+          };
           service = {
             bin,
             name,
@@ -177,7 +220,7 @@
             probe,
           }: {
             command = lib.concatStringsSep " " ([
-                "${pkgs.util-linux}/bin/taskset -c 0-1 ${bin}"
+                "${taskset "0-1"} ${bin}"
                 "--config stack/preprod/${name}.toml"
               ]
               ++ lib.optional secrets "--secrets _configs/stack/preprod/${name}.secrets.toml"
@@ -195,11 +238,11 @@
               failure_threshold = 90;
             };
           };
-          # The scenario is `$CANARY_SCENARIO`, a base config path; smoke by default.
+          # The scenario is `$CANARY_SCENARIO`, a base config path (see `cli.preHook`).
           canary = command: {
             command = lib.concatStringsSep " " [
-              "${pkgs.util-linux}/bin/taskset -c 4-11 ${config.packages.subbit-canary}/bin/canary"
-              "--config \${CANARY_SCENARIO:-stack/preprod/canary/smoke.toml}"
+              "${taskset "4-11"} ${config.packages.subbit-canary}/bin/canary"
+              "--config \"$CANARY_SCENARIO\""
               "--secrets _configs/stack/preprod/canary.secrets.toml"
               "--env-prefix SUBBIT_CANARY_ ${command}"
             ];
@@ -221,8 +264,27 @@
             availability.restart = "no";
           };
         in {
-          cli.preHook = "mkdir -p ${state}";
-          settings.processes = {
+          # Each launch is a run: its logs go to `_runs/<UTC>-<scenario>/`, which
+          # `_runs/current` points at.
+          cli.preHook = ''
+            export CANARY_SCENARIO=''${CANARY_SCENARIO:-stack/preprod/canary/smoke.toml}
+            run=$(date -u +%Y%m%dT%H%M%SZ)-$(basename "$CANARY_SCENARIO" .toml)
+            mkdir -p ${state} ${runs}/"$run"
+            ln -sfn "$run" ${runs}/current
+          '';
+          # Every process writes its own lines, verbatim, to `<run>/<process>.log`.
+          settings.processes = lib.mapAttrs (name: p:
+            p
+            // {
+              log_location = "${runs}/current/${name}.log";
+              log_configuration = {
+                disable_json = true;
+                no_metadata = true;
+                no_color = true;
+                fields_order = ["message"];
+                flush_each_line = true;
+              };
+            }) {
             lineage-index = service {
               bin = "${config.packages.subbit-index}/bin/lineage-index";
               name = "index";
@@ -268,6 +330,33 @@
             canary = canary "run";
             # Started on demand: `process-compose process start canary-tidy`.
             canary-tidy = canary "tidy" // {disabled = true;};
+            victoriametrics = {
+              command = lib.concatStringsSep " " [
+                "${taskset "2-3"} ${pkgs.victoriametrics}/bin/victoria-metrics"
+                "-httpListenAddr=${addr port.victoriametrics}"
+                "-storageDataPath=${state}/vm"
+                "-retentionPeriod=7d"
+                "-promscrape.config=${scrapeConfig}"
+                # A target that is down is `up == 0`; don't also log it every scrape.
+                "-promscrape.suppressScrapeErrors"
+                # Local scrapes are queryable within one interval, not the default 30 s.
+                "-search.latencyOffset=5s"
+              ];
+              readiness_probe.http_get = {
+                inherit host;
+                port = port.victoriametrics;
+                path = "/health";
+              };
+            };
+            canary-stats.command = "${taskset "2-3"} ${pkgs.darkhttpd}/bin/darkhttpd ${config.packages.canary-stats} --addr ${host} --port ${toString port.canary-stats}";
+            vm-snapshot = {
+              command = "${vmSnapshot}/bin/vm-snapshot";
+              depends_on = {
+                canary.condition = "process_completed";
+                victoriametrics.condition = "process_healthy";
+              };
+              availability.restart = "no";
+            };
           };
         };
         rust-project = {
