@@ -31,11 +31,7 @@ enum Command {
         force: bool,
     },
     /// Run the server
-    Serve {
-        /// Address to bind the HTTP server on
-        #[arg(long, default_value = "127.0.0.1:7822")]
-        listen: SocketAddr,
-    },
+    Serve,
 }
 
 impl Command {
@@ -46,7 +42,7 @@ impl Command {
         let config: Config = sources.load()?;
         match self {
             Command::Init { .. } => unreachable!(),
-            Command::Serve { listen } => Self::serve(config, listen).await,
+            Command::Serve => Self::serve(config).await,
         }
     }
 
@@ -64,7 +60,11 @@ impl Command {
 
     /// The public listener always; the private metrics listener only
     /// when `config.metrics` is set. Either one ending ends the process.
-    async fn serve(mut config: Config, listen: SocketAddr) -> anyhow::Result<()> {
+    async fn serve(mut config: Config) -> anyhow::Result<()> {
+        let listen: SocketAddr = config
+            .listen
+            .parse()
+            .map_err(|e| anyhow::anyhow!("listen {:?}: {e}", config.listen))?;
         let metrics = config.metrics.take();
         let health = config.health;
         let index = config.index.clone();

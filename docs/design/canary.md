@@ -8,9 +8,10 @@ date: 2026-11-24
 
 `packages/canary` drives simulated consumers through the full channel lifecycle
 (`Open`, `Add`, `Close`, `Settle`/`Elapse`, `End`) against real Cardano preprod via
-Floe, and spends against a real `subbit-gate` on the same host. It spawns `subbit-gate`,
-`lineage-index` and `subbit-claim` itself, and uses `subbit-console`'s engine for every
-chain step.
+Floe, and spends against a real `subbit-gate` on the same host. It is a consumer only: it is
+given the gate's URL and the index's URL, reads the provider's terms from the gate, and uses
+`subbit-console`'s engine for every chain step. The providers run beside it in the
+`canary-stack` process-compose stack (`stack/README.md`).
 
 It is both an end-to-end check and the L2 throughput benchmark. Measured numbers live in
 [`../canary-results.md`](../canary-results.md) and predate the rewrite described here.
@@ -21,54 +22,36 @@ signing is 50-60x slower.
 
 ## Running
 
-```sh
-cargo xtask run start cfg.toml --name r1   # release build, preflight status, launch detached
-cargo xtask run status                     # alive/exited, round, alerts, latest telemetry
-cargo xtask run watch                      # block until a stall, an alert or exit
-cargo xtask run stop                       # SIGINT, then status, tidy, status
-cargo xtask run tidy <rundir|cfg.toml>     # close and end everything this seed ever opened
-```
+Canary runs as the `canary` process of the `canary-stack` stack, once the index, the gate
+and claim are healthy. `stack/README.md` covers starting a scenario, stopping it and tidying.
+The subcommands are `run`, `status` (which channels on chain are this run's, by stage) and
+`tidy`.
 
-`run start` builds `--release` (the sibling binaries must sit beside `canary`), makes
-`_runs/<UTC time>-<name>/` with the config copied to `run.toml` (mode 0600), `run.log`,
-`metrics.jsonl` (`METRICS_LOG` overrides the config's `metrics_log`) and `notes.txt` (commit,
-binaries, cpu layout, wallet totals, config without its keys), and refuses if a run is live or
-`status` finds channels of the config's keys. Canary runs in its own session, so closing the
-terminal does not stop it. On the bench laptop it pins the providers to cpu0-1
-(`scripts/canary/pin.sh`), canary to cpu4-11, and builds started while a run is live to cpu2-3;
-`--no-pin` and the `--*-cpus` flags change that. Underneath it is
-`canary --config run.toml run|status|tidy`.
+A channel is this run's when its consumer is one of the keys derived from `l2_seed_hex`
+(indices below `scan_consumers`, which must cover `spawn.total`) and its provider is the one in
+the gate's terms. `run` refuses to start while any channel is this run's. Interrupting a run
+leaves its channels open; `tidy` takes them to their end with consumer steps only (`Close`,
+then `End` once claim has settled, or `Elapse` once the close period and `elapse_margin_secs`
+have passed), so the stack must be up while it runs.
 
-Interrupting a run orphans its channels and the spawned processes die with it. Run `tidy`
-before reusing a seed (`run stop` does unless `--no-tidy`): a consumer that finds a channel at
-its own index adopts it rather than opening a new one. `status` and `tidy` only look at consumer indices below
-`scan_consumers`, which must cover `spawn.total` (or however many an endurance run
-reached).
-
-`examples/wallet_utxos` prints the balance and UTxOs of the main or claim wallet and can
-top up the claim wallet (`fund-claim`).
+At startup canary fetches the gate's `GET /v1/terms` and refuses to start unless the script
+is this build's validator, the network is canary's own `network`, and the asset is lovelace.
+The provider, close period and catalog all come from the terms.
 
 ### Watching a run in subbit-app
 
 Set `app_store` and the canary mirrors its console store to that file as the run goes:
-every consumer's key as it spawns, the provider key, and the URL of the subbit-index it
-spawned. The app's dev server serves `packages/app/dev-store.json`, so point it there:
+every consumer's key as it spawns, and the index URL. The app's dev server serves
+`packages/app/dev-store.json`, so point it there:
 
 ```toml
 app_store = "packages/app/dev-store.json"    # relative to where canary runs
 app_floe_url = "https://floe.kompact.io"     # HTTP Floe for the browser (default)
 ```
 
-```sh
-(cd packages/app && npm run wasm && npm run dev)   # once per console change / per session
-canary --config run.toml run                        # from the repo root
-```
-
 In the app, go to Settings → Data → "Load test store", then use Channels → Refresh. Consumers
-spawned since the last load only appear after you load again, and so does a new index port
-after a canary restart. The file holds signing keys in the clear, so it is for dev only (it
-is gitignored). Missing pieces are listed in `packages/app/TODO.md` under "Watching a canary
-run".
+spawned since the last load only appear after you load again. The file holds signing keys in
+the clear, so it is for dev only (it is gitignored).
 
 ## Model
 
@@ -119,7 +102,7 @@ N times `round_secs`, never exactly that.
   would duplicate an `Open` (a second channel; seen once in three early smoke runs, before
   the `Mule`).
 - A flush puts one tx at a time into the mempool, and at most `max_in_flight` of ours at
-  once (default 6, shared with `subbit-claim`): a full mempool (`Rejection::Busy`) holds the
+  once (`max_in_flight`, canary's own choice): a full mempool (`Rejection::Busy`) holds the
   same tx back and it is submitted again until it gets in. amaru's mempool holds 180,224
   bytes (two blocks), about 11 of our ~16 KB txs; before backpressure, "Mempool is full" was
   a refusal that failed the flush (r5: 48 canary and 100 claim submits).
@@ -207,32 +190,6 @@ and the spent utxos leave the view. Canary second-guesses none of this. Nothing 
 tx the mempool still holds is followed however long it takes, and `chain_step_timeout_secs`
 is the only backstop.
 
-### Claim wallet
-
-`subbit-claim` pays its own fees and collateral from a derived wallet, funded at start with
-`claim_fee_lovelace`. Its change goes to the canary wallet (claim's `change_address`):
-everything a batch does not keep, Sub gains and Settle payouts included. The claim wallet
-keeps only `FUEL_UTXOS` (4) fuel utxos, each big enough to fuel a batch and be its
-collateral (`BuildConfig::fuel_lovelace`, 4 ADA). While it holds fewer, a batch pays it new
-ones out of what that batch claims, then stops (`BuildConfig::fuel_utxos`). Each batch in
-flight locks the fuel it spends until it lands, so 4 fuel utxos means up to 4 batches in
-flight. Nothing accumulates in the claim wallet and nothing is swept mid-run, so
-`claim_fee_lovelace` only has to start it off.
-
-How it got here:
-
-- r7: a periodic sweep took the fuel along with the proceeds. Claiming stopped once the
-  wallet fell under the 4 ADA minimum collateral.
-- r8: proceeds paid out, fuel left in one utxo, so one batch at a time (130
-  `Fuel(Uncovered)` ticks).
-- r9 and pilot re-run: the change was split into pieces, but each batch's fee wore its piece
-  below 4 ADA. The wallet filled with unusable leftovers and was back to one batch at a time.
-
-`run` leaves the fuel in the claim wallet for the next run; the `tidy` subcommand sweeps it
-back. The sweep's landing signal is its inputs being spent (`wait_for_spent_with`): it
-creates no output at the source wallet, so waiting for the sweep tx to appear there never
-returns.
-
 ## Reconciliation
 
 At the end of a run canary prints, after the per-dialect summary:
@@ -240,46 +197,14 @@ At the end of a run canary prints, after the per-dialect summary:
 - `L1 steps`: for each step kind, how many were staged, how many landed (their flush
   confirmed), and the difference. `Open` is re-staged every round until it lands, so its
   staged count exceeds the number of consumers.
-- `L2 vs gate`: accepted, `committed`, `spent` and each rejection reason as counted by the
-  consumers against gate's own `/metrics` (final scrape, `iou_funds_total` and
-  `spent_funds_total`), with the difference. `spent` should match exactly. `committed`
-  runs ahead by the consumers' last rejected IOU each, which gate never accepted.
+- The consumers' totals, by dialect: accepted, `committed`, `spent` and each rejection reason.
+  Comparing them with gate's counters is a query over gate's `/metrics`, not canary's job.
 
-**Pipelined personas.** While several requests are in flight the stamp's `spent` is only an upper bound (up to about `(W-1) * cost` above gate's), so a pipelined consumer's tally does not read it. Its `spent` is the sum of the costs of the requests it saw served, a fact it has exactly, so `spent` still reconciles with gate exactly. `committed` is the highest value read from the stamp. One-at-a-time personas keep the stamp's own `spent`, unchanged. The tally also carries `peak_in_flight`, the most requests the stamp had outstanding at once as seen when a request settled (a lower bound on real overlap); the per-consumer end lines and the summary print it, and a pipelined run showing `peak_in_flight=1` means pipelining did not happen. A reply lost to a transport error that gate nonetheless served shows as a `spent` delta, which is a finding.
-
-Expect small differences: requests in flight when a loop is killed, and x402
-`challenge` handshakes, which gate counts and the client absorbs.
+**Pipelined personas.** While several requests are in flight the stamp's `spent` is only an upper bound (up to about `(W-1) * cost` above gate's), so a pipelined consumer's tally does not read it. Its `spent` is the sum of the costs of the requests it saw served, a fact it has exactly. `committed` is the highest value read from the stamp. One-at-a-time personas keep the stamp's own `spent`, unchanged. The tally also carries `peak_in_flight`, the most requests the stamp had outstanding at once as seen when a request settled (a lower bound on real overlap); the per-consumer end lines and the summary print it, and a pipelined run showing `peak_in_flight=1` means pipelining did not happen.
 
 **Flat-L2 guard.** Every round the orchestrator sums accepted spends over the whole run (live consumers plus finished ones; the round log prints both "by live consumers" and "cumulative"). If that sum has not risen for `l2_flat_rounds` consecutive rounds (default 10, 0 = off) while at least one consumer is spending and not closing, it prints `canary: L2 FLAT ...` each round. A run that ever tripped it prints `canary: FAILED -- L2 FLAT ...` after the summary and exits non-zero. Plain reconciliation cannot see a dead L2, since consumers and gate agree about the rejections.
 
 Every consumer ends with exactly one `spend loop stopped (...)` line, or `spend loop never ran`: a consumer reaped (or drained) before its loop published a stop reason prints `killed: <why>`.
-
-At spawn canary prints the metrics URLs of the index and of `subbit-claim` (`canary: claim metrics at http://127.0.0.1:PORT/metrics`).
-
-### Telemetry and dashboard
-
-During a run canary ticks every `metrics_interval_secs` (`packages/canary/src/telemetry.rs`):
-it scrapes gate's, the index's and claim's `/metrics` and claim's `/landed?since_height=`,
-samples `/proc` for gate, index, claim and itself (CPU ticks, RSS, threads, fds) and the
-host load, and folds in its own landed txs (drained from its console `Ctx` after every
-flush). `telemetry/derive.rs` turns that into a snapshot (pure, unit-tested): L1 per-block
-numbers over a 15-minute window and the whole run, L2 rates, per-process CPU %. The
-dashboard draws those numbers and computes none of its own.
-
-L1 numbers come from our own record of landed txs, not from the chain: every tx the
-lifecycle sees in a block is reported with its height and footprint (size, redeemer steps
-and memory, fee), and a rollback retracts it. Our txs are nearly all of the blocks we use
-on preprod, so our footprint approximates block fill. It is labelled "our share" for that
-reason. Block limits are preprod's, as constants in `derive.rs`.
-
-`metrics_log` appends one JSONL line per tick. `ts` and `metrics` (gate's map) are what they
-always were; beside them are `index`, `claim`, `proc`, `landed` (new records since the last
-line, tagged `who`), `retracted` and `derived` (the snapshot). A failed scrape is recorded as
-an error and the tick carries on.
-
-`dashboard_listen = "127.0.0.1:9900"` serves the page at `/`, plus
-`/api/snapshots?since=<unix secs>` and `/api/blocks?since_height=<n>`. The page embeds
-everything it needs and needs no network beyond canary itself.
 
 ## Open items
 

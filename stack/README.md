@@ -1,9 +1,10 @@
 # stack
 
-The provider services (`lineage-index`, `subbit-gate`, `subbit-claim`) as one
-process-compose stack, defined in `flake.nix` as `canary-stack`. Every binary is
-Nix-built. The stack starts the index, then the gate once the index is ready, then claim
-once the gate is ready. Each service is pinned to cpus 0-1 and logs JSON lines to stderr.
+The provider services (`lineage-index`, `subbit-gate`, `subbit-claim`) and the `canary`
+load generator as one process-compose stack, defined in `flake.nix` as `canary-stack`.
+Every binary is Nix-built. The stack starts the index, then the gate once the index is
+ready, then claim once the gate is ready, then canary once all three are. The providers are
+pinned to cpus 0-1 and canary to cpus 4-11. Each process logs JSON lines.
 
 ```sh
 nix run .#canary-stack                 # with the TUI
@@ -15,16 +16,32 @@ in `.canary-stack/`.
 
 ## Config layering
 
-Each service loads its config with `subbit-config`, in this order (later wins):
+Each process loads its config with `subbit-config`, in this order (later wins):
 
-1. its committed base, `stack/<network>/<name>.toml`;
+1. its committed base, `stack/<network>/<name>.toml` (canary: a scenario);
 2. its untracked secrets overlay, `_configs/stack/<network>/<name>.secrets.toml`
    (`--secrets`; `_configs/` is gitignored). The index has none.
-3. env vars under its prefix (`SUBBIT_INDEX_`, `SUBBIT_GATE_`, `SUBBIT_CLAIM_`), with
-   `__` for nesting: `SUBBIT_GATE_METRICS__LISTEN` sets `metrics.listen`. The stack sets
-   ports, URLs between services, the Floe endpoint and the data dir this way.
+3. env vars under its prefix (`SUBBIT_INDEX_`, `SUBBIT_GATE_`, `SUBBIT_CLAIM_`,
+   `SUBBIT_CANARY_`), with `__` for nesting: `SUBBIT_GATE_METRICS__LISTEN` sets
+   `metrics.listen`. The stack sets listen addresses, URLs between processes, the Floe
+   endpoint, the network and the data dir this way.
 
-The gate's public listen address is its `serve --listen` argument.
+## Canary
+
+Canary is a consumer only. It is given the gate's and the index's URLs; the provider's key,
+close period and catalog come from the gate's `GET /v1/terms`, which canary checks before it
+starts. Its keys (`l2_seed_hex`, `wallet_skey`) go in `canary.secrets.toml`. The wallet pays
+for every `Open` and hosts the validator's reference script.
+
+- **Scenario.** `CANARY_SCENARIO` is the base config path, by default
+  `stack/preprod/canary/smoke.toml`. The scenario runs when the stack starts, and the canary
+  process exits when it is done.
+- **Stopping.** `process-compose process stop canary` interrupts it (SIGINT). Its channels
+  stay open.
+- **Tidying.** `process-compose process start canary-tidy` takes every channel of canary's
+  keys to its end with consumer steps only: it closes, then waits for claim to settle or for
+  the close period to pass. The providers must stay up while it runs. Canary refuses to start
+  while any of its channels is on chain.
 
 ## Provider setup (once per network)
 

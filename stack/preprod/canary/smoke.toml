@@ -1,0 +1,44 @@
+# Canary smoke scenario: 8 consumers over three behaviours, 10 s rounds. Keys come from
+# the secrets overlay; the network, the Floe endpoint, the gate URL and the index URL come
+# from the stack's env (`SUBBIT_CANARY_*`, see flake.nix). Spends are priced by the gate's
+# catalog (`gate.toml`): 30_000 lovelace per `i`, 150_000 per `v`.
+
+elapse_margin_secs = 120
+max_loop_time_secs = 3000
+scan_consumers = 64
+round_secs = 10
+max_rounds = 20
+drain_grace_rounds = 200
+
+[personas.steady]
+deposit = [5_000_000, 6_000_000]
+adds = [1, 2]
+# ~10 spends/s x 30k = 0.3 ADA/s; T_sub ~30 s -> x4 ~36 ADA. Above the deposit: Adds fire on sight.
+add_below = [36_000_000, 36_000_000]
+add_frac = [0.2, 0.3]
+behaviour = { paced = { every_ms = [100, 100] } }
+
+[personas.jitter]
+deposit = [5_000_000, 6_000_000]
+x402 = 1.0
+adds = [1, 2]
+# ~4.8 spends/s x 30k x ~3 (i/v mix) = 0.43 ADA/s; T_sub ~30 s -> x4 ~50 ADA. Adds fire on sight.
+add_below = [50_000_000, 50_000_000]
+add_frac = [0.2, 0.3]
+levels = ["i", "v"]
+behaviour = { paced = { every_ms = [20, 400] } }
+
+[personas.bursty]
+deposit = [5_000_000, 5_000_000]
+adds = [0, 0]
+# ~6.7 spends/s x 30k = 0.2 ADA/s; T_sub ~30 s -> x4 ~24 ADA. No Adds: closes on sight.
+add_below = [24_000_000, 24_000_000]
+cutoff_frac = [0.8, 0.8]
+behaviour = { bursty = { n = [5, 20], spacing_ms = 20, gap_ms = [500, 3000] } }
+
+[spawn]
+mix = { steady = 2, jitter = 1, bursty = 1 }
+target_live = 8
+total = 8
+expected_lifetime_rounds = 12
+max_per_round = 4

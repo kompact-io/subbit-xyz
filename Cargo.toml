@@ -22,7 +22,6 @@ members = [
   "packages/canary",
   "packages/console",
   "packages/wallet",
-  "xtask",
   ######### CARDANO ############
   # "packages/cardano-session",
   ######### EXAMPLE ############
@@ -89,8 +88,6 @@ tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 thiserror = { version = "2.0.17", default-features = false }
 tokio = { version = "1.52.3" }
 toml = "1.1.4"
-jiff = "0.2.35"
-rustix = { version = "1.1.4", features = ["process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 web-time = "1.1.0"
@@ -117,7 +114,6 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 # cardano-session = { path = "packages/cardano-session", default-features = false }
 
 subbit-build-info = { path = "packages/build-info", default-features = false }
-subbit-claim = { path = "packages/claim", default-features = false }
 subbit-console = { path = "packages/console", default-features = false }
 subbit-gate-client = { path = "packages/gate-client", default-features = false }
 subbit-gate-dto = { path = "packages/gate-dto", default-features = false }

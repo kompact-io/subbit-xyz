@@ -71,6 +71,11 @@ pub struct Config {
     #[n(9)]
     #[serde(default)]
     pub index: Option<IndexSource>,
+
+    /// Public listener address, e.g. `127.0.0.1:7822`.
+    #[n(10)]
+    #[serde(default = "Config::default_listen")]
+    pub listen: String,
 }
 
 /// A `subbit-index` server this gate follows.
@@ -200,6 +205,13 @@ impl Default for Config {
             metrics: None,
             health: HealthConfig::default(),
             index: None,
+            listen: Self::default_listen(),
         }
+    }
+}
+
+impl Config {
+    fn default_listen() -> String {
+        "127.0.0.1:7822".to_string()
     }
 }

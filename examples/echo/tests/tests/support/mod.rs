@@ -69,16 +69,15 @@ impl SubbitGate {
         let dir = tempfile::tempdir().expect("tempdir");
         config.db.db_path = dir.path().join("db.redb").to_string_lossy().into_owned();
 
+        let addr = free_local_addr();
+        config.listen = addr.to_string();
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
 
-        let addr = free_local_addr();
         let child = Command::new(sibling_bin("subbit-gate"))
             .arg("--config")
             .arg(&config_path)
             .arg("serve")
-            .arg("--listen")
-            .arg(addr.to_string())
             .kill_on_drop(true)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

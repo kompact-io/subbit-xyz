@@ -133,7 +133,8 @@
               '';
             };
             subbit-gate = {
-              command = "${config.packages.subbit-gate}/bin/subbit-gate --config .echo-stack-run/subbit-gate.toml serve --listen 0.0.0.0:7822";
+              command = "${config.packages.subbit-gate}/bin/subbit-gate --config .echo-stack-run/subbit-gate.toml --env-prefix SUBBIT_GATE_ serve";
+              environment.SUBBIT_GATE_LISTEN = "0.0.0.0:7822";
               depends_on.setup.condition = "process_completed_successfully";
             };
             echo-server = {
@@ -193,6 +194,30 @@
               failure_threshold = 90;
             };
           };
+          # The scenario is `$CANARY_SCENARIO`, a base config path; smoke by default.
+          canary = command: {
+            command = lib.concatStringsSep " " [
+              "${pkgs.util-linux}/bin/taskset -c 4-11 ${config.packages.subbit-canary}/bin/canary"
+              "--config \${CANARY_SCENARIO:-stack/preprod/canary/smoke.toml}"
+              "--secrets _configs/stack/preprod/canary.secrets.toml"
+              "--env-prefix SUBBIT_CANARY_ ${command}"
+            ];
+            environment = {
+              LOG_FORMAT = "json";
+              SUBBIT_CANARY_NETWORK = "Preprod";
+              SUBBIT_CANARY_FLOE_ENDPOINT = floe;
+              SUBBIT_CANARY_GATE_URL = "http://${addr port.gate}";
+              SUBBIT_CANARY_INDEX_URL = "http://${addr port.index}";
+            };
+            depends_on = lib.genAttrs ["lineage-index" "subbit-gate" "subbit-claim"] (_: {
+              condition = "process_healthy";
+            });
+            shutdown = {
+              signal = 2;
+              timeout_seconds = 120;
+            };
+            availability.restart = "no";
+          };
         in {
           cli.preHook = "mkdir -p ${state}";
           settings.processes = {
@@ -213,9 +238,10 @@
               service {
                 bin = "${config.packages.subbit-gate}/bin/subbit-gate";
                 name = "gate";
-                args = "serve --listen ${addr port.gate}";
+                args = "serve";
                 prefix = "SUBBIT_GATE_";
                 env = {
+                  LISTEN = addr port.gate;
                   METRICS__LISTEN = addr port.gate-metrics;
                   INDEX__URL = "http://${addr port.index}";
                   DB__DB_PATH = "${state}/gate.redb";
@@ -237,6 +263,9 @@
                 probe = port.claim-telemetry;
               }
               // {depends_on.subbit-gate.condition = "process_healthy";};
+            canary = canary "run";
+            # Started on demand: `process-compose process start canary-tidy`.
+            canary-tidy = canary "tidy" // {disabled = true;};
           };
         };
         rust-project = {
@@ -253,6 +282,8 @@
             GIT_HASH = gitHash;
           };
           crates = {
+            # Its tests build a reqwest client, which needs CA certificates.
+            "subbit-canary".crane.args.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             "subbit-examples-echo-proxy" = {
               path = ./examples/echo/proxy;
               crane.args.nativeBuildInputs = [

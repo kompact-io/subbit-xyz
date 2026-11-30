@@ -1,3 +1,4 @@
+use anyhow::Context;
 use subbit_core::{Duration, Hash28, Tag, VerifyingKey};
 use subbit_l1_dto::Constants;
 use subbit_tx::step::{Can, Want};
@@ -17,8 +18,6 @@ pub use any_stamp::Dialect;
 pub(crate) use behaviour::Span;
 pub use l2::Tuning as AgentTuning;
 pub use persona::{Persona, Plan};
-#[cfg(test)]
-pub(crate) use tally::Reject;
 pub use tally::Tally;
 
 use l1::L1;
@@ -30,7 +29,6 @@ pub struct Identity {
     pub tag: Tag,
     pub vkh: Hash28,
     pub iou_key: VerifyingKey,
-    signing_key: ed25519_dalek::SigningKey,
 }
 
 impl Identity {
@@ -40,15 +38,7 @@ impl Identity {
             vkh: hash28_from_seed(&seed),
             iou_key: VerifyingKey::from(signing_key.verifying_key().to_bytes()),
             tag,
-            signing_key,
         }
-    }
-
-    /// Signs an IOU for `amount` entirely offline -- no live L2 connection needed. `tidy`
-    /// uses it to force a `Settle`: signing the channel's own on-chain `subbed` is a
-    /// legitimate zero-gain `Settle`.
-    pub fn sign_iou(&self, amount: u64) -> subbit_core::Iou {
-        subbit_stamp::Id::new(self.signing_key.clone(), self.tag.clone()).iou(amount)
     }
 
     pub fn keytag(&self) -> String {
@@ -64,11 +54,54 @@ pub struct Settings {
     pub dialect: Dialect,
 }
 
-/// Run-wide terms every consumer's `Open` is built against.
+/// Run-wide terms every consumer's `Open` is built against: the provider's own, read from
+/// its gate.
 #[derive(Debug, Clone, Copy)]
 pub struct Terms {
     pub provider: Hash28,
     pub close_period: Duration,
+}
+
+impl Terms {
+    /// Fetches the gate's `GET /v1/terms` and accepts them only if canary can open channels
+    /// under them: the validator canary was built with, its own network, and lovelace.
+    pub async fn fetch(gate_url: &str, network: subbit_l2_dto::Network) -> anyhow::Result<Self> {
+        let url = format!("{gate_url}/v1/terms");
+        let terms: subbit_l2_dto::Terms = reqwest::get(&url)
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("fetching {url}"))?
+            .json()
+            .await
+            .with_context(|| format!("parsing {url}"))?;
+        Self::accept(terms, network)
+    }
+
+    fn accept(
+        terms: subbit_l2_dto::Terms,
+        network: subbit_l2_dto::Network,
+    ) -> anyhow::Result<Self> {
+        let script = Hash28::from(<[u8; 28]>::from(subbit_tx::VALIDATOR.hash));
+        anyhow::ensure!(
+            terms.script == script,
+            "provider's script {} is not this build's validator {script}",
+            terms.script
+        );
+        anyhow::ensure!(
+            terms.network == network,
+            "provider is on {:?}, canary on {network:?}",
+            terms.network
+        );
+        anyhow::ensure!(
+            terms.asset == subbit_l2_dto::Asset::Lovelace,
+            "provider asks for {:?}; canary opens lovelace channels only",
+            terms.asset
+        );
+        Ok(Self {
+            provider: terms.provider,
+            close_period: terms.close_period,
+        })
+    }
 }
 
 /// What a consumer asks of this round's chain step.

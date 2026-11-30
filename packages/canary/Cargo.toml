@@ -15,8 +15,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-# The dashboard (`telemetry::server`); already in the tree via gate and telemetry.
-axum.workspace = true
 blake3.workspace = true
 clap = { workspace = true, features = ["derive"] }
 ed25519-dalek = { workspace = true, default-features = false, features = [
@@ -29,13 +27,7 @@ reqwest.workspace = true
 reqwest-middleware.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3"
-tokio = { workspace = true, features = [
-  "rt-multi-thread",
-  "macros",
-  "process",
-  "time",
-] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -44,12 +36,10 @@ cardano-sdk = { workspace = true, features = ["serde"] }
 floe-client = { workspace = true, default-features = false, features = [
   "grpc",
 ] }
-subbit-claim = { workspace = true }
 subbit-config = { workspace = true, features = ["clap"] }
 subbit-console = { workspace = true, default-features = false }
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-floe = { workspace = true }
-subbit-index = { workspace = true, features = ["server"] }
 subbit-wallet = { workspace = true, default-features = false, features = [
   "tokio",
 ] }
@@ -61,15 +51,9 @@ subbit-stamp = { workspace = true, features = [
 ] }
 subbit-l1-dto = { workspace = true, features = ["serde"] }
 subbit-l2-dto = { workspace = true, features = ["vanilla", "x402", "serde"] }
-subbit-gate = { workspace = true, features = ["main", "vanilla", "x402"] }
 subbit-tx = { workspace = true, features = ["serde"] }
-
-# `sysconf(_SC_CLK_TCK)` for per-process CPU (`telemetry::procfs`).
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 async-trait.workspace = true
 http.workspace = true
 minicbor = { workspace = true, features = ["alloc"] }
-subbit-cost = { workspace = true }

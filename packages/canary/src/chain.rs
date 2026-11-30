@@ -43,10 +43,6 @@ pub struct Settings {
     pub discovery_call_timeout: std::time::Duration,
     /// Total elapsed time `retry_transient!` retries one discovery call before giving up.
     pub discovery_give_up_after: std::time::Duration,
-    pub reclaim_max_inputs_per_tx: usize,
-    pub reclaim_margin_lovelace: u64,
-    /// Depth at which the canary's own L1 txs count as final.
-    pub finality_depth: u64,
     /// Most of the canary's own txs in the mempool at once.
     pub max_in_flight: usize,
 }
@@ -97,16 +93,6 @@ macro_rules! retry_transient {
     }};
 }
 
-/// Which keyring namespace `Chain::register` flags an identity under --
-/// `Consumer` for every consumer (and the claim wallet, which
-/// only ever needs to sign its own fuel inputs), `Provider` for the one
-/// provider identity, so `Chain::stage_settle`'s admin Will can actually
-/// find a local key covering its required signer.
-pub enum Role {
-    Consumer,
-    Provider,
-}
-
 pub struct Chain {
     ctx: Ctx,
     wallet: TrackedWallet,
@@ -114,7 +100,6 @@ pub struct Chain {
     funding_credential: cardano_sdk::Credential,
     discovery: Backend,
     network: &'static str,
-    network_id: cardano_sdk::NetworkId,
     settings: Settings,
     /// See [`Chain::mirror_store`].
     store_mirror: Option<StoreMirror>,
@@ -128,31 +113,33 @@ pub struct StoreMirror {
 }
 
 impl Chain {
-    /// Connects to `floe_endpoint` and uploads a reference script if none is tracked yet.
-    pub async fn build_preprod(
+    /// Connects to `floe_endpoint`, which serves `network`, and uploads a reference script if
+    /// none is tracked yet.
+    pub async fn build(
+        network: subbit_l2_dto::Network,
         floe_endpoint: String,
         signing_key: [u8; 32],
         settings: Settings,
     ) -> anyhow::Result<Self> {
-        let network_id = cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod);
+        let (network, cardano_network) = match network {
+            subbit_l2_dto::Network::Mainnet => ("mainnet", cardano_sdk::Network::Mainnet),
+            subbit_l2_dto::Network::Preprod => ("preprod", cardano_sdk::Network::Preprod),
+            subbit_l2_dto::Network::Preview => ("preview", cardano_sdk::Network::Preview),
+        };
+        let network_id = cardano_sdk::NetworkId::from(cardano_network);
         let signing_key_typed = cardano_sdk::SigningKey::from(signing_key);
         let funding_credential =
             subbit_wallet::wallet::embedded::credential_of(signing_key_typed.to_verification_key());
         let wallet = tracked(&floe_endpoint, signing_key_typed, network_id).await?;
         let discovery = Backend::connect(&floe_endpoint).await?;
-        // Provider mode is what lets `tidy` force a `Settle` (an admin action) instead of waiting
-        // out `Elapse`. Canary is both sides of every channel, so it is always on.
         let mut ctx = Ctx::default();
-        ctx.config_set_provider_mode(true);
-        ctx.config_set_finality_depth(settings.finality_depth);
         ctx.config_set_max_in_flight(settings.max_in_flight);
         let mut chain = Self {
             ctx,
             wallet,
             funding_credential,
             discovery,
-            network: "preprod",
-            network_id,
+            network,
             settings,
             store_mirror: None,
         };
@@ -173,8 +160,8 @@ impl Chain {
         Ok(chain)
     }
 
-    /// Points the consumers' `Ctx` at the index the canary spawned for the gate, so a
-    /// lineage read goes to that same instance.
+    /// Points the consumers' `Ctx` at the provider's index, the same instance the gate
+    /// pulls from.
     pub fn set_index_url(&mut self, url: String) {
         self.ctx.config_set_index(url);
         self.mirror_store();
@@ -211,42 +198,13 @@ impl Chain {
         }
     }
 
-    /// Registers `seed`'s derived identity as a keyring entry under `label`, flagged
-    /// `is_consumer` or `is_provider` per `role` -- never both, since no canary identity is
-    /// ever genuinely both at once.
-    pub fn register(
-        &mut self,
-        label: impl Into<String>,
-        seed: [u8; 32],
-        role: Role,
-    ) -> anyhow::Result<()> {
-        let (is_consumer, is_provider) = match role {
-            Role::Consumer => (true, false),
-            Role::Provider => (false, true),
-        };
+    /// Registers `seed`'s derived identity as a consumer keyring entry under `label`.
+    pub fn register(&mut self, label: impl Into<String>, seed: [u8; 32]) -> anyhow::Result<()> {
         self.ctx
-            .keyring_add(
-                label.into(),
-                SigningKeyHex::from(seed),
-                is_consumer,
-                false,
-                is_provider,
-            )
+            .keyring_add(label.into(), SigningKeyHex::from(seed), true, false, false)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         self.mirror_store();
         Ok(())
-    }
-
-    /// Admin-only: stages a `Settle` for `keytag` using an already-signed `iou` -- the one
-    /// chain action canary performs directly as the provider, rather than via the spawned
-    /// `subbit-claim`. Used by `tidy`'s own sweep, which can't rely on `subbit-claim`/
-    /// `subbit-gate`'s IOU record (ephemeral, per-run -- see `simplify.md`) once those
-    /// processes have already exited. Submitting is the caller's job, same as `want`/`flush`.
-    pub fn stage_settle(&mut self, keytag: &str, iou: subbit_core::Iou) -> anyhow::Result<()> {
-        self.ctx
-            .settle(keytag, None, iou.amount(), *iou.signature())
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// Re-reads the validator address's live txos, plus the funding wallet's own reference-script utxo.
@@ -289,56 +247,6 @@ impl Chain {
     /// Every txo currently known at the validator address.
     pub fn channels(&self) -> &std::collections::BTreeMap<cardano_sdk::Input, subbit_tx::Channel> {
         self.ctx.queue_txos()
-    }
-
-    pub fn network_id(&self) -> cardano_sdk::NetworkId {
-        self.network_id
-    }
-
-    /// The main funding wallet's own `kind::Shelley`-typed address.
-    pub fn change_address_shelley(
-        &self,
-    ) -> cardano_sdk::Address<cardano_sdk::address::kind::Shelley> {
-        cardano_sdk::Address::new(self.network_id, self.funding_credential.clone())
-    }
-
-    /// One-off plain payment from the main funding wallet.
-    pub async fn fund_address(
-        &mut self,
-        address: cardano_sdk::Address<cardano_sdk::address::kind::Any>,
-        lovelace: u64,
-    ) -> anyhow::Result<cardano_sdk::Hash<32>> {
-        let hash =
-            subbit_console::send_payment(&mut self.wallet, self.network, address, lovelace).await?;
-        self.wait_for_landing(hash).await?;
-        Ok(hash)
-    }
-
-    /// `fund_address`'s reverse: sweeps whatever lovelace `wallet_seed`'s own address
-    /// currently holds back into the main funding wallet, signed by `wallet_seed` itself
-    /// (`Chain`'s own wallet has no spending authority over it). Opens a fresh connection to
-    /// `floe_endpoint` to build that one-off signer -- `Chain`'s own `wallet`/`discovery`
-    /// connections are tied to its own signing key. Batches across as many transactions as
-    /// it takes (`Settings::reclaim_max_inputs_per_tx` utxos at a time) -- a long-running deployment's claim
-    /// wallet can easily accumulate far more utxos (one change output per Sub/Settle batch)
-    /// than fit in a single tx. Returns how many sweep transactions it took, `0` if there
-    /// was nothing worth reclaiming.
-    pub async fn reclaim_wallet(
-        &mut self,
-        floe_endpoint: &str,
-        wallet_seed: [u8; 32],
-    ) -> anyhow::Result<usize> {
-        let signing_key = cardano_sdk::SigningKey::from(wallet_seed);
-        let mut wallet = tracked(floe_endpoint, signing_key, self.network_id).await?;
-        let target = self.change_address_shelley().into();
-        Ok(subbit_console::sweep(
-            &mut wallet,
-            self.network,
-            target,
-            self.settings.reclaim_max_inputs_per_tx,
-            self.settings.reclaim_margin_lovelace,
-        )
-        .await?)
     }
 
     /// Every channel currently known, as seen by `index` below -- computed once per
@@ -400,14 +308,9 @@ impl Chain {
         self.refresh().await
     }
 
-    /// Our txs seen landing (or rolling back) since the last call, for telemetry.
+    /// Our txs seen landing (or rolling back) since the last call.
     pub fn take_landed(&mut self) -> Vec<subbit_console::Landing> {
         self.ctx.take_landed()
-    }
-
-    /// Floe's tip at the lifecycle's last sighting (0 before the first).
-    pub fn tip(&self) -> u64 {
-        self.ctx.lifecycle_tip()
     }
 
     /// Keytags of the channels with a step still in the queue (staged, picked or in

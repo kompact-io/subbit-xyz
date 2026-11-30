@@ -10,7 +10,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
 use crate::consumer::{AgentTuning, Consumer, Persona, Terms};
-use crate::identity::{self, Identity};
+use crate::identity;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,7 +54,7 @@ pub struct Spawner {
     carry: f64,
     spawned: usize,
     l2_seed: [u8; 32],
-    provider_base_url: String,
+    gate_url: String,
     tuning: AgentTuning,
     terms: Terms,
 }
@@ -69,7 +69,7 @@ impl Spawner {
         l2_seed: &[u8; 32],
         cfg: Config,
         personas: BTreeMap<String, Persona>,
-        provider_base_url: String,
+        gate_url: String,
         tuning: AgentTuning,
         terms: Terms,
     ) -> anyhow::Result<Self> {
@@ -97,7 +97,7 @@ impl Spawner {
             carry: 0.0,
             spawned: 0,
             l2_seed: *l2_seed,
-            provider_base_url,
+            gate_url,
             tuning,
             terms,
         })
@@ -146,9 +146,9 @@ impl Spawner {
         self.deck.pop().expect("mix has a positive weight")
     }
 
-    /// Builds the next consumer. The caller registers the returned identity's signing key
-    /// with the chain.
-    pub async fn build(&mut self) -> anyhow::Result<(Consumer, Identity)> {
+    /// Builds the next consumer. The caller registers the returned seed's signing key with
+    /// the chain.
+    pub async fn build(&mut self) -> anyhow::Result<(Consumer, [u8; 32])> {
         let i = self.spawned;
         let name = self.next_persona();
         let persona = &self.personas[&name];
@@ -165,13 +165,13 @@ impl Spawner {
             seed,
             tag,
             plan,
-            self.provider_base_url.clone(),
+            self.gate_url.clone(),
             self.tuning,
             self.terms,
         )
         .await?;
         self.spawned += 1;
-        Ok((consumer, Identity::from_seed(seed)))
+        Ok((consumer, seed))
     }
 }
 

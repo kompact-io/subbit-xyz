@@ -228,7 +228,7 @@ actual }`. Keep `JsError` conversion at exactly one place: the wasm adapter's
 4. **Split the crates.** Move engine modules into `packages/console` (rlib
    only, feature `admin` retained), create `packages/console-cli` and
    `packages/console-wasm` with their `www/`, update workspace `Cargo.toml`,
-   `xtask`, `nix/console-www.nix`, `www/build.sh`, and the README orientation.
+   `nix/console-www.nix`, `www/build.sh`, and the README orientation.
    Point `canary` at the engine + `TokioTimer`.
 5. **Finish representation/error cleanup.** Introduce `ChainView`, typed error
    sources, shared `views` helpers; strip platform dependencies from the

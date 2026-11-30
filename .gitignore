@@ -45,8 +45,8 @@ examples/sendit/stack/provider.env
 # sendit demo: generated configs, with keys
 examples/sendit/demo/
 
-# cargo xtask run: run dirs (hold a copy of the config, keys included)
+# Canary run dirs (hold a copy of the config, keys included)
 _runs/
 
-# cargo xtask build: downloaded third-party assets (uPlot for canary's dashboard)
+# Downloaded third-party assets (uPlot for canary's dashboard)
 .cache/

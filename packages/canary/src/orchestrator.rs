@@ -5,17 +5,14 @@
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
 use anyhow::Context;
-use subbit_core::Duration;
+use subbit_core::{Duration, Hash28};
 
 use subbit_tx::step::{Can, Want};
 
-use crate::chain::{Chain, Role};
+use crate::chain::Chain;
 use crate::consumer::{Consumer, Dialect, Request, Tally, View};
-use crate::identity::Identity;
-use crate::provider::Provider;
-use crate::reconcile::{self, FlatGuard, GateSpends, StepCounts};
+use crate::reconcile::{FlatGuard, StepCounts};
 use crate::spawn::Spawner;
-use crate::telemetry::Feed;
 
 /// Every bound/cadence the round loop runs under. Values and their rationale live with
 /// their defaults in `config::Config`.
@@ -79,15 +76,12 @@ pub struct Orchestrator {
     consumers: Vec<Consumer>,
     retired: Totals,
     limits: Limits,
-    floe_endpoint: String,
-    /// A separately-funded wallet for the spawned `subbit-claim` process's own fee/collateral.
-    claim_wallet: Identity,
+    /// The provider whose terms this run follows.
+    provider: Hash28,
     /// What was staged against what landed, by step kind.
     steps: StepCounts,
     /// Dead-L2 detector (see `reconcile::FlatGuard`).
     flat: FlatGuard,
-    /// What the telemetry loop learns from the round loop: landings, tip, live count.
-    feed: std::sync::Arc<Feed>,
 }
 
 /// Everything ever paid into a channel: its on-chain `amount` plus what has been subbed
@@ -147,56 +141,20 @@ fn offered(can: &[Can], now: subbit_core::Instant, margin: Duration) -> Vec<Can>
 }
 
 impl Orchestrator {
-    pub fn new(
-        chain: Chain,
-        consumers: Vec<Consumer>,
-        limits: Limits,
-        floe_endpoint: String,
-        claim_wallet: Identity,
-        feed: std::sync::Arc<Feed>,
-    ) -> Self {
+    pub fn new(chain: Chain, limits: Limits, provider: Hash28) -> Self {
         Self {
             chain,
-            consumers,
+            consumers: Vec::new(),
             retired: Totals::default(),
             limits,
-            floe_endpoint,
-            claim_wallet,
+            provider,
             steps: StepCounts::default(),
             flat: FlatGuard::new(limits.l2_flat_rounds),
-            feed,
         }
-    }
-
-    /// Closes, settles and ends every channel of `identities` (see `crate::tidy`), then
-    /// sweeps the claim wallet back to the main wallet.
-    pub async fn tidy(&mut self, identities: &[&crate::consumer::Identity]) -> anyhow::Result<()> {
-        crate::tidy::tidy(&mut self.chain, identities, self.limits.chain_step_timeout).await?;
-        self.reclaim_claim_wallet().await
-    }
-
-    async fn reclaim_claim_wallet(&mut self) -> anyhow::Result<()> {
-        let batches = self
-            .chain
-            .reclaim_wallet(&self.floe_endpoint, self.claim_wallet.seed())
-            .await
-            .context("reclaiming the claim wallet's leftover balance")?;
-        match batches {
-            0 => println!("canary: claim wallet had nothing worth reclaiming"),
-            n => println!("canary: reclaimed the claim wallet's leftover balance ({n} tx(s))"),
-        }
-        Ok(())
     }
 
     /// Spawns consumers as they come due, runs them all to completion, then tidies up.
-    /// `provider` is held so its child processes live as long as the run does, and is
-    /// scraped once at the end to reconcile what gate saw against what consumers did.
-    pub async fn run(
-        &mut self,
-        spawner: Spawner,
-        provider: Provider,
-        require_claim_win: bool,
-    ) -> anyhow::Result<()> {
+    pub async fn run(&mut self, spawner: Spawner, require_claim_win: bool) -> anyhow::Result<()> {
         let elapsed = self.run_until_done(spawner).await?;
         // Whatever outlived the drain grace has its channel taken to its end.
         let left: Vec<&crate::consumer::Identity> = self
@@ -205,8 +163,8 @@ impl Orchestrator {
             .map(|c| &c.settings().identity)
             .collect();
         if !left.is_empty() {
-            crate::tidy::tidy(&mut self.chain, &left, self.limits.chain_step_timeout).await?;
-            self.report_landed();
+            crate::tidy::tidy(&mut self.chain, &left, self.provider, &self.limits).await?;
+            self.drain_landed();
         }
         anyhow::ensure!(
             !(require_claim_win && elapsed > 0),
@@ -214,16 +172,7 @@ impl Orchestrator {
              before subbit-claim settled"
         );
         println!("canary: full lifecycle complete");
-        let scraped =
-            crate::telemetry::scrape(&reqwest::Client::new(), &provider.metrics_url()).await;
-        let gate = match scraped {
-            Ok(metrics) => Some(GateSpends::from_scrape(&metrics)),
-            Err(e) => {
-                println!("canary: final gate scrape failed, nothing to reconcile: {e:#}");
-                None
-            }
-        };
-        self.print_summary(gate.as_ref());
+        self.print_summary();
         if let Some(failure) = self.flat.failure() {
             println!("canary: FAILED -- {failure}");
             anyhow::bail!("{failure}");
@@ -236,7 +185,7 @@ impl Orchestrator {
     async fn spawn_due(&mut self, spawner: &mut Spawner) {
         let unfinished = self.consumers.iter().filter(|c| !c.is_concluded()).count();
         for _ in 0..spawner.due(unfinished) {
-            let (consumer, identity) = match spawner.build().await {
+            let (consumer, seed) = match spawner.build().await {
                 Ok(built) => built,
                 Err(e) => {
                     println!("canary: spawning a consumer failed (will retry next round): {e:#}");
@@ -244,7 +193,7 @@ impl Orchestrator {
                 }
             };
             let label = format!("consumer-{}", consumer.settings().index);
-            if let Err(e) = self.chain.register(label, identity.seed(), Role::Consumer) {
+            if let Err(e) = self.chain.register(label, seed) {
                 println!("canary: registering a spawned consumer failed: {e:#}");
                 return;
             }
@@ -252,10 +201,10 @@ impl Orchestrator {
         }
     }
 
-    /// Hands telemetry what the chain saw land since the last call, and its tip.
-    fn report_landed(&mut self) {
-        self.feed.push(self.chain.take_landed());
-        self.feed.set_tip(self.chain.tip());
+    /// Drops the record of what the chain saw land since the last call, so it does not grow
+    /// for the length of the run. Nothing reads it.
+    fn drain_landed(&mut self) {
+        self.chain.take_landed();
     }
 
     /// Drops concluded consumers, folding their off-chain totals into `retired`.
@@ -452,7 +401,7 @@ impl Orchestrator {
                         .map(|(keytag, kind)| (keytag.clone(), *kind, seen_of(&index, keytag))),
                 );
             }
-            self.report_landed();
+            self.drain_landed();
             let chain_elapsed = chain_start.elapsed();
 
             // Each consumer's spend loop runs on its own, independent of this round's chain
@@ -475,8 +424,6 @@ impl Orchestrator {
             }
 
             self.reap();
-            self.feed
-                .set_live(self.consumers.iter().filter(|c| !c.is_concluded()).count());
 
             let last = limits.max_rounds.saturating_add(limits.drain_grace_rounds);
             match round.checked_add(1) {
@@ -499,7 +446,7 @@ impl Orchestrator {
     }
 
     /// Off-chain totals, by dialect.
-    fn print_summary(&self, gate: Option<&GateSpends>) {
+    fn print_summary(&self) {
         let mut totals = self.retired.clone();
         for consumer in &self.consumers {
             totals.add(consumer);
@@ -517,11 +464,6 @@ impl Orchestrator {
         println!("canary: summary -- {count} consumer(s), {all}");
         for line in self.steps.report() {
             println!("canary: L1 steps -- {line}");
-        }
-        if let Some(gate) = gate {
-            for line in reconcile::spend_report(&all, gate) {
-                println!("canary: L2 vs gate -- {line}");
-            }
         }
     }
 }

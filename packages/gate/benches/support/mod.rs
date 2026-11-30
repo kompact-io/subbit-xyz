@@ -58,7 +58,7 @@ pub fn sibling_bin(name: &str) -> PathBuf {
 /// tree sitting under a locked-down ancestor directory on a shared
 /// host, where the binary's own `+x` bit is irrelevant because the OS
 /// never gets far enough to check it.
-fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path, addr: &SocketAddr) -> Child {
+fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path) -> Child {
     let bin = sibling_bin(name);
     // Diagnostic escape hatch, not the default path: set
     // `FIREHOSE_GATE_LOG=1` to inherit the spawned server's stdout (its
@@ -80,8 +80,6 @@ fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path, addr: &Sock
         cmd.arg("--config")
             .arg(config_path)
             .arg("serve")
-            .arg("--listen")
-            .arg(addr.to_string())
             .kill_on_drop(true)
             .stdout(Stdio::null());
         if inherit_log {
@@ -132,14 +130,14 @@ impl Server {
     pub async fn spawn(mut config: Config) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         config.db.db_path = dir.path().join("db.redb").to_string_lossy().into_owned();
-        let config_path = dir.path().join("config.toml");
-        std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
-
         let addr: SocketAddr = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap()
         };
-        let child = spawn_sibling("subbit-gate", dir.path(), &config_path, &addr);
+        config.listen = addr.to_string();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+        let child = spawn_sibling("subbit-gate", dir.path(), &config_path);
 
         let client = reqwest::Client::new();
         let ready_url = format!("http://{addr}/v1/a/ious");
