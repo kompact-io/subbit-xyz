@@ -1,7 +1,5 @@
-//! The one loop around a [`Lifecycle`]: hand it the wallet's utxos, submit what it says is
-//! due (next in line, signed once; rechecks of what is in the mempool), show it what Floe
-//! sees, and sleep until it next wants something. Every decision is the `Lifecycle`'s; this
-//! only does the io. See `docs/design/submit-lifecycle.md`.
+//! The io loop around a [`Lifecycle`]; every decision is the `Lifecycle`'s.
+//! See docs/design/submit-lifecycle.md.
 
 use std::time::Duration;
 
@@ -14,38 +12,31 @@ use subbit_tx::queue::BuildError;
 use crate::mule::Clock;
 use crate::wallet::{Classify, Wallet};
 
-/// When [`drive`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Until {
-    /// Nothing sent is unresolved and nothing staged can be built: everything that could go
-    /// out is final, dead or refused. What is left staged waits for a new view or new work.
+    /// Nothing unresolved and nothing staged buildable; leftovers wait for a new view or work.
     Idle,
-    /// The clock reads this (a long-lived caller drives between its own ticks).
     Deadline(Duration),
 }
 
-/// What happened, for the caller to log or count.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Note {
     Event(Event),
-    /// Floe could not be asked; asked again later.
     ObserveFailed(String),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A build that cannot work whatever lands (no change address, no reference script, no
-    /// fuel at all...). What it picked is staged again.
+    /// Cannot work whatever lands (no change address, reference script, fuel...).
+    /// What it picked is staged again.
     #[error("building: {0}")]
     Build(#[from] BuildError),
     #[error("wallet: {0}")]
     Wallet(String),
 }
 
-/// Drives `lifecycle` until `until`. `bounds` gives the validity window for a new build;
-/// `sign` adds the witnesses only local keys can give (the wallet's own is added after).
-/// An error leaves the lifecycle consistent: whatever it had sent is still followed by the
-/// next call.
+/// `sign` adds witnesses only local keys can give (the wallet's own is added after).
+/// An error leaves the lifecycle consistent: what it sent is followed by the next call.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive<W: Wallet, B: Backend>(
     lifecycle: &mut Lifecycle,
@@ -103,8 +94,7 @@ pub async fn drive<W: Wallet, B: Backend>(
         let wake = lifecycle.next_wakeup();
         let deadline = match until {
             Until::Idle => {
-                // Settled, and the last build found nothing with nothing changed since (this
-                // pass may have staged work again: an oversize, a death, a scrap).
+                // This pass may have staged work again (an oversize, a death, a scrap).
                 if lifecycle.is_settled() && !lifecycle.wants_build() {
                     return Ok(());
                 }

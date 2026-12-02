@@ -3,12 +3,11 @@ use crate::point::{OutputReference, Point};
 #[cfg(feature = "json")]
 use serde::{Deserialize, Serialize};
 
-/// A variant of channel stage relevant to choosing a Backing.
+/// Channel stage, as far as choosing a Backing needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "cbor", derive(minicbor::Encode, minicbor::Decode))]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
 pub enum Stagish {
-    /// Potential Channel backing.
     #[cfg_attr(feature = "cbor", n(0))]
     Opened {
         #[cfg_attr(feature = "cbor", n(0))]
@@ -16,9 +15,8 @@ pub enum Stagish {
         #[cfg_attr(feature = "cbor", n(1))]
         subbed: u64,
     },
-    /// Channel (line) closed, not yet settled: what it holds, what the
-    /// provider had subbed by then, and when the consumer may `Elapse`
-    /// (POSIX milliseconds), as the datum says.
+    /// Closed, not settled. `elapse_at`: when the consumer may `Elapse`
+    /// (POSIX ms).
     #[cfg_attr(feature = "cbor", n(1))]
     Closed {
         #[cfg_attr(feature = "cbor", n(0))]
@@ -28,21 +26,17 @@ pub enum Stagish {
         #[cfg_attr(feature = "cbor", n(2))]
         elapse_at: u64,
     },
-    /// Channel (line) settled on-chain -- the legitimate end of the
-    /// line, nothing left to do.
     #[cfg_attr(feature = "cbor", n(3))]
     Settled,
-    /// Line ended legitimately: a Closed/Settled tip was spent with no
-    /// continuing output.
+    /// A Closed/Settled tip was spent with no continuing output.
     #[cfg_attr(feature = "cbor", n(4))]
     Ended,
-    /// Channel (line) terminated other than by close (a mutual spend, or
-    /// an item dropped for violating well-formedness).
+    /// Ended other than by close: a mutual spend, or an item dropped as
+    /// ill-formed.
     #[cfg_attr(feature = "cbor", n(2))]
     Terminated,
 }
 
-/// One TxO on a lineage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "cbor", derive(minicbor::Encode, minicbor::Decode))]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
@@ -55,8 +49,7 @@ pub struct Item {
     pub stage: Stagish,
 }
 
-/// A sequence of TxOs related by lineage (parent -> child via continuing
-/// output). An empty Line is treated as Terminated.
+/// TxOs linked parent -> child by continuing output. Empty means Terminated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "cbor", derive(minicbor::Encode, minicbor::Decode))]
 #[cfg_attr(feature = "cbor", cbor(transparent))]

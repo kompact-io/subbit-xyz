@@ -4,9 +4,7 @@ use subbit_l1_dto::{Constants, Cont, Eol, Step};
 
 use crate::{channel::Channel, iou, variables};
 
-// ---------------------------------------------------------------------------
-// Can: advisory, derived from channel state, shown to user
-// ---------------------------------------------------------------------------
+// Can: advisory, derived from channel state, shown to user.
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -36,9 +34,7 @@ pub enum Can {
     },
 }
 
-// ---------------------------------------------------------------------------
-// Want: user expression, flat, unconstrained
-// ---------------------------------------------------------------------------
+// Want: user expression, flat, unconstrained.
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -79,9 +75,7 @@ impl Want {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Will: validated step, partitioned by output (Cont produces utxo, Eol does not)
-// ---------------------------------------------------------------------------
+// Will: validated step; Cont produces a utxo, Eol does not.
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -112,9 +106,7 @@ impl Will {
         Self::Eol { step }
     }
 
-    /// Whether this `Will` needs the tx it lands in to carry an `upper`
-    /// bound on-chain -- only a `Close`'s own `expect Finite(upper_bound)`
-    /// cares. An `Elapse` is checked against `lower`, not `upper`.
+    /// Only `Close` (validator: `expect Finite(upper_bound)`).
     pub fn needs_upper(&self) -> bool {
         matches!(
             self,
@@ -125,9 +117,7 @@ impl Will {
         )
     }
 
-    /// Whether this `Will` needs the tx it lands in to carry a `lower`
-    /// bound on-chain -- only an `Elapse`'s own lower-bound check against
-    /// `elapse_at` cares. A `Close` is checked against `upper`, not `lower`.
+    /// Only `Elapse` (validator checks `lower` against `elapse_at`).
     pub fn needs_lower(&self) -> bool {
         matches!(
             self,
@@ -159,27 +149,11 @@ impl Will {
         }
     }
 
-    /// Estimated marginal CBOR-byte contribution of including this
-    /// Will in a batch: its own input reference in the tx's input
-    /// set, its own entry in the shared step list (measured directly
-    /// -- a `Sub`/`Settle`'s IOU costs measurably more than
-    /// `Add`/`Close`/`Elapse`/`End`), and, if continuing, its own new
-    /// output (`Channel::size_estimate`).
-    ///
-    /// Deliberately excludes the fixed per-input redeemer-pointer/
-    /// execution-units witness entry every spent script input needs
-    /// (roughly constant regardless of step kind -- see
-    /// `redeemer_witness_overhead`, added once per included `Will`)
-    /// and any shared required-signer/witness cost (see
-    /// `signer_bytes`, added once per unique signer in the batch,
-    /// not per `Will`) -- those are batch-level concerns, not this
-    /// `Will`'s own marginal cost; see `tx-builder-proposal.md`'s own
-    /// size-estimate call.
+    /// Marginal CBOR bytes: input ref, step entry, and any new output.
+    /// Excludes [`redeemer_witness_overhead`] and signer costs; see `accounting`.
     pub fn size_estimate(&self) -> usize {
         use cardano_sdk::{Hash, Input, cbor::ToCbor};
-        // Every input encodes the same byte length (a 32-byte txid is
-        // always a 32-byte txid) -- measured on a representative one
-        // rather than hand-picked.
+        // Every input ref encodes to the same length.
         let input_ref_bytes = Input::new(Hash::<32>::from([0u8; 32]), 0).to_cbor().len();
         let step_bytes = minicbor::to_vec(self.to_step()).expect("encode").len();
         let output_bytes = match self {
@@ -190,36 +164,15 @@ impl Will {
     }
 }
 
-/// Cardano's protocol-wide cap on total execution units a single
-/// transaction may declare across every redeemer combined
-/// (`maxTxExecutionUnits`) -- unchanged since Vasil, identical on
-/// preprod and mainnet. Used only to size the worst-case length of
-/// one redeemer's own `ExecutionUnits` entry below; the true value is
-/// amaru's to enforce at submit time, not something this crate has a
-/// live parameter for (`cardano_sdk::ProtocolParameters` doesn't
-/// track it).
+/// `maxTxExecutionUnits` (same on preprod and mainnet). Only sizes the
+/// worst-case `ExecutionUnits` encoding; `ProtocolParameters` lacks it.
 const MAX_EXECUTION_UNITS: (u64, u64) = (14_000_000, 10_000_000_000);
 
-/// A redeemer index past this could only occur in a transaction with
-/// more inputs than its own 16KB size cap could ever fit, so it's
-/// used below as the index's upper bound in place of `u32::MAX`'s
-/// theoretical (CBOR-costlier) one.
+/// More inputs than this can't fit the 16KB tx cap.
 const MAX_PLAUSIBLE_REDEEMER_INDEX: u32 = u16::MAX as u32;
 
-/// Worst-case CBOR-encoded byte size of the one witness-set entry
-/// every spent script input adds to the tx's redeemer map --
-/// `RedeemersKey` (tag + index) paired with its `ExecutionUnits` --
-/// on top of the step data `Will::size_estimate`'s own `step_bytes`
-/// already counts. Deliberately a free function, not folded into
-/// `Will::size_estimate`: it's a per-spent-script-input cost, the
-/// same for every `Will` regardless of kind, so a caller summing a
-/// batch adds it once per included `Will` rather than having it
-/// baked into each one's own estimate.
-///
-/// Measured directly off `RedeemerPointer`/`ExecutionUnits`'s real
-/// CBOR (130/0/.. byte patterns below), not a hand-picked guess:
-/// `[tag=Spend, index=65535]` costs 5 bytes, `[mem=14_000_000,
-/// steps=10_000_000_000]` costs 15, for 20 total.
+/// Worst-case redeemer-map entry (pointer + ex-units) per spent script input,
+/// on top of the step data `Will::size_estimate` counts: 5 + 15 = 20 bytes.
 pub fn redeemer_witness_overhead() -> usize {
     use cardano_sdk::{ExecutionUnits, RedeemerPointer, cbor::ToCbor};
     let ptr_bytes = RedeemerPointer::from_spend(MAX_PLAUSIBLE_REDEEMER_INDEX)
@@ -230,28 +183,14 @@ pub fn redeemer_witness_overhead() -> usize {
     ptr_bytes + ex_units_bytes
 }
 
-/// Marginal CBOR-byte cost of one more unique signer in the tx's
-/// `required_signers` set: just its own 28-byte key hash as a CBOR
-/// bytestring. The set's own CBOR-set tag/array-header overhead is
-/// paid once per batch (and only grows by a byte past 23 entries),
-/// not attributable to any one signer, so it's left for a batch-level
-/// caller to add once rather than counted here.
+/// One more `required_signers` entry. The set header is batch-level, not counted.
 pub fn signer_bytes() -> usize {
     use cardano_sdk::{Hash, cbor::ToCbor};
     Hash::<28>::from([0u8; 28]).to_cbor().len()
 }
 
-/// Cost of `signer_bytes` alone is incomplete: naming a hash in
-/// `required_signers` doesn't make a transaction valid, the matching
-/// Ed25519 signature has to actually be there, as its own entry in
-/// the witness set's `vkeywitness` set -- `[vkey: 32B, signature:
-/// 64B]`, fixed-size regardless of key/signature value, same as
-/// `signer_bytes` not attributable beyond the one entry it's paying
-/// for. `cardano_sdk` doesn't re-export `pallas::VKeyWitness` itself,
-/// so this replicates its exact shape (plain 2-element array of two
-/// byte strings, no map/tag wrapper -- confirmed against pallas'
-/// own `#[derive]`, no `#[cbor(map)]`) directly through `minicbor`
-/// rather than guessing the CBOR by hand.
+/// The vkey witness matching a `signer_bytes` entry. Replicates
+/// `pallas::VKeyWitness` (a plain 2-array), which `cardano_sdk` doesn't re-export.
 pub fn vkey_witness_bytes() -> usize {
     let mut buf = Vec::new();
     let mut e = minicbor::Encoder::new(&mut buf);
@@ -354,10 +293,7 @@ mod tests {
         assert_eq!((native_small, native_large), (39, 38));
     }
 
-    /// An `Iou`-carrying `Settle`/`Sub` must measurably outweigh a
-    /// plain `End` -- confirmed against real preprod tx CBOR
-    /// (~37+7=44B for `End`, ~37+79B+output for `Settle`), not just
-    /// asserted in the abstract.
+    /// Preprod CBOR: ~44B for `End`, ~116B + output for `Settle`.
     #[test]
     fn settle_costs_more_than_end() {
         let end = Will::eol(WillEol::end());
@@ -376,15 +312,10 @@ mod tests {
     #[test]
     fn end_has_no_output_contribution() {
         let end = Will::eol(WillEol::end());
-        // Just the input reference + a trivial step tag -- no output.
         assert!(end.size_estimate() < 50, "end={}", end.size_estimate());
     }
 
-    /// Pinned to the real measured value so a future CBOR-library
-    /// change that silently shrinks/grows these encodings gets
-    /// caught here rather than only showing up as an occasional
-    /// `MaxTxSizeUTxO` rejection once a batch sizer starts trusting
-    /// this number.
+    /// Pinned so a CBOR-library change shows here, not as `MaxTxSizeUTxO`.
     #[test]
     fn redeemer_witness_overhead_matches_measured_cbor() {
         assert_eq!(redeemer_witness_overhead(), 20);
@@ -392,15 +323,13 @@ mod tests {
 
     #[test]
     fn signer_bytes_matches_measured_cbor() {
-        // 2-byte bytestring header (length 28 needs the 1-byte-length
-        // extension) + the 28 raw hash bytes.
+        // 2-byte header + 28.
         assert_eq!(signer_bytes(), 30);
     }
 
     #[test]
     fn vkey_witness_bytes_matches_measured_cbor() {
-        // array(2) header (1) + [32B bytestring: 2-byte header + 32]
-        // + [64B bytestring: 2-byte header + 64] = 1 + 34 + 66.
+        // 1 + (2 + 32) + (2 + 64).
         assert_eq!(vkey_witness_bytes(), 101);
     }
 }
@@ -489,10 +418,6 @@ impl WillEol {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
 
 /// Per-channel: Want is invalid for this Channel.
 #[derive(Debug, Clone, thiserror::Error)]

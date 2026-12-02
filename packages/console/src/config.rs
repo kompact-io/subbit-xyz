@@ -1,6 +1,4 @@
-//! Console-wide settings every UI shares (so the CLI and the web app
-//! can't drift): which Floe, which index, which network, whether provider-admin
-//! actions are shown at all, and how things are shown (`Display`).
+//! Console-wide settings shared by every UI.
 
 use cardano_sdk::{Network, NetworkId};
 
@@ -8,17 +6,15 @@ use crate::Error;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Config {
-    /// Floe doesn't report which network it serves, so it's said here.
     pub floe_url: String,
-    /// `subbit-index`'s base URL: where channel lineage is pulled from.
-    /// Empty until set (there is no public default).
+    /// `subbit-index` base URL; empty until set (no public default).
     #[serde(default)]
     pub index_url: String,
+    /// Floe doesn't report which network it serves, so it's said here.
     pub network: String,
     /// Off by default: reveals `Sub`/`Settle`/`Claim` (`admin.rs`).
     #[serde(default)]
     pub provider_mode: bool,
-    /// How things are shown: tags, numbers, times, grouping.
     #[serde(default)]
     pub display: Display,
     /// How many of our txs may sit in the node's mempool at once.
@@ -37,37 +33,29 @@ fn default_finality_depth() -> u64 {
     1
 }
 
-/// How the console shows things, in one place so every view renders the
-/// same way. Every field defaults, so an old store loads.
+/// Every field defaults, so an old store loads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Display {
-    /// How tags are shown unless a channel says otherwise
-    /// (`channels::meta::Extras::tag_as_text`): text, best effort
-    /// (`tag::display`), or exact hex (the default).
+    /// Default unless a channel overrides; hex if false.
     pub tags_as_text: bool,
-    /// At most this many decimals for an amount (`fmt::number`), in any asset.
+    /// Max decimals for an amount (`fmt::number`).
     pub precision: u8,
     pub notation: crate::fmt::Notation,
     pub time: crate::fmt::TimeStyle,
     /// Fold runs of the same step (many `Sub`s in a row) into one row.
     pub group_repeats: bool,
-    /// What a channel's state says in the table.
     pub state: StateStyle,
     /// Channels shown per page (0: all).
     pub page_size: u32,
-    /// Confirmations before a step counts as final, for channels whose
-    /// provider's terms don't say.
+    /// Fallback when the provider's terms don't say.
     pub confirmation_depth: u32,
-    /// Where a txo links to (`Explorer::tx_url`).
     pub explorer: Explorer,
 }
 
-/// A block explorer to link transactions to, on the configured network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Explorer {
-    /// No links.
     None,
     #[default]
     Cexplorer,
@@ -76,8 +64,7 @@ pub enum Explorer {
 }
 
 impl Explorer {
-    /// The page for transaction `tx` (hex) on `network` (`mainnet`,
-    /// `preprod`, `preview`); `None` for no explorer or another network.
+    /// `network`: `mainnet`, `preprod` or `preview`; `None` for no explorer or another network.
     pub fn tx_url(self, network: &str, tx: &str) -> Option<String> {
         let sub = match network {
             "mainnet" => "",
@@ -126,11 +113,8 @@ mod explorer_tests {
 pub struct StateStyle {
     /// The stage as its timeline symbol (`●`) rather than its name (`Opened`).
     pub short_stage: bool,
-    /// The funds the channel holds.
     pub funds: bool,
-    /// What the provider has subbed so far.
     pub subbed: bool,
-    /// The asset's symbol after amounts.
     pub currency: bool,
     /// For a live closed channel, when the consumer may elapse.
     pub elapse: bool,
@@ -185,7 +169,7 @@ impl Config {
             .map_err(|e| Error::Network(e.to_string()))
     }
 
-    /// CIP-30 `getNetworkId()`: 0 = testnet, 1 = mainnet.
+    /// `cip30_network_id`: 0 = testnet, 1 = mainnet.
     pub fn matches_wallet_network(&self, cip30_network_id: u8) -> bool {
         (self.network == "mainnet") == (cip30_network_id == 1)
     }

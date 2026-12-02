@@ -46,12 +46,10 @@ pub struct Policy {
     pub poll: Backoff,
     /// How often to resubmit a tx the backend accepted but hasn't confirmed.
     pub resubmit: Backoff,
-    /// The wait after the backend reports it already has the tx (it is in the
-    /// mempool; hammering it only adds load). Grows per consecutive report.
+    /// After the backend reports it already has the tx. Grows per consecutive report.
     pub already_known: Backoff,
-    /// Consecutive observations with an input absent (not positively spent)
-    /// before a tx is called dead. A positive `SpentBy(other)` is conclusive at
-    /// once.
+    /// Consecutive observations with an input absent before a tx is called dead.
+    /// `SpentBy(other)` is conclusive at once.
     pub dead_after: u8,
     /// Per-tx ceiling before `TimedOut`. `None` waits indefinitely.
     pub give_up_after: Option<Duration>,
@@ -62,11 +60,8 @@ const fn secs(s: u64) -> Duration {
 }
 
 impl Policy {
-    /// How long a tx is worth waiting for. Preprod blocks come about every 20 seconds, so a
-    /// tx still unconfirmed after three minutes (roughly nine blocks) is already abnormal:
-    /// something is wrong, and the caller is better placed to rebuild than to keep waiting.
-    /// The one policy for anything that blocks on a tx; only a long-lived service, which
-    /// must not stop, uses [`service`](Self::service) instead.
+    /// Three minutes (~9 preprod blocks) unconfirmed is abnormal: better to rebuild.
+    /// Only a long-lived service uses [`service`](Self::service) instead.
     pub const DEFAULT: Self = Self {
         poll: Backoff::doubling(secs(2), secs(30)),
         resubmit: Backoff::fixed(secs(20)),

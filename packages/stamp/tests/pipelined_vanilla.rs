@@ -1,10 +1,6 @@
-//! The vanilla reqwest middleware with a window of four, against a stand-in gate that
-//! answers in whatever order its delays dictate.
-//!
-//! The stand-in is a terminal middleware, not an HTTP server: `subbit-gate` needs a
-//! built binary or a hand-assembled `Ctx` to run, which a test of this crate should not.
-//! It does what gate does per channel: keeps the newest IOU, rejects an older one
-//! (`OldIou`), and charges a spend only if the runway covers it.
+//! The vanilla middleware with a window of four against a stand-in gate answering in
+//! jittered order. The stand-in is a terminal middleware (newest IOU, `OldIou`, runway
+//! check), so this crate's tests need no real gate.
 
 #![cfg(all(feature = "reqwest", feature = "vanilla"))]
 
@@ -55,7 +51,6 @@ struct StandIn {
 
 impl StandIn {
     fn jitter(&self) -> Duration {
-        // xorshift on a shared counter: arbitrary but reproducible delays.
         let mut x = self.tick.fetch_add(0x9E37_79B9, Ordering::Relaxed) | 1;
         x ^= x << 13;
         x ^= x >> 7;
@@ -90,7 +85,7 @@ impl Middleware for StandIn {
                 g.max_ious_out = g.max_ious_out.max(g.ious_out);
             }
         }
-        // Every 17th request is lost on the way: a transport error, no reply.
+        // Every 17th request is lost: a transport error, no reply.
         let n = self.arrived.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(self.jitter()).await;
         let lost = n % 17 == 16;
@@ -223,7 +218,6 @@ async fn a_window_of_four_pipelines_one_consumer() {
         }
     }
 
-    // Nothing leaked, however each request ended.
     let cache = middle.cache();
     assert!(
         cache.in_flight().is_empty(),
@@ -246,8 +240,6 @@ async fn a_window_of_four_pipelines_one_consumer() {
             ok > REQUESTS / 2,
             "most requests are served: {ok} of {REQUESTS}"
         );
-        // Whatever the reordering and the lost requests, the stamp never believes it has
-        // spent less than the gate has charged.
         assert!(
             cache.spent() >= g.spent,
             "stamp spent {} < gate spent {}",
@@ -256,7 +248,7 @@ async fn a_window_of_four_pipelines_one_consumer() {
         );
     }
 
-    // And it recovers: one more request, alone, resyncs it exactly.
+    // One more lone request resyncs exactly.
     for _ in 0..3 {
         // A lost request would leave the stamp one-at-a-time until a reply; retry.
         let status = client

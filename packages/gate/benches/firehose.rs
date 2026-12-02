@@ -1,37 +1,11 @@
-//! Portable firehose load test for `subbit-gate`'s real request
-//! path, meant to be run on real hardware, not necessarily wherever
-//! this was first written: a sandboxed container's real CPU budget
-//! isn't visible from inside it at all (no `/sys/fs/cgroup`, `nproc`
-//! reporting a count that may not reflect real availability), which
-//! can produce throughput numbers that don't add up. This bench
-//! prints what it can see about its own hardware up front so its
-//! numbers are self-documenting about where they came from.
+//! Firehose load test: the real `subbit-gate` binary as a separate process
+//! over real HTTP. Prints visible hardware first, since a sandbox may hide
+//! its real CPU quota.
 //!
-//! Spawns the real `subbit-gate` binary as a separate OS process
-//! (the same technique `packages/canary/src/provider.rs` uses) and
-//! drives it over real HTTP with a real `reqwest` client. No in-
-//! process shortcuts, no shared tokio runtime with the server under
-//! test.
-//!
-//! Each simulated stamper: one real ed25519 keypair, one real signed
-//! priming spend carrying a large `Iou` (materializes and funds its
-//! channel -- `Ctx::spend`'s no-commit path requires the channel to
-//! already exist, see `Db::update_exposed`'s own doc comment, so the
-//! channel has to be created first via the admin backing endpoint,
-//! then actually funded via one real signed commit), then fires its
-//! own liveness-only spends sequentially. The first spend signs a
-//! fresh `Pop`; every one after reuses the session `Mac` the server
-//! hands back, exactly like `subbit_stamp::Stamp::auth` does in real
-//! `packages/canary` traffic (see `Stamper::learn_mac`) -- this used
-//! to always resign, overstating steady-state cost by paying a full
-//! `ed25519` verify on every request instead of the ~1700x cheaper
-//! cached-`Mac` check real traffic mostly pays (see `results-ii.md` for
-//! the measured gap this caused).
-//!
-//! All `N` stampers in a sweep level fire concurrently, one tokio task
-//! each; sequential within each stamper's own loop. Same shape
-//! `packages/canary`'s `spend_round_concurrently` already uses, just
-//! without any L1/channel-lifecycle machinery riding along with it.
+//! Each of `N` concurrent stampers gets a backing from the fake index, funds
+//! it with one signed `Iou`, then spends sequentially: a `Pop` first, then
+//! the session `Mac`, like `subbit_stamp::Stamp::auth` (a cached-`Mac` check
+//! is ~1700x cheaper than an ed25519 verify).
 //!
 //! Environment knobs (all optional):
 //! - `FIREHOSE_GATE_TASKSET=0-3`: spawn the gate as `taskset -c 0-3 subbit-gate`;
@@ -51,7 +25,6 @@
 //! Override the concurrency sweep: `cargo bench --bench firehose -p subbit-gate -- 1 50 500 2000`
 
 use std::{
-    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -60,7 +33,7 @@ use std::{
 };
 
 use subbit_core::{Duration as CoreDuration, Iou, Signature, Tag, TagTbs, VerifyingKey};
-use subbit_gate::{Backing, Config, Keytag, now};
+use subbit_gate::{Config, now};
 use subbit_l2_dto::{ChannelId, Commit, Cost, KeyTagTtl, MacTtl, PopMacTtl, PopTtl, Request};
 
 #[path = "support/mod.rs"]
@@ -84,11 +57,8 @@ fn main() {
         sweep
     };
 
-    // Diagnostic escape hatch, not the default path: set
-    // `FIREHOSE_ALWAYS_BY_ID=1` to drive every spend as a bare
-    // `Request::ById` (a fresh, strictly-increasing `Iou`, no Pop/Mac
-    // auth at all) instead of the default Pop-once-then-Mac shape --
-    // mirrors `Stamp::always_by_id`.
+    // `FIREHOSE_ALWAYS_BY_ID=1`: every spend a bare `Request::ById` with a
+    // fresh `Iou` (mirrors `Stamp::always_by_id`).
     let always_by_id = std::env::var("FIREHOSE_ALWAYS_BY_ID").is_ok_and(|v| v == "1");
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -120,24 +90,14 @@ fn gate_config() -> Config {
     config
 }
 
-// ---------------------------------------------------------------------------
-// Stampers
-// ---------------------------------------------------------------------------
-
 struct Stamper {
     sk: [u8; 64],
     key: VerifyingKey,
     tag: Tag,
-    /// Set once the server hands back a session `Mac` (after the first
-    /// `Pop`-authenticated request); real clients (`subbit_stamp::Stamp`,
-    /// see `packages/stamp/src/stamp.rs::auth`) reuse this on every
-    /// subsequent request instead of resigning a fresh `Pop`. This bench
-    /// used to always resign -- see `results-ii.md` for why that mattered:
-    /// it made every request pay a full `ed25519` verify, overstating the
-    /// real per-request cost.
+    /// Reused after the first `Pop`, as real clients do; resigning every
+    /// request overstates cost with a full ed25519 verify each.
     mac: Option<MacTtl>,
-    /// Cumulative amount claimed so far -- only used by `by_id_header`
-    /// (`FIREHOSE_ALWAYS_BY_ID=1`, see `Stamp::always_by_id`'s doc).
+    /// Only used by `by_id_header`.
     spent: u64,
     /// `FIREHOSE_IOU_EVERY`: request counter and period for IOU-carrying requests.
     n: u64,
@@ -163,12 +123,6 @@ fn build_stamper(i: usize) -> Stamper {
 }
 
 impl Stamper {
-    fn keytag(&self) -> Keytag {
-        Keytag::new(self.key, self.tag.clone())
-    }
-
-    /// The cached `Mac` if one's been issued yet, a fresh signed `Pop`
-    /// otherwise -- same choice `subbit_stamp::Stamp::auth` makes.
     fn liveness_header(&mut self) -> http::HeaderValue {
         self.n += 1;
         let commit =
@@ -196,9 +150,6 @@ impl Stamper {
         http::HeaderValue::from_str(&subbit_core::base64::to_base64(&payload)).unwrap()
     }
 
-    /// `Request::ById`: a fresh, strictly-increasing `Iou`, no auth at
-    /// all -- the `Iou`'s own signature is the only authorization.
-    /// Mirrors `Stamp::always_by_id`.
     fn by_id_header(&mut self, cost: u64) -> http::HeaderValue {
         self.spent += cost;
         let tbs = TagTbs::new(self.tag.clone(), self.spent).to_vec();
@@ -213,11 +164,6 @@ impl Stamper {
         http::HeaderValue::from_str(&subbit_core::base64::to_base64(&payload)).unwrap()
     }
 
-    /// Reads a `Mac` off a response's own `subbit` envelope (present
-    /// only after a `Pop`-authenticated request, see
-    /// `subbit_l2_dto::Status::mac`'s own doc) and caches it for every
-    /// subsequent `liveness_header` call. A no-op once already cached,
-    /// or on a response with no `subbit` header/no `Mac` in it.
     fn learn_mac(&mut self, header_value: Option<&http::HeaderValue>) {
         if self.mac.is_some() {
             return;
@@ -230,8 +176,6 @@ impl Stamper {
         }
     }
 
-    /// One real signed `Iou` claiming `PRIME_COMMIT`, to fund the
-    /// channel after it's been materialized by the admin backing call.
     fn priming_header(&self) -> http::HeaderValue {
         let tbs = TagTbs::new(self.tag.clone(), PRIME_COMMIT).to_vec();
         let sig = Signature::from(cryptoxide::ed25519::signature(&tbs, &self.sk));
@@ -248,34 +192,18 @@ impl Stamper {
 
 const SUBBIT_HEADER: &str = "subbit";
 
-// ---------------------------------------------------------------------------
-// Load
-// ---------------------------------------------------------------------------
-
 async fn seed_and_prime(
     client: &reqwest::Client,
-    base_url: &str,
+    server: &Server,
     stampers: &[Stamper],
     always_by_id: bool,
 ) {
-    let backings: BTreeMap<Keytag, Option<Backing>> = stampers
-        .iter()
-        .map(|i| (i.keytag(), Some(Backing::new(u64::MAX, 0))))
-        .collect();
-    let body = minicbor::to_vec(&backings).unwrap();
-    client
-        .post(format!("{base_url}/v1/a/backings"))
-        .body(body)
-        .send()
-        .await
-        .expect("seed backings")
-        .error_for_status()
-        .expect("seed backings status");
+    server
+        .back(stampers.iter().map(|s| (s.key, s.tag.clone())), u64::MAX)
+        .await;
+    let base_url = server.base_url();
 
-    // `always_by_id` sends its own small, strictly-increasing `Iou`
-    // amounts per request -- a `PRIME_COMMIT` this large ahead of them
-    // would make every one of those look like an `OldIou` (amount not
-    // strictly greater than what's already committed).
+    // A large prime would make every small `always_by_id` `Iou` an `OldIou`.
     if always_by_id {
         return;
     }
@@ -318,7 +246,7 @@ async fn run_level(n: usize, always_by_id: bool) {
     let url = format!("{}/v1/spend/bench", server.base_url());
 
     let stampers: Vec<Stamper> = (0..n).map(build_stamper).collect();
-    seed_and_prime(&client, &server.base_url(), &stampers, always_by_id).await;
+    seed_and_prime(&client, &server, &stampers, always_by_id).await;
 
     let total_ops = Arc::new(AtomicU64::new(0));
     let latencies: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));

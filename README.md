@@ -23,9 +23,9 @@ path along with other dependencies -- see `flake.nix` for the full list.
 $ tree -L 1
 .
 ├── aiken     # Aiken on-chain validators
-├── docs      # ADRs, design notes, glossary
+├── docs      # ADRs, designs, glossary, backlog
 ├── examples  # Example integrations (echo demo, vanilla + x402)
-├── packages  # Rust workspace: gate, cli, console, canary, etc.
+├── packages  # Rust workspace: gate, console, canary, etc.
 ├── flake.lock
 └── flake.nix
 ```
@@ -35,20 +35,19 @@ $ tree -L 1
 - **`packages/`** -- a mostly Rust workspace.
   - Provider side: `gate` (L2 request authentication/accounting, run as an axum
     service), `gate-client`, `claim` (settles channels on L1, spawned
-    independently of `gate`), and the chain indexers `mock-index`/
-    `naive-index`/`lineage-index`.
+    independently of `gate`), and the chain indexer `lineage-index` (plus
+    `mock-index`, and `subbit_index::fake` for tests).
   - (Mostly) Consumer side: `console` (wallet + tx-building engine and CLI -- the
     shared library the CLI, wasm web UI, and `canary` all build on) and
     `stamp` (the client-side library that authenticates requests against a
-    `gate`). `cli` is an older, now-largely-superseded consumer CLI, being
-    folded into `console`.
-  - Shared: `core`, `cost`, `config`, `tx`, `session`, `wallet`, `l1-dto`,
-    `l2-dto`, `index-dto-http`, `build-info`.
+    `gate`).
+  - Shared: `core`, `cost`, `config`, `tx`, `wallet`, `floe`, `telemetry`,
+    `l1-dto`, `l2-dto`, `gate-dto`, `index-dto-http`, `index-client`, `build-info`.
   - Testing: `canary` (load-test/e2e harness against real Cardano preprod --
-    see `docs/design/canary.md`, `docs/canary-results.md`), `conformance` (Aiken/Rust cross-checks).
+    see `docs/design/canary.md`, `results.md`), `conformance` (Aiken/Rust cross-checks).
 - **`docs/`** -- `adrs/` (design decisions and their rationale), `design/`
-  and `designs/` (specs, some in-progress), `glossary.md` (shared
-  terminology).
+  (specs and component designs), `glossary.md` (shared terminology),
+  `backlog.md` (open work).
 - **`examples/echo`** -- a minimal echo service, with and without Subbit
   wrapping it, in both the vanilla and x402 dialects.
 

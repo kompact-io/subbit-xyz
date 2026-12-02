@@ -2,9 +2,8 @@ use minicbor::{Decode, Encode};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-/// Subbit's own, dialect-agnostic error vocabulary. `vanilla`
-/// serializes it as-is (CBOR `#[n(_)]` tags); `x402` wraps it in
-/// [`crate::dialect::x402::X402Error`] for its own wire codes.
+/// Dialect-agnostic. Vanilla sends it as-is; x402 maps it via
+/// [`crate::dialect::x402::X402Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, thiserror::Error)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Error {
@@ -15,8 +14,7 @@ pub enum Error {
     #[n(1)]
     #[error("no channel")]
     NoChannel,
-    /// Sticky once the provider has observed the close, even if that
-    /// transaction later rolls back.
+    /// Sticky once the provider has seen the close, even if it rolls back.
     #[n(2)]
     #[error("inactive channel")]
     Inactive,

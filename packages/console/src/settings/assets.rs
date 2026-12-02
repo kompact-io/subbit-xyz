@@ -1,11 +1,6 @@
-//! Asset classes: how to *show* an asset -- its symbol and decimal
-//! places -- for the assets this user knows about (e.g. a stable
-//! token as `usd` with 2dp). Display only: on-chain amounts stay raw
-//! integers everywhere; `crate::fmt::amount` is the one consumer.
-//!
-//! Lovelace has a built-in class (`₳`, 6dp) with no entry needed (one
-//! can still be saved to override it); any other asset without a saved
-//! class falls back to its name and 0dp.
+//! How to display an asset (symbol, decimals). Display only: on-chain amounts
+//! stay raw integers. Lovelace has a built-in class (`₳`, 6dp), overridable;
+//! any other unsaved asset falls back to its name and 0dp.
 
 use subbit_core::Asset;
 
@@ -14,7 +9,6 @@ use crate::Error;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AssetClass {
     pub asset: Asset,
-    /// What follows the number: `₳`, `usd`, a ticker.
     pub symbol: String,
     /// Decimal places: the on-chain integer is `amount * 10^decimals`.
     pub decimals: u8,
@@ -30,7 +24,6 @@ pub struct Assets {
 }
 
 impl Assets {
-    /// Saves (or replaces, per asset) a class.
     pub fn set(&mut self, class: AssetClass) -> Result<(), Error> {
         let symbol = class.symbol.trim();
         if symbol.is_empty()
@@ -66,7 +59,7 @@ impl Assets {
         &self.classes
     }
 
-    /// The class to render `asset` with: saved, else a fallback.
+    /// Saved, else the built-in/name fallback.
     pub fn class(&self, asset: &Asset) -> AssetClass {
         if let Some(c) = self.classes.iter().find(|c| &c.asset == asset) {
             return c.clone();

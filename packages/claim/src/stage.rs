@@ -1,7 +1,5 @@
-//! Applying one tick's view and decisions to the service's one [`Lifecycle`]. Plain
-//! functions over `&mut Lifecycle`: the lifecycle outlives every tick, so a tick only
-//! refreshes what it sees and stages what it wants; the lifecycle decides whether either
-//! scraps its next-in-line tx and whether a want is a duplicate.
+//! Applies one tick to the long-lived [`Lifecycle`]: a tick refreshes its view and
+//! stages wants; the lifecycle handles dedup and scrapping its next-in-line tx.
 
 use std::collections::BTreeMap;
 
@@ -10,8 +8,7 @@ use subbit_tx::lifecycle::{Event, Lifecycle};
 use subbit_tx::queue;
 use subbit_tx::step::Want;
 
-/// Replaces the queue's view of our channel utxos and evicts staged wants that no longer
-/// validate against it. On `Err` the previous view is kept.
+/// Also evicts staged wants that no longer validate. On `Err` the previous view is kept.
 pub fn refresh(
     lifecycle: &mut Lifecycle,
     outputs: BTreeMap<Input, Output>,
@@ -23,8 +20,7 @@ pub fn refresh(
     })
 }
 
-/// Stages each want. A want that no longer validates is skipped and handed back with why.
-/// A newer want for a channel replaces the staged one.
+/// Invalid wants are handed back with why; a newer want replaces a channel's staged one.
 pub fn propose(
     lifecycle: &mut Lifecycle,
     wants: impl IntoIterator<Item = (Input, Want)>,
@@ -97,8 +93,6 @@ mod tests {
         lifecycle.queue().wants().values().cloned().collect()
     }
 
-    /// The second tick is applied to the same lifecycle: the same want is not staged
-    /// twice, a fresher one replaces it, and a refresh keeps what is staged.
     #[test]
     fn a_second_tick_reuses_the_lifecycle() {
         let mut lc = lifecycle();

@@ -4,13 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ChannelStatus, Error, MacTtl};
 
-/// The part of `Response` x402 has no field of its own for, so it
-/// rides in `extensions` there; vanilla carries it inline.
+/// Inline in vanilla; in x402's `extensions`, which has no field for it.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Status {
-    /// Present on success, and on a failure that still has a channel
-    /// to report on (e.g. exceeded capacity).
+    /// On success, and on a failure that still has a channel to report.
     #[n(0)]
     pub channel: Option<ChannelStatus>,
     /// Present only after a `Pop`-authenticated request.

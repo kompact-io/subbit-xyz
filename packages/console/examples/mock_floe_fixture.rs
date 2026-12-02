@@ -1,7 +1,5 @@
-//! Prints the `SearchUtxosResponse` JSON the browser e2e test's mock Floe
-//! serves (`packages/app/test/fixtures/search_utxos.json`): one live, final `Opened`
-//! channel at the subbit validator, owned by the key with seed `[7; 32]`
-//! (the e2e adds that same key, so the channel is "mine" and signable).
+//! Prints the mock Floe JSON for the browser e2e test: one live, final `Opened`
+//! channel owned by the key with seed `[7; 32]` (the e2e adds that key).
 //!
 //!   cargo run -q -p subbit-console --example mock_floe_fixture \
 //!     > packages/app/test/fixtures/search_utxos.json

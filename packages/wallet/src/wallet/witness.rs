@@ -1,12 +1,6 @@
-//! Decodes a CIP-30 `signTx`'s own return shape -- a standalone
-//! `transaction_witness_set` CBOR blob, not a complete transaction
-//! (CIP-30 always returns just the witness set, regardless of its own
-//! `partialSign` flag) -- down to the one vkey+signature pair
-//! `Wallet::sign_tx`'s own contract promises. Pure CBOR, no JS: the
-//! actual CIP-30 call lives wherever that's wired up (`subbit-console`'s
-//! own wasm layer), not here -- this is the one piece of that decode
-//! worth being plain, native-testable Rust rather than buried, untested,
-//! inside a wasm-only file.
+//! Decodes CIP-30 `signTx`'s return (a bare `transaction_witness_set`, whatever
+//! `partialSign` says) to the one vkey witness `Wallet::sign_tx` promises.
+//! Kept out of the wasm layer so it is natively testable.
 
 use cardano_sdk::{Signature, VerificationKey, cbor};
 
@@ -20,14 +14,8 @@ pub enum Error {
     BadLength,
 }
 
-/// The first `vkeywitness` (`[vkey, signature]`) under a
-/// `transaction_witness_set`'s own key `0` -- the only one we ever
-/// expect, since every `Wallet::sign_tx` caller here signs with
-/// exactly one address's key. Every other witness-set field (native
-/// scripts, Plutus data/redeemers/scripts, bootstrap witnesses) is
-/// skipped over, regardless of its own shape or position in the map --
-/// none of those are ever part of what a single-address signing
-/// request returns.
+/// The first vkey witness under key `0` (single-address signing yields one).
+/// Every other witness-set field is skipped, wherever it sits in the map.
 pub fn decode_single_vkey_witness(bytes: &[u8]) -> Result<(VerificationKey, Signature), Error> {
     let mut d = cbor::Decoder::new(bytes);
     let len = d.map()?;
@@ -94,9 +82,7 @@ mod tests {
 
     #[test]
     fn skips_unrelated_keys_before_finding_the_vkey_witness() {
-        // key 5 (plutus_data) deliberately comes first -- not
-        // canonical-CBOR key order, proving this doesn't assume key 0
-        // is first.
+        // Key 5 first: non-canonical order, so key 0 isn't assumed first.
         let vkey = [1u8; 32];
         let sig = [2u8; 64];
         let mut buf = Vec::new();

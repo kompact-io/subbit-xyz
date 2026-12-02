@@ -1,21 +1,12 @@
-//! One refresh as a value that owns everything it needs.
+//! One refresh as a value owning everything it needs: `Ctx::refresh_begin`
+//! hands out a [`RefreshJob`], `run` does the I/O without touching the `Ctx`,
+//! `Ctx::refresh_finish` folds the result in. Lets wasm (which can't hold a
+//! `Ctx` borrow across an `await`) keep the `Ctx` readable meanwhile.
 //!
-//! `Ctx::refresh_begin` hands out a [`RefreshJob`]; [`RefreshJob::run`] does
-//! all the network I/O against it and never touches the `Ctx`;
-//! `Ctx::refresh_finish` folds the result back in one short synchronous
-//! step. A host that cannot hold a borrow of the `Ctx` across an `await`
-//! (the wasm bindings: a second call during the borrow is a panic) runs the
-//! three steps separately, and the `Ctx` stays readable the whole time. A
-//! host that can (the CLI, tests) uses `Ctx::refresh_all`, which is the same
-//! three steps.
-//!
-//! Both lineage sources end in the same place, a [`Follower`]:
-//! - Index mode: the follower syncs against the `subbit-index` server.
-//! - Floe mode: a local `IndexState` (the very state the index server
-//!   keeps, ticked by the very same `subbit_index::ingest::tick`) is brought
-//!   up to date from Floe, then the follower syncs against that state
-//!   in-process. After the first refresh only Floe deltas are fetched and
-//!   only newly spent channels get a `ReadTx`.
+//! Both lineage sources end in a [`Follower`]: index mode syncs against
+//! `subbit-index`; Floe mode ticks a local `IndexState` (same
+//! `subbit_index::ingest::tick` as the server) from Floe deltas and syncs
+//! against it in-process.
 
 use std::sync::{Arc, RwLock};
 
@@ -27,16 +18,14 @@ use subbit_index_client::Follower;
 
 use crate::Error;
 
-/// How the local state is configured. Nothing is trimmed (`retained_depth`
-/// is "forever"): the console shows whole lines, and a local state has no
-/// clients to protect from a big page.
+/// Nothing trimmed: the console shows whole lines, and a local state has no
+/// clients to protect from big pages.
 pub(crate) const LOCAL_STATE: StateConfig = StateConfig {
     retained_depth: u32::MAX as u64,
     reorg_margin: 10,
     max_page_size: 1000,
 };
 
-/// Channels asked for per in-process page.
 const LOCAL_PAGE: u32 = 1000;
 
 pub(crate) fn spec() -> ChannelSpec {
@@ -46,7 +35,7 @@ pub(crate) fn spec() -> ChannelSpec {
     }
 }
 
-/// The in-process cache over Floe used in Floe mode. Cloning copies it.
+/// Floe mode's in-process cache. Cloning copies it.
 #[derive(Default)]
 pub(crate) struct LocalIndex(Option<SharedState>);
 
@@ -79,7 +68,6 @@ impl LocalIndex {
         self.0 = Some(Arc::new(RwLock::new(state)));
     }
 
-    /// The shared handle, created empty on first use.
     pub(crate) fn handle(&mut self) -> SharedState {
         Arc::clone(
             self.0
@@ -92,10 +80,8 @@ impl LocalIndex {
     }
 }
 
-/// Brings `follower` up to date with `state`, in-process: the same
-/// request/apply loop `subbit_index_client::sync` runs over a transport.
-/// On `Gone` (the follower's points are unknown to the state) it starts
-/// from origin, once.
+/// The request/apply loop `subbit_index_client::sync` runs, in-process. On
+/// `Gone` it restarts from origin, once.
 pub(crate) fn local_sync(state: &IndexState, follower: &mut Follower) -> Result<(), Error> {
     let mut reset = false;
     loop {
@@ -116,7 +102,6 @@ pub(crate) fn local_sync(state: &IndexState, follower: &mut Follower) -> Result<
     }
 }
 
-/// Where a job pulls lineage from, with the state it advances.
 pub(crate) enum LineageJob {
     /// A copy of the follower: the `Ctx` keeps serving its own meanwhile.
     Index { url: String, follower: Follower },
@@ -134,7 +119,6 @@ impl LineageJob {
     }
 }
 
-/// One refresh in flight. See the module doc.
 pub struct RefreshJob {
     pub(crate) epoch: u64,
     pub(crate) floe_url: String,
@@ -146,22 +130,18 @@ pub struct RefreshJob {
 }
 
 impl RefreshJob {
-    /// The Floe endpoint this job talks to, for a host that builds the
-    /// client itself.
     pub fn floe_url(&self) -> &str {
         &self.floe_url
     }
 
-    /// Records a failure that happened before `run` could start (no client).
+    /// A failure before `run` could start (no client).
     pub fn fail(&mut self, message: String) {
         self.error = Some(Error::Floe(message));
     }
 
-    /// Does all the fetching. With a `fork` (typically `Clone::clone`; a
-    /// client that cannot be duplicated passes `None`) the `ReadTx` calls run
-    /// concurrently, up to `subbit_index::ingest::SPEND_CONCURRENCY` in flight.
-    /// A failure is kept in the job and reported by `Ctx::refresh_finish`,
-    /// together with whatever progress was made.
+    /// With a `fork` (`None` for a client that can't be duplicated) the
+    /// `ReadTx` calls run concurrently. A failure is kept and reported by
+    /// `Ctx::refresh_finish` with whatever progress was made.
     pub async fn run<B: floe_client::Backend>(&mut self, backend: &mut B, fork: Option<Fork<B>>) {
         if let Err(e) = self.fetch(backend, fork).await {
             self.error = Some(e);
@@ -202,23 +182,19 @@ impl RefreshJob {
     }
 }
 
-// --- persistence ---------------------------------------------------------
-
-// 2: the follower export changed shape (see `Follower::export`).
+// 2: the follower export changed shape.
 const ENVELOPE_VERSION: u8 = 2;
 pub(crate) const MODE_INDEX: u8 = 0;
 pub(crate) const MODE_FLOE: u8 = 1;
 
-/// What `Ctx::sync_state_export` writes: the sync state plus what it is
-/// the state *of*, so an import into a different setup is recognised.
+/// The sync state plus what it is the state of, so an import into another
+/// setup is recognised.
 #[derive(minicbor::Encode, minicbor::Decode)]
 pub(crate) struct Envelope {
     #[n(0)]
     version: u8,
-    /// `MODE_INDEX` or `MODE_FLOE`.
     #[n(1)]
     mode: u8,
-    /// The index URL, or the Floe URL and network.
     #[n(2)]
     key: String,
     /// `Follower::export` (index mode) or `IndexState::snapshot` (Floe).
@@ -241,16 +217,14 @@ impl Envelope {
         minicbor::to_vec(self).expect("encoding to a Vec cannot fail")
     }
 
-    /// The payload, when `bytes` is an envelope of this version for
-    /// exactly this `mode` and `key`.
+    /// `None` unless this version, `mode` and `key`.
     pub(crate) fn open(bytes: &[u8], mode: u8, key: &str) -> Option<Vec<u8>> {
         let e: Envelope = minicbor::decode(bytes).ok()?;
         (e.version == ENVELOPE_VERSION && e.mode == mode && e.key == key).then_some(e.payload)
     }
 }
 
-/// The sync state as an `Envelope` (empty before anything has synced):
-/// the follower in index mode, the local Floe cache in Floe mode.
+/// Empty before anything has synced.
 pub(crate) fn export_state(
     index_mode: bool,
     key: String,
@@ -271,9 +245,7 @@ pub(crate) fn export_state(
     Envelope::new(mode, key, payload).encode()
 }
 
-/// `export_state` bytes back as a follower (and, in Floe mode, the local
-/// state it was synced from); `None` for bytes of another mode or key, or
-/// that do not decode.
+/// `None` for another mode or key, or bytes that don't decode.
 pub(crate) fn import_state(
     bytes: &[u8],
     index_mode: bool,
@@ -294,31 +266,25 @@ pub(crate) fn import_state(
     }
 }
 
-// --- the sync as a service ----------------------------------------------
-
-/// What a [`Syncer`] syncs, from `Ctx::sync_config`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncConfig {
-    /// What the state is the state of (the index URL, or the Floe URL and
-    /// network). Every [`Batch`] carries it; `Ctx::sync_merge` ignores a
-    /// batch for another key.
+    /// The index URL, or the Floe URL and network. `Ctx::sync_merge` ignores a
+    /// [`Batch`] for another key.
     pub key: String,
     /// Index mode when set, else Floe mode.
     pub index_url: Option<String>,
-    /// The live set (the queue's source) comes from Floe in both modes.
+    /// The live set comes from Floe in both modes.
     pub floe_url: String,
     pub validators: Vec<cardano_sdk::Hash<28>>,
 }
 
-/// One message from a [`Syncer`] to the `Ctx` it serves
-/// (`Ctx::sync_merge`), as CBOR.
+/// From a [`Syncer`] to `Ctx::sync_merge`, as CBOR.
 #[derive(Debug, Clone, minicbor::Encode, minicbor::Decode)]
 pub struct Batch {
     #[n(0)]
     pub key: String,
     #[n(1)]
     pub delta: subbit_index_client::Delta,
-    /// Floe's live set, when this batch carries it.
     #[n(2)]
     pub live: Option<Vec<Utxo>>,
 }
@@ -329,16 +295,12 @@ impl Batch {
     }
 }
 
-/// Where a running sync is, for a host to show.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Progress {
-    /// `"index"` (pages from subbit-index), `"history"` (waiting on Floe's
-    /// rows), `"spends"` (resolving end-markers' blocks), `"live"` (Floe's
-    /// live set), `"done"`.
+    /// `"index"`, `"history"` (waiting on Floe's rows), `"spends"` (resolving
+    /// end-markers' blocks), `"live"`, `"done"`.
     pub phase: &'static str,
-    /// Index pages applied so far.
     pub pages: usize,
-    /// Channels in the view now.
     pub channels: usize,
     /// `"spends"`: resolved so far, of `total`.
     pub done: usize,
@@ -348,11 +310,10 @@ pub struct Progress {
     pub txos: usize,
 }
 
-/// Upserts per [`Batch`]: small enough that merging one is a short task.
+/// Small enough that merging one is a short task.
 pub const BATCH_CHANNELS: usize = 200;
 
-/// Floe's live set as one `Batch` (handed to `emit` the moment it is in);
-/// returns its size.
+/// Hands the live set to `emit` as one `Batch`; returns its size.
 async fn fetch_live<B: floe_client::Backend>(
     client: &mut B,
     validators: &std::collections::BTreeSet<cardano_sdk::Hash<28>>,
@@ -372,16 +333,10 @@ async fn fetch_live<B: floe_client::Backend>(
     Ok(n)
 }
 
-/// The lineage sync on its own, for a host that runs it apart from the
-/// `Ctx` it feeds (the web app: in a Web Worker, so neither the fetching nor
-/// the decoding nor the local ingest runs on the page's thread). It owns
-/// only the sync state (the follower, plus the local Floe cache in Floe
-/// mode) and hands the `Ctx` what changed, as [`Batch`]es, as it goes:
-/// each index page as it is applied; in Floe mode the rows before the
-/// spending blocks are resolved, then the resolved blocks a step at a time.
-///
-/// The CLI keeps the in-`Ctx` path (`Ctx::refresh_all`); both run the same
-/// follower, local state and ingest.
+/// The lineage sync apart from the `Ctx` it feeds (the web app runs it in a
+/// Web Worker). Owns only the sync state and hands the `Ctx` changes as
+/// [`Batch`]es as it goes. The CLI uses `Ctx::refresh_all`; same follower,
+/// local state and ingest.
 pub struct Syncer {
     config: SyncConfig,
     follower: Follower,
@@ -401,8 +356,7 @@ impl Syncer {
         &self.config
     }
 
-    /// Takes a new config; the synced state is dropped when its key
-    /// changes. Returns whether the state was kept.
+    /// The synced state is dropped when the key changes; returns whether kept.
     pub fn configure(&mut self, config: SyncConfig) -> bool {
         let keep = config.key == self.config.key;
         if !keep {
@@ -417,7 +371,6 @@ impl Syncer {
         self.config.index_url.is_some()
     }
 
-    /// The state to keep across reloads (empty before anything synced).
     pub fn export(&self) -> Vec<u8> {
         export_state(
             self.index_mode(),
@@ -427,8 +380,7 @@ impl Syncer {
         )
     }
 
-    /// Resumes from `export` bytes; `false` (state untouched) when they are
-    /// for another setup or do not decode.
+    /// `false` (state untouched) for another setup or bytes that don't decode.
     pub fn import(&mut self, bytes: &[u8]) -> bool {
         let Some((follower, state)) = import_state(bytes, self.index_mode(), &self.config.key)
         else {
@@ -446,8 +398,7 @@ impl Syncer {
         self.follower.ledger_tip().is_some()
     }
 
-    /// The whole view, for a `Ctx` that holds none yet (a reload, a
-    /// replaced store), in batches of [`BATCH_CHANNELS`].
+    /// The whole view, for a `Ctx` holding none yet (reload, replaced store).
     pub fn full(&self) -> Vec<Batch> {
         if !self.has_view() {
             return Vec::new();
@@ -476,12 +427,10 @@ impl Syncer {
         }
     }
 
-    /// One sync: the lineage and (with `live`) Floe's live set, side by
-    /// side on a forked client when `fork` is given (else the live set
-    /// after). `emit` gets every batch the moment it is ready, with where
-    /// the lineage sync is (`None` for the live set's batch). Returns the
-    /// live txo count, or the first failure; whatever was emitted before it
-    /// stands (and is what `export` saves).
+    /// Lineage and (with `live`) Floe's live set, concurrently on a forked
+    /// client if `fork` is given. `emit` gets each batch when ready (lineage
+    /// progress `None` for the live set's). Whatever was emitted before a
+    /// failure stands and is what `export` saves.
     pub async fn run<B: floe_client::Backend>(
         &mut self,
         floe: &mut B,
@@ -581,11 +530,9 @@ impl Syncer {
                 let mut failed = None;
                 let ticked =
                     subbit_index::ingest::tick_in_steps(floe, &spec(), &state, fork, |step| {
-                        // A resolved spend can move an end-marker back in
-                        // time, which the follower's cursor protocol cannot
-                        // express (it only rewinds on a rollback), so the
-                        // view is re-read whole and diffed. In-process and
-                        // off the page's thread, so cheap enough.
+                        // A resolved spend can move an end-marker back in time,
+                        // which the follower's cursor protocol can't express
+                        // (it only rewinds on rollback): re-read whole and diff.
                         let mut fresh = Follower::new();
                         if let Err(e) = local_sync(&state.read().expect("state lock"), &mut fresh) {
                             failed.get_or_insert(e);
@@ -655,8 +602,6 @@ mod tests {
         }
     }
 
-    /// A well-formed channel output at the real validator, created at
-    /// `height`, spent by `spent_by` (no continuation) or not.
     fn channel(tag: u8, height: u64, spent_by: Option<[u8; 32]>) -> floe_dto_http::query::Utxo {
         let constants = Constants::new(
             Tag::from(vec![tag]),
@@ -694,15 +639,12 @@ mod tests {
         }
     }
 
-    /// A scripted Floe: a set of rows, the block each spending tx landed
-    /// in, and a record of every call. Clones share it, as clones of a
-    /// real client share a server.
+    /// A scripted Floe. Clones share it, as clones of a real client share a server.
     #[derive(Default)]
     struct World {
         rows: Vec<floe_dto_http::query::Utxo>,
         spend_blocks: BTreeMap<[u8; 32], u64>,
         tip: u64,
-        /// `since_slot` of each `search_utxos`.
         searches: Vec<Option<u64>>,
         read_txs: Vec<[u8; 32]>,
         in_flight: usize,
@@ -721,8 +663,7 @@ mod tests {
         ) -> floe_client::Result<SearchUtxosResponse, floe_client::search_utxos::Error> {
             let mut w = self.0.borrow_mut();
             w.searches.push(req.since_slot);
-            // Floe: every unspent row, plus rows spent after `since_slot`
-            // (`None` = the live set only).
+            // Every unspent row, plus rows spent after `since_slot` (`None`: live set only).
             let items = w
                 .rows
                 .iter()
@@ -819,8 +760,7 @@ mod tests {
 
     const SPENT: [u8; 32] = [0xEE; 32];
 
-    /// Ten channels spent without a continuation (10 end-markers to
-    /// resolve), one live channel; tip 200.
+    /// Ten end-markers to resolve, one live channel; tip 200.
     fn world() -> Fake {
         let fake = Fake::default();
         fake.with(|w| {
@@ -840,8 +780,7 @@ mod tests {
         let mut fake = world();
         let mut ctx = Ctx::default();
 
-        // First refresh: the whole history, and one ReadTx per end-marker,
-        // up to SPEND_CONCURRENCY at once.
+        // First refresh: whole history, one ReadTx per end-marker.
         let n = ctx
             .refresh_lineage(&mut fake, Some(Clone::clone))
             .await
@@ -857,8 +796,7 @@ mod tests {
         );
         assert_eq!(ctx.lineage(3, None).unwrap().channels.len(), 11);
 
-        // A new channel, and one more spent: the second refresh asks Floe
-        // from a checkpoint (not genesis) and resolves just the new spend.
+        // Second refresh: from a checkpoint, resolving just the new spend.
         fake.with(|w| {
             w.tip = 215;
             w.rows.push(channel(2, 210, Some(SPENT)));
@@ -878,8 +816,7 @@ mod tests {
         assert_eq!(read_txs, vec![SPENT]);
         assert_eq!(ctx.lineage(3, None).unwrap().tip_height, 215);
 
-        // Nothing new, but the checkpoint still sits before that spend (it is
-        // within the reorg margin, so Floe resends it and it is re-resolved).
+        // Checkpoint still within the reorg margin: Floe resends that spend.
         ctx.refresh_lineage(&mut fake, Some(Clone::clone))
             .await
             .unwrap();
@@ -887,9 +824,8 @@ mod tests {
         assert_eq!(searches.len(), 1);
         assert_eq!(read_txs, vec![SPENT]);
 
-        // Once the chain has moved on past the margin (the checkpoint is taken
-        // from the tip the state last saw, so one refresh later), nothing is
-        // re-read.
+        // Once the tip passes the margin (checkpoint is from the last-seen tip,
+        // so one refresh later), nothing is re-read.
         fake.with(|w| w.tip = 240);
         ctx.refresh_lineage(&mut fake, Some(Clone::clone))
             .await
@@ -914,10 +850,8 @@ mod tests {
         let bytes = ctx.sync_state_export();
         assert!(!bytes.is_empty());
 
-        // A reload: a fresh Ctx, the same setup.
         let mut fresh = Ctx::default();
         assert!(fresh.sync_state_import(&bytes));
-        // The view is there before any network.
         assert_eq!(fresh.lineage(3, None).unwrap().channels.len(), 11);
         fake.with(|w| {
             w.tip = 215;
@@ -945,7 +879,6 @@ mod tests {
             .unwrap();
         let bytes = ctx.sync_state_export();
 
-        // Another Floe URL.
         let mut other = Ctx::default();
         other
             .config_set_floe("http://elsewhere".into(), "preprod".into())
@@ -953,7 +886,6 @@ mod tests {
         assert!(!other.sync_state_import(&bytes));
         assert!(matches!(other.lineage(3, None), Err(Error::NotFetched)));
 
-        // Another network.
         let mut other = Ctx::default();
         let net = if other.config().network == "mainnet" {
             "preprod"
@@ -964,13 +896,11 @@ mod tests {
         other.config_set_floe(url, net.into()).unwrap();
         assert!(!other.sync_state_import(&bytes));
 
-        // Another source: Floe state offered to an index-mode Ctx.
         let mut other = Ctx::default();
         other.config_set_index("http://index".into());
         assert!(!other.sync_state_import(&bytes));
         assert!(matches!(other.lineage(3, None), Err(Error::NotFetched)));
 
-        // Garbage, and a truncated export.
         let mut other = Ctx::default();
         assert!(!other.sync_state_import(&[]));
         assert!(!other.sync_state_import(b"not cbor at all"));
@@ -982,10 +912,8 @@ mod tests {
     async fn index_mode_state_round_trips_and_keys_on_the_url() {
         let mut ctx = Ctx::default();
         ctx.config_set_index("http://index-a".into());
-        // Nothing synced yet: nothing to export.
         assert!(ctx.sync_state_export().is_empty());
 
-        // Fake a synced follower the way a response would.
         let mut job = ctx.refresh_begin(false).unwrap();
         if let super::LineageJob::Index { follower, .. } = &mut job.lineage {
             follower.apply(subbit_index_dto_http::SearchChannelsResponse {
@@ -1028,7 +956,6 @@ mod tests {
         assert!(matches!(ctx.refresh_begin(false), Err(Error::RefreshBusy)));
         ctx.config_set_index("http://index".into());
         assert!(matches!(ctx.refresh_finish(job), Err(Error::RefreshStale)));
-        // Finished (dropped), so another may start.
         assert!(ctx.refresh_begin(false).is_ok());
     }
 
@@ -1036,9 +963,8 @@ mod tests {
         serde_json::to_string(&ctx.lineage(3, None).unwrap().rows()).unwrap()
     }
 
-    /// Floe mode through a `Syncer`: the rows reach the `Ctx` before any
-    /// spend is resolved, the spends follow, and the merged view ends equal
-    /// to the in-`Ctx` refresh's.
+    /// Rows reach the `Ctx` before any spend is resolved; the merged view ends
+    /// equal to the in-`Ctx` refresh's.
     #[tokio::test]
     async fn a_syncer_feeds_a_ctx_rows_first_then_spends() {
         let mut fake = world();
@@ -1067,7 +993,6 @@ mod tests {
                 ("done", 0, 0)
             ]
         );
-        // After the rows step alone, every channel is there.
         for b in &steps[1].3 {
             assert!(ctx.sync_merge(b).unwrap());
         }
@@ -1083,8 +1008,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows(&ctx), rows(&reference));
 
-        // A reload: the worker resumes from its export and hands a fresh
-        // `Ctx` the whole view; the next run is a delta.
+        // Reload: the worker resumes from its export; the next run is a delta.
         let bytes = syncer.export();
         let mut resumed = crate::Syncer::new(ctx.sync_config());
         assert!(resumed.import(&bytes));
@@ -1113,10 +1037,9 @@ mod tests {
         assert!(!resumed.has_view());
     }
 
-    /// A rebuild whose spend resolution fails part-way keeps what it
-    /// resolved, and a later delta tick (whose rows no longer include the
-    /// old spent ones) still resolves the rest, also across a snapshot and
-    /// restore, ending where a one-shot `tick` does.
+    /// A rebuild whose spend resolution fails part-way keeps what it resolved;
+    /// a later delta tick still resolves the rest, across a snapshot/restore,
+    /// ending where a one-shot `tick` does.
     #[tokio::test]
     async fn an_interrupted_resolution_is_finished_by_a_later_delta() {
         use super::{LOCAL_STATE, LocalIndex, spec, tick};

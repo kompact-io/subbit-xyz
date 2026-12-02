@@ -1,21 +1,6 @@
-//! Joins an observed txo's `Constants` against whatever
-//! `Providers`'s `by_provider` lookup found, and reports *divergence* --
-//! not just a boolean match/no-match. Deliberately its own module, not a
-//! method on `Providers` or `Constants`: `Providers` is a pure store
-//! (label/base_url/terms/fetched_at CRUD + the by-provider query), and
-//! should stay that way; this is where declared data (`Terms`) and
-//! observed data (`Constants`, from `subbit-l1-dto`, not `subbit-tx` --
-//! same "depend on the pure DTO, not the tx-building crate" boundary
-//! this crate's own `floe.rs` uses) get compared.
-//!
-//! Mirrors `subbit-index`'s `naive.rs` precedent: a declared-config type
-//! (`naive::Config`) and an observed type are kept separate and joined
-//! only through an explicit matcher function (`is_backing`), rather than
-//! merged into one struct. The difference here: `is_backing` is a
-//! boolean filter (mismatches are dropped); this reports *which* fields
-//! diverge, since a UI needs to say "matches ACME's key, but the
-//! close_period on this txo doesn't meet their terms" rather than
-//! just excluding it silently.
+//! Compares an observed txo's `Constants` with the `Terms` of matching
+//! providers and reports which fields diverge, not just match/no-match, so a
+//! UI can say why (unlike the gate's boolean `ProviderFilter::matches`).
 
 use subbit_l1_dto::Constants;
 
@@ -23,13 +8,9 @@ use crate::ProviderEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Divergence {
-    /// The txo's `asset` doesn't match `Terms.asset` at all --
-    /// exact equality, there's no "close enough" for an asset class.
     Asset,
-    /// The txo's `close_period` is shorter than `Terms.close_period`
-    /// requires. A *longer* close_period than required is fine (mirrors
-    /// `subbit_index::naive::is_backing`'s own `>=` check, not `==`) --
-    /// only "too short" is a problem.
+    /// Shorter than `Terms.close_period`; longer is fine (as the gate's
+    /// `ProviderFilter::matches`, `>=`).
     ClosePeriodTooShort,
 }
 
@@ -37,16 +18,11 @@ pub enum Divergence {
 pub struct Match<'a> {
     pub label: &'a str,
     pub entry: &'a ProviderEntry,
-    /// Empty iff this entry's `Terms` fully agrees with the txo's
-    /// own constants (or the entry has no cached `Terms` yet to compare
-    /// against, in which case nothing can be said to diverge).
+    /// Empty if the entry's `Terms` agree, or it has no cached `Terms`.
     pub divergences: Vec<Divergence>,
 }
 
-/// `matches` is expected to be `Providers::by_provider`'s own output
-/// (every entry whose `Terms.provider` equals `constants.provider()`) --
-/// this function doesn't re-check the provider key itself, only the
-/// remaining fields, on whatever's handed to it.
+/// `matches` is `Providers::by_provider`'s output; the provider key is not re-checked.
 pub fn reconcile<'a>(
     constants: &Constants,
     matches: Vec<(&'a String, &'a ProviderEntry)>,

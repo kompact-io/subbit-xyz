@@ -1,11 +1,6 @@
-//! Stage -> build -> sign -> submit -> final, as one call: the console's side of the submit
-//! lifecycle (`docs/design/submit-lifecycle.md`).
-//!
-//! The `Ctx` holds a [`subbit_tx::lifecycle::Lifecycle`] (the queue and every tx built from
-//! it). [`submit`] lends it to [`subbit_wallet::drive`], the one loop around it, until nothing
-//! is left to send or follow. Every decision (what is built, when it is sent again, whether it
-//! died, whether it is final) is the lifecycle's; this module only supplies what is the
-//! console's own: the signing keys in its `Keyring`, the validity window, and what to log.
+//! Stage -> build -> sign -> submit -> final in one call. Every decision is the
+//! `Lifecycle`'s; this supplies the console's keys, validity window and logging.
+//! See docs/design/submit-lifecycle.md.
 
 use cardano_sdk::{Hash, Transaction, transaction::state::ReadyForSigning};
 use subbit_tx::lifecycle::Event;
@@ -14,8 +9,7 @@ use subbit_wallet::{Clock, Note, Until, Wallet};
 
 use crate::{Ctx, Error, Landing};
 
-/// `BuildError::Empty` means "nothing eligible to pick," which includes everything staged
-/// being not yet legal now: indistinguishable, to a caller, from an empty queue.
+/// `Empty` includes "everything staged is not yet legal": to a caller, an empty queue.
 fn queue_error(e: BuildError) -> Error {
     match e {
         BuildError::Empty => Error::NothingStaged,
@@ -30,8 +24,7 @@ fn drive_error(e: subbit_wallet::drive::Error) -> Error {
     }
 }
 
-/// The whole consumer submit flow: fresh Floe snapshot, reference script,
-/// then `submit`. A UI needs only this one call.
+/// Fresh Floe snapshot, reference script, then `submit`.
 pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
     wallet: &mut W,
     backend: &mut B,
@@ -40,9 +33,8 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
 ) -> Result<Hash<32>, Error> {
     ctx.refresh(backend).await?;
     if let Err(not_found) = ctx.resolve_reference() {
-        // A reference script the wallet hosts for itself (`upload_reference_script`'s
-        // default) sits at the wallet's own address, which the search over the
-        // validator's address never sees. Look where `teardown` looks: its own utxos.
+        // A self-hosted reference script sits at the wallet's address, which
+        // the validator search never sees.
         let utxos = wallet
             .utxos(None)
             .await
@@ -53,13 +45,13 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
     submit(wallet, backend, clock, ctx).await
 }
 
-/// Sends everything staged, as many txs as it takes, and follows each until it is final,
-/// dead or refused. Returns the last tx that went final.
+/// Sends everything staged, as many txs as it takes, and follows each until
+/// final, dead or refused. Returns the last tx that went final.
 ///
-/// `Error::NothingStaged` when nothing was staged, or nothing went final (what is staged
-/// waits on a later view: a want whose channel moved, say). A node's refusal of a tx is
-/// `Error::Wallet`; it does not stop the other txs being followed.
-#[tracing::instrument(skip_all, ret(Debug), err(Debug))]
+/// `Error::NothingStaged` if nothing was staged or nothing went final (a want
+/// whose channel moved waits on a later view). A node refusal is
+/// `Error::Wallet` and doesn't stop the other txs being followed.
+#[tracing::instrument(skip_all, ret(Display), err(Debug))]
 pub async fn submit<W: Wallet, B: floe_client::Backend>(
     wallet: &mut W,
     backend: &mut B,
@@ -81,7 +73,7 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     let mut refused: Option<String> = None;
     let mut landed = Vec::new();
 
-    // Lent to the driver (`sign` reads the `Ctx`'s keys) and put back whatever it returns.
+    // Lent to the driver (`sign` reads `ctx`'s keys); put back whatever it returns.
     let mut lifecycle = std::mem::take(ctx.lifecycle_mut());
     let result = subbit_wallet::drive(
         &mut lifecycle,
@@ -104,8 +96,7 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     last_final.ok_or(Error::NothingStaged)
 }
 
-/// Signs for every required signatory the `Keyring` holds a key for. The wallet's own
-/// witness is added by the driver.
+/// Every required signatory the `Keyring` holds a key for; the driver adds the wallet's own.
 fn sign(ctx: &Ctx, tx: &mut Transaction<ReadyForSigning>) {
     for vkh in tx.specified_signatories().collect::<Vec<_>>() {
         if let Some(key) = ctx
@@ -146,23 +137,21 @@ fn log(
             }
             match &event {
                 Event::Accepted { .. } | Event::Final { .. } | Event::InBlock { .. } => {
-                    tracing::info!(?event, "tx");
+                    tracing::info!(event = %event.log(), "tx");
                 }
                 Event::Dead { .. }
                 | Event::Scrapped { .. }
                 | Event::Orphaned { .. }
                 | Event::Abandoned { .. }
-                | Event::Refused { .. } => tracing::warn!(?event, "tx"),
-                _ => tracing::debug!(?event, "tx"),
+                | Event::Refused { .. } => tracing::warn!(event = %event.log(), "tx"),
+                _ => tracing::debug!(event = %event.log(), "tx"),
             }
         }
     }
 }
 
-/// `submit` end to end against a fake node: real txs built from real channels, a scripted
-/// wallet that answers each submit and lands what it accepts on a `testing::Ledger`, which is
-/// also the chain the driver observes. No network, and a manual clock, so every wait is
-/// instant.
+/// Against a fake node: real txs, a scripted wallet landing what it accepts on a
+/// `testing::Ledger` the driver also observes, and a manual clock.
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -198,35 +187,26 @@ mod tests {
     const DUPLICATE: &str = "rejected by amaru: Transaction is a duplicate";
     const FULL: &str = "rejected by amaru: Mempool is full";
 
-    /// What the fake node has seen and will say.
     #[derive(Default)]
     struct Node {
         fuel: BTreeMap<Input, Output>,
-        /// Answers for successive submits of a tx the node has not seen; accepted once
-        /// exhausted.
+        /// Answers for successive submits of an unseen tx; accepted once exhausted.
         answers: VecDeque<Result<(), String>>,
-        /// Txs the node took, in order.
         accepted: Vec<Hash<32>>,
-        /// Inputs another tx spends first (a claim `Sub`, say): the next tx of ours that
-        /// spends one is taken but never lands, and the ledger shows it dead.
+        /// Inputs another tx spends first: our next tx spending one is taken but
+        /// never lands, and the ledger shows it dead.
         stolen: Vec<Input>,
-        /// Accepted txs not yet on the ledger: how many more submits (rechecks) before each
-        /// lands.
+        /// Accepted but not yet landed: remaining rechecks before each lands.
         waiting: BTreeMap<Hash<32>, (usize, Vec<Input>, Vec<Output>)>,
-        /// How many rechecks an accepted tx waits before it lands.
         land_after: usize,
-        /// Every tx the node has taken, whatever became of it.
         known: BTreeSet<Hash<32>>,
         /// Calls to `utxos`: a loop that never ends fails here, not by hanging.
         polls: usize,
     }
 
-    /// The tx that spends a `Node::stolen` input first.
     const THIEF: [u8; 32] = [7u8; 32];
 
-    /// A wallet over the fake node. An accepted tx lands on the ledger (after
-    /// `Node::land_after` rechecks): its inputs are spent, its outputs exist, and the
-    /// wallet's own outputs are fuel again.
+    /// An accepted tx lands on the ledger after `Node::land_after` rechecks.
     struct FakeWallet {
         node: Rc<RefCell<Node>>,
         ledger: Ledger,
@@ -260,7 +240,7 @@ mod tests {
             &mut self,
             _: Option<Value<u64>>,
         ) -> Result<Option<BTreeMap<Input, Output>>, NodeError> {
-            // Time passes: a block per look.
+            // A block per look.
             self.ledger.block();
             let mut node = self.node.borrow_mut();
             node.polls += 1;
@@ -280,7 +260,6 @@ mod tests {
             let id = tx.id();
             let mut node = self.node.borrow_mut();
             if node.known.contains(&id) {
-                // A recheck.
                 let due = match node.waiting.get_mut(&id) {
                     Some((left, ..)) => {
                         *left = left.saturating_sub(1);
@@ -337,8 +316,7 @@ mod tests {
         Address::new(network_id(), Credential::from_key(vkh(key))).into()
     }
 
-    /// The `i`th test channel: its own tag, the wallet as consumer (so the wallet's one
-    /// witness covers every `Add`), at a distinct input.
+    /// The wallet is consumer, so its one witness covers every `Add`.
     fn channel(i: u16) -> (Input, Channel) {
         let consumer = Hash28::from(<[u8; 28]>::from(vkh(&key())));
         let constants = Constants::new(
@@ -376,7 +354,7 @@ mod tests {
     }
 
     impl Fixture {
-        /// One `submit`, which must end (a hang fails the test).
+        /// Must end: a hang fails the test.
         async fn submit(&mut self) -> Result<Hash<32>, Error> {
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -399,7 +377,6 @@ mod tests {
             self.node.borrow_mut().answers.extend(answers);
         }
 
-        /// Nothing staged, nothing in flight.
         fn assert_done(&self) {
             assert!(!self.ctx.queue_has_staged(), "nothing left staged");
             assert!(!self.ctx.queue_in_flight(), "nothing left in flight");
@@ -407,7 +384,6 @@ mod tests {
         }
     }
 
-    /// `channels` channels, each with an `Add` staged, and plenty of fuel.
     fn fixture(channels: u16, build_config: BuildConfig) -> Fixture {
         let mut queue = Queue::new(
             NetworkParameters::for_network("preprod").unwrap(),
@@ -460,15 +436,13 @@ mod tests {
         }
     }
 
-    /// Wants-only work bigger than one tx all goes out in one `submit` when the node takes
-    /// everything.
+    /// Wants bigger than one tx all go out in one `submit`.
     #[tokio::test]
     async fn a_node_that_takes_everything_gets_everything() {
         let mut f = fixture(100, BuildConfig::default());
         f.submit().await.expect("submit");
         assert!(f.accepted() > 1, "100 Adds need more than one tx");
         f.assert_done();
-        // Every tx that went in is reported landed, once, for a host that records it.
         let landed = f.ctx.take_landed();
         let ids: BTreeSet<_> = landed
             .iter()
@@ -482,8 +456,7 @@ mod tests {
         assert!(f.ctx.take_landed().is_empty(), "taken");
     }
 
-    /// A full mempool holds the tx back: the same tx goes in once there is room, and then
-    /// everything lands, all in one call.
+    /// A full mempool holds the tx back until there is room; all lands in one call.
     #[tokio::test]
     async fn a_full_mempool_holds_the_rest_back_until_there_is_room() {
         let mut f = fixture(100, BuildConfig::default());
@@ -493,10 +466,9 @@ mod tests {
         f.assert_done();
     }
 
-    /// Another tx spends a channel under a want staged by keytag (a claim `Sub` landing
-    /// first). Our tx dies, but the want is about the channel, not that utxo: it is held,
-    /// still pending, and `submit` returns rather than spinning on something it can't pick
-    /// yet. Once a refresh shows the channel's next utxo, the want is built against it.
+    /// Another tx spends a channel under a keytag-staged want (a claim `Sub`).
+    /// Ours dies; the want is held, `submit` returns rather than spinning, and
+    /// once a refresh shows the channel's next utxo the want is built against it.
     #[tokio::test]
     async fn a_want_whose_channel_moved_waits_for_its_next_utxo() {
         let mut f = fixture(1, BuildConfig::default());
@@ -510,7 +482,6 @@ mod tests {
         assert!(f.ctx.queue_pending_keytags().contains(&chan.keytag()));
         assert!(!f.ctx.queue_in_flight());
 
-        // The refresh: the channel lives on at the thief's output.
         let moved = Input::new(Hash::<32>::from(THIEF), 0);
         f.ctx
             .test_edit(|q| q.replace_utxos([(moved, output_for(&chan))].into_iter().collect()))
@@ -520,9 +491,8 @@ mod tests {
         f.assert_done();
     }
 
-    /// The endurance failure (27 Nov): the node measured the signed tx over its ceiling, in
-    /// amaru's own words. The work is picked again smaller and all of it lands in the same
-    /// call.
+    /// The node measures the signed tx over its ceiling: work is re-picked smaller
+    /// and all of it lands in the same call.
     #[tokio::test]
     async fn an_oversize_tx_is_picked_again_smaller() {
         let mut f = fixture(100, BuildConfig::default());
@@ -535,8 +505,7 @@ mod tests {
         f.assert_done();
     }
 
-    /// The endurance failure (27 Nov): a tx the node took did not land for many rechecks. It
-    /// is followed all the same: it lands, nothing is left in flight, no step is lost.
+    /// A tx the node took doesn't land for many rechecks: still followed to landing.
     #[tokio::test]
     async fn a_slow_tx_is_still_followed_and_lands() {
         let mut f = fixture(3, BuildConfig::default());

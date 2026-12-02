@@ -13,10 +13,8 @@ use floe_dto_http::query::{
 };
 use floe_dto_http::submit::SubmitTxResponse;
 
-/// Answers `ReadUtxos` from a shared record of spends: a recorded input is
-/// spent by the recorded tx, any other is live. Clones share the record, so a
-/// test (or a fake wallet) records spends through one clone while a `Mule`
-/// reads through another.
+/// Answers `ReadUtxos` from a shared record of spends; unrecorded inputs are
+/// live. Clones share the record.
 #[derive(Clone, Default)]
 pub struct Spent(Arc<Mutex<BTreeMap<Input, Hash<32>>>>);
 
@@ -96,10 +94,8 @@ impl Backend for Spent {
     }
 }
 
-/// A tiny chain for code that drives a `subbit_tx::lifecycle::Lifecycle`: utxos with the
-/// height they were created at, who spent them, and a tip. `ReadUtxos` answers only for utxos
-/// it holds (anything else is absent, as Floe would have it), with the tip. Clones share the
-/// chain, so a fake wallet lands txs through one clone while the driver reads another.
+/// A tiny chain for driving a `subbit_tx::lifecycle::Lifecycle`. Unknown utxos are
+/// absent, as with Floe. Clones share the chain.
 #[derive(Clone, Default)]
 pub struct Ledger(Arc<Mutex<LedgerState>>);
 
@@ -114,7 +110,6 @@ impl Ledger {
         self.0.lock().unwrap().tip
     }
 
-    /// A new empty block.
     pub fn block(&self) {
         self.0.lock().unwrap().tip += 1;
     }
@@ -128,7 +123,6 @@ impl Ledger {
         }
     }
 
-    /// A tx with `outputs` outputs, spending `inputs`, in a new block.
     pub fn land(&self, id: Hash<32>, inputs: impl IntoIterator<Item = Input>, outputs: u64) {
         let mut s = self.0.lock().unwrap();
         s.tip += 1;
@@ -143,7 +137,6 @@ impl Ledger {
         }
     }
 
-    /// Whether `input` exists and is unspent.
     pub fn is_live(&self, input: &Input) -> bool {
         matches!(self.0.lock().unwrap().utxos.get(input), Some((_, None)))
     }

@@ -14,12 +14,10 @@ use subbit_l2_dto::{
 };
 
 use crate::{
-    Backing, Channel, ChannelSummary, Config, Db, Keytag, Metrics,
+    Channel, ChannelSummary, Config, Db, Keytag, Metrics,
     catalog::{self, ResourceInfo},
     channel,
-    channel_ops::{
-        IouSpend, apply_backing, apply_index_decision, apply_iou_and_spend, apply_refund,
-    },
+    channel_ops::{IouSpend, apply_index_decision, apply_iou_and_spend, apply_refund},
     crypto::mac,
     db,
     dialect::{Dialect, Quote},
@@ -43,8 +41,8 @@ impl From<channel::Error> for Error {
     }
 }
 
-/// The one place a backend failure becomes the wire's opaque `Other`,
-/// so the one place its text is logged.
+/// The one place a backend failure becomes opaque `Other`, so the one
+/// place its text is logged.
 impl From<db::Error> for Error {
     fn from(value: db::Error) -> Self {
         match value {
@@ -58,17 +56,14 @@ impl From<db::Error> for Error {
     }
 }
 
-/// How one spend/refund ended. Drives the span fields, the metrics
-/// slot (`metrics::Kind`), and the response, from one classification.
+/// One classification driving span fields, `metrics::Kind` and response.
 pub(crate) enum Outcome {
     Ok(Wire),
-    /// No configured dialect recognised the headers.
     Challenge(Wire),
-    /// A dialect recognised its header but could not parse it.
     Decode(Wire),
-    /// Business-logic refusal: the client's fault.
+    /// The client's fault.
     Rejected(Error, Wire),
-    /// `Error::Other`: a backend failure, our fault.
+    /// `Error::Other`: our fault.
     Failed(Wire),
 }
 
@@ -111,35 +106,20 @@ pub enum FromConfigError {
 }
 
 pub struct Ctx {
-    /// Db connector
     db: Arc<Db>,
-    /// Mac secret
     mac: Arc<mac::Mac>,
-    /// Cost + resource info, by path
     catalog: Arc<catalog::Catalog>,
-    /// Provider Terms
     terms: Arc<Terms>,
-    /// Mutual service: validate, complete, and submit mutual txs
     mutual: Arc<dyn MutualService>,
-    /// Configured wire dialects, priority order: the first one that
-    /// recognizes a request's headers handles it, and the first one
-    /// overall speaks for the fallback "payment required" when none
-    /// do. See `Self::handle_spend`/`Self::handle_refund`.
+    /// Priority order (see `Dialect`).
     dialects: Vec<Arc<dyn Dialect>>,
-    /// This provider's own public URL, if configured. See
-    /// `Self::resource_url`.
     public_base_url: Option<String>,
-    /// See `Config::finality_depth`'s own doc.
     finality_depth: u64,
     metrics: Arc<Metrics>,
-    /// `Some` when this gate is fed by the index pull loop
-    /// (`Config::index`): spends and refunds are then refused unless
-    /// the index was applied within this long and nothing halted it.
-    /// `None`: no index source, nothing to wait for (the naive
-    /// `/v1/a/backings` push route).
+    /// `Some` iff fed by the index pull loop: requests are refused unless
+    /// the index was applied within this long and is not halted.
     index_max_staleness: Option<Duration>,
-    /// Set by the pull loop when the index cannot be trusted right now
-    /// (its `retained_depth` is below `finality_depth`).
+    /// Set by the pull loop when `retained_depth < finality_depth`.
     index_halted: AtomicBool,
 }
 
@@ -149,16 +129,13 @@ impl Ctx {
         let db = Arc::new(Db::open(config.db)?);
         let catalog = Arc::new(catalog::Catalog::new(config.terms.catalog.clone())?);
         let terms = Arc::new(config.terms);
-        // No `MutualService` implementation exists yet, see
-        // `mutual::Unsupported`'s own doc comment.
         let mutual: Arc<dyn MutualService> = Arc::new(mutual::Unsupported);
         let dialects = Self::configured_dialects(config.dialects);
         let index_source = config.index.is_some();
         let max_staleness = config.health.max_index_staleness;
 
-        // `config.limiter` isn't consumed yet: no `Limiter` is built
-        // here, and `default_channel` below never seeds a channel's
-        // `Bucket` from it, so rate limiting is defined but inert.
+        // `config.limiter` isn't consumed yet: no `Limiter` is built and
+        // `default_channel` never seeds a `Bucket`, so rate limiting is inert.
 
         let ctx = Self::new(
             db,
@@ -177,10 +154,8 @@ impl Ctx {
         })
     }
 
-    /// x402 first (it wins when both headers are present, and it's
-    /// the one with a real discovery/challenge shape to fall back to),
-    /// then vanilla; either or both may be disabled at build time (the
-    /// Cargo feature) or run time (`config.dialects`).
+    /// x402 first: it wins when both headers are present, and has a real
+    /// challenge shape to fall back to.
     fn configured_dialects(dialects: crate::config::Dialects) -> Vec<Arc<dyn Dialect>> {
         let mut out: Vec<Arc<dyn Dialect>> = Vec::new();
         #[cfg(feature = "x402")]
@@ -202,8 +177,6 @@ impl Ctx {
         &self.metrics
     }
 
-    /// `GET /metrics` body. See `Metrics::render` for what is cheap and
-    /// what scans.
     pub fn render_metrics(&self, channel_scan_interval: Duration) -> String {
         let dialects: Vec<&str> = self.dialects.iter().map(|d| d.name()).collect();
         self.metrics
@@ -220,10 +193,7 @@ impl Ctx {
             .check("index applied", max_index_staleness)
     }
 
-    // A plain field-for-field constructor (`from_config` is the real
-    // entry point; this exists for tests/benches that need to swap in
-    // a custom catalog/terms/dialects) -- no behavior to split out of,
-    // so a builder would just move the same list of fields elsewhere.
+    // For tests/benches; `from_config` is the real entry point.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<Db>,
@@ -250,22 +220,16 @@ impl Ctx {
         }
     }
 
-    /// Mark this gate as fed by an index source: from now on it only
-    /// serves while `Self::serving` holds.
     pub fn with_index_source(mut self, max_staleness: Duration) -> Self {
         self.index_max_staleness = Some(max_staleness);
         self
     }
 
-    /// The pull loop's verdict on whether the index can be trusted
-    /// (`true` = halt serving).
     pub fn set_index_halted(&self, halted: bool) {
         self.index_halted.store(halted, Ordering::Relaxed);
     }
 
-    /// May this gate serve spends right now? Always, without an index
-    /// source. With one: not while halted, not before the first applied
-    /// sync, not once the last one is older than `max_index_staleness`.
+    /// Always `Ok` without an index source.
     fn serving(&self) -> Result<(), String> {
         let Some(max) = self.index_max_staleness else {
             return Ok(());
@@ -273,17 +237,7 @@ impl Ctx {
         self.ready(max)
     }
 
-    /// The HTTP boundary's one entry point for a spend: select a
-    /// dialect from `headers` (falling back to the first configured
-    /// one's "payment required" when none recognize it), decode its
-    /// payload, resolve `url`'s cost off the catalog, and apply it.
-    /// Everything past header-selection is dialect-agnostic business
-    /// logic; `app.rs` does nothing but call this and translate the
-    /// `Wire` it returns into a real HTTP response.
-    ///
-    /// The span is `debug`: under the default `info` filter it costs
-    /// one atomic load per call. At `debug`, one line per request with
-    /// url, status, outcome and reason.
+    /// Span is `debug`: one atomic load per call under the default filter.
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -319,8 +273,6 @@ impl Ctx {
         }
     }
 
-    /// 503: the index source is not trustworthy right now, so no
-    /// backing can be vouched for.
     fn not_serving(reason: String) -> Outcome {
         tracing::warn!(%reason, "refusing request: index not serving");
         Outcome::Failed(Wire::text(
@@ -329,8 +281,6 @@ impl Ctx {
         ))
     }
 
-    /// Record `outcome` on the current span and the metrics, then hand
-    /// back its wire. Shared tail of `handle_spend`/`handle_refund`.
     fn finish(&self, verb: Verb, url: &str, outcome: Outcome) -> Wire {
         let kind = Kind::of(&outcome);
         self.metrics.request(verb, kind);
@@ -343,17 +293,9 @@ impl Ctx {
         outcome.into_wire()
     }
 
-    /// The HTTP boundary's one entry point for a refund: same dialect
-    /// selection as `Self::handle_spend`, then resolve how much of the
-    /// quote `url` already charged is actually owed back (off the
-    /// catalog again, since a spend's exact cost is never recorded, see
-    /// `Self::refund_amount`'s own doc comment) and give it back.
-    /// Takes the same `headers` `Self::handle_spend` does, not a fixed
-    /// set of pre-extracted fields: whatever a cost model needs to
-    /// settle up (today, `ByEgress`'s `Content-Length` or `ByClaim`'s
-    /// own claim header) is read straight off them, by `Catalog`
-    /// itself (`Catalog::actual_cost`), so a future cost model needing
-    /// yet another header never has to change this signature.
+    /// The amount is re-resolved from the catalog (a spend's cost is never
+    /// recorded) against whatever `headers` the cost model reads
+    /// (`catalog::actual_cost`).
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -401,15 +343,9 @@ impl Ctx {
         }
     }
 
-    /// `current` (the channel's standing right now) is looked up whenever
-    /// `err` still has a real, backed channel behind it to report on --
-    /// `NoChannel` (no channel at all) and `Inactive` (channel closed, not
-    /// backed any more) don't, so there's nothing to look up; `Other` is
-    /// too ambiguous to assume one either. Everything else (`OldIou`,
-    /// `InvalidIou`, `OldAuth`, `InvalidAuth`, `NoIou`, `InsufficientFunds`,
-    /// `RateLimited`, `MutualNotSupported`) does, and the client needs
-    /// exactly this to resync instead of repeating the same now-stale
-    /// amount forever (see `subbit-stamp`'s own `apply_status` callers).
+    /// Attaches current status unless there is no backed channel to report
+    /// (`NoChannel`, `Inactive`) or `Other`. Without it a client repeats a
+    /// stale amount forever (see `subbit-stamp`'s `apply_status`).
     fn dialect_error(
         &self,
         dialect: &Arc<dyn Dialect>,
@@ -433,9 +369,6 @@ impl Ctx {
         }
     }
 
-    /// `url`'s catalog/terms data, bundled once for a `Dialect` to
-    /// read from rather than passed as several loose parameters (see
-    /// `Quote`'s own doc comment).
     fn quote<'a>(&'a self, url: &'a str) -> Quote<'a> {
         Quote {
             resource_url: self.resource_url(url),
@@ -445,10 +378,8 @@ impl Ctx {
         }
     }
 
-    /// `url` the way x402's own `resource` field wants it: prefixed
-    /// with this provider's `public_base_url` into a fully qualified
-    /// URL when one is configured, the bare local path otherwise (not
-    /// spec-compliant, but still the only identifier available).
+    /// x402's `resource`. Without `public_base_url`, the bare path (not
+    /// spec-compliant, but the only identifier available).
     fn resource_url(&self, url: &str) -> String {
         match &self.public_base_url {
             Some(base) => format!("{}{url}", base.trim_end_matches('/')),
@@ -456,30 +387,17 @@ impl Ctx {
         }
     }
 
-    /// The per-resource info a dialect needs beyond cost itself
-    /// (x402's `description`/`mimeType`/`maxTimeoutSeconds`). Panics
-    /// if `url` matches nothing in the catalog at all: every
-    /// provider-configured `Catalog` is expected to register a
-    /// catch-all (`"/{*rest}"`) for blanket coverage (see `Catalog`'s
-    /// own doc comment) -- an unmatched `url` here means either a
-    /// provider config that genuinely forgot one, or a route this
-    /// server serves but never published pricing for, both startup-
-    /// time configuration mistakes rather than a per-request failure
-    /// mode worth a wire-level error of their own.
+    /// Panics if `url` matches nothing: a missing catch-all (`"/{*rest}"`)
+    /// is a provider config mistake, not a per-request failure.
     pub(crate) fn resource_info(&self, url: &str) -> ResourceInfo {
         Self::require_catalog(url, self.catalog.resolve(url).cloned())
     }
 
-    /// Unwraps a catalog lookup for `url`, panicking with a consistent
-    /// message when it misses. See `resource_info`'s own doc comment
-    /// on why an unmatched `url` panics rather than returning some
-    /// fallback.
+    /// See `resource_info` for why a miss panics.
     fn require_catalog<T>(url: &str, found: Option<T>) -> T {
         found.unwrap_or_else(|| panic!("no catalog entry for {url}; register a catch-all route"))
     }
 
-    /// Cooperatively close the channel `keytag` names, using the
-    /// consumer-built `transaction` it sent. See `MutualService`.
     pub(crate) fn close_mutual(
         &self,
         keytag: &Keytag,
@@ -505,12 +423,7 @@ impl Ctx {
         Ok(mac.body.clone())
     }
 
-    /// Single entry point for authenticating a request body: verifies the
-    /// signature (Pop or Mac) and checks the TTL. Returns the authenticated
-    /// body. Shared by both dialects: vanilla's `Auth` and x402's `PopMac`
-    /// payload are the exact same type (`subbit_l2_dto::PopMacTtl`), used
-    /// here directly rather than through either dialect, since this is
-    /// `Ctx`'s core, not an adapter.
+    /// Verifies signature (Pop or Mac) and TTL. Shared by both dialects.
     pub(crate) fn auth_body(&self, auth: &PopMacTtl) -> Result<KeyTagTtl, Error> {
         let body = match auth {
             PopMacTtl::Pop(pop) => self.pop_body(pop),
@@ -522,8 +435,7 @@ impl Ctx {
         Ok(body)
     }
 
-    /// Sign a body into a server-issued Mac, so a Pop-authenticated caller
-    /// can be handed a Mac for cheaper follow-up requests.
+    /// Handed to a Pop-authenticated caller for cheaper follow-ups.
     pub(crate) fn issue_mac(&self, body: &KeyTagTtl) -> MacTtl {
         let sig = (*self.mac.sign(body.tbs().as_ref())).into();
         MacTtl {
@@ -532,18 +444,13 @@ impl Ctx {
         }
     }
 
-    /// What a request against `url` costs. See `resource_info`'s own
-    /// doc comment on why an unmatched `url` panics rather than
-    /// returning some fallback amount.
+    /// Panics on a catalog miss (see `resource_info`).
     pub(crate) fn cost(&self, url: &str) -> u64 {
         Self::require_catalog(url, self.catalog.cost(url))
     }
 
-    /// How much to give back on a refund against `url`.
-    /// `catalog::actual_cost` reads whatever header the resolved
-    /// model needs straight off `headers`; nothing relevant present
-    /// at all means nothing was served, refunding the full quote.
-    /// Never refunds more than the quote.
+    /// No actual cost found means nothing served: refund the full quote.
+    /// Never more than the quote.
     pub(crate) fn refund_amount(&self, url: &str, headers: &HeaderMap) -> u64 {
         let quoted = self.cost(url);
         match catalog::actual_cost(&self.catalog, url, headers) {
@@ -581,9 +488,8 @@ impl Ctx {
             .collect())
     }
 
-    /// Per-channel `{is_active, iou}`, for an external actor (e.g. a
-    /// provider tx service) deciding what to claim on-chain -- it never
-    /// writes `is_active` itself, only reads it.
+    /// For an external actor (e.g. a provider tx service) deciding what to
+    /// claim on-chain; it only reads `is_active`.
     pub fn channel_summaries(&self) -> Result<BTreeMap<Keytag, ChannelSummary>, Error> {
         Ok(self
             .channels()?
@@ -596,19 +502,6 @@ impl Ctx {
         Channel::new(None, None, 0, Default::default(), Default::default(), None)
     }
 
-    pub fn apply_backings(
-        &self,
-        backings: BTreeMap<Keytag, Option<Backing>>,
-    ) -> Result<(), db::Error> {
-        self.db.upsert_batch(
-            self.default_channel(),
-            backings.into_iter().map(|(k, v)| (k, apply_backing(v))),
-        )?;
-        Ok(())
-    }
-
-    /// This provider's own identity as `index_output` filters on it,
-    /// read off `self.terms`.
     pub fn provider_filter(&self) -> index_output::ProviderFilter {
         index_output::ProviderFilter {
             provider: self.terms.provider,
@@ -617,28 +510,14 @@ impl Ctx {
         }
     }
 
-    /// See `Config::finality_depth`.
     pub fn finality_depth(&self) -> u64 {
         self.finality_depth
     }
 
-    /// Decide and store the `Backing`/`safe_to_settle` of each given
-    /// keytag. Each group is *every* index channel of the view sharing
-    /// that keytag (see `index_output::choose_backings` for why there can
-    /// be several); an empty group (all its channels left the view)
-    /// decides `None`/`[]`. The caller filters groups down to this
-    /// provider's own (`Self::provider_filter`) and decides which
-    /// keytags are worth recomputing; the choosing itself is
-    /// `index_output::choose_for_keytag`, this server's own "Downstream"
-    /// responsibility.
-    ///
-    /// Reads each keytag's current cumulative IOU off the db first --
-    /// `choose_for_keytag` needs it to weigh claimable funds. A keytag
-    /// may not have a row here yet (or one with no IOU committed yet),
-    /// which is not an error, just nothing to add.
-    ///
-    /// Beats the index heartbeat on success: reaching here means a sync
-    /// succeeded and its result is applied.
+    /// Decide and store each keytag's `Backing`/`safe_to_settle`. A group is
+    /// *every* view channel sharing the keytag; empty decides `None`/`[]`.
+    /// The caller filters to this provider and picks the keytags; choosing
+    /// is `index_output::choose_for_keytag`. Beats the index heartbeat.
     pub fn apply_decisions(
         &self,
         tip_height: u64,
@@ -658,8 +537,7 @@ impl Ctx {
                 index_output::choose_for_keytag(channels, tip_height, self.finality_depth, owed),
             ));
         }
-        // Diagnostic: log every backing transition. Costs a db read per
-        // decision, so only when someone is listening.
+        // A db read per decision, so only at debug.
         if tracing::enabled!(tracing::Level::DEBUG) {
             for (keytag, decision) in &decisions {
                 let previous = self
@@ -670,7 +548,7 @@ impl Ctx {
                     .and_then(|c| c.backing().cloned());
                 if previous.as_ref() != decision.backing.as_ref() {
                     tracing::debug!(
-                        ?keytag,
+                        %keytag,
                         tip_height,
                         previous_backing = ?previous,
                         new_backing = ?decision.backing,
@@ -697,17 +575,12 @@ impl Ctx {
         })
     }
 
-    /// Read a channel's current status without changing it. Used to
-    /// build a corrective 402 after a `spend` was rejected: the client
-    /// needs to see where it actually stands, not the rejected attempt.
     pub(crate) fn status(&self, keytag: &Keytag) -> Result<ChannelStatus, Error> {
         Self::channel_status(&self.get(keytag)?)
     }
 
-    /// Verify-and-apply `iou` if present, then apply `cost` against the
-    /// channel's spendable balance. Takes a bare `Keytag`: callers that
-    /// need to prove liveness first (an `Auth`) do so before calling
-    /// this; an `Iou`'s own signature is already its authorization.
+    /// Callers authenticate (`Auth`) before this; an `Iou`'s signature is
+    /// its own authorization.
     pub(crate) fn spend(
         &self,
         keytag: &Keytag,
@@ -721,8 +594,6 @@ impl Ctx {
             }
         }
 
-        // One merge: the IOU's runway can't be taken by a concurrent
-        // spend on the same channel before this request is charged.
         let mut report = None;
         let (channel, _) = self
             .db
@@ -737,10 +608,7 @@ impl Ctx {
         Self::channel_status(&channel)
     }
 
-    /// Undo a previous `spend` of up to `cost` off the running spent
-    /// total. Internal accounting only, not a payer-facing refund: used
-    /// when the metered request failed, or cost less than what was
-    /// pre-spent for it.
+    /// Internal accounting, not a payer-facing refund.
     pub(crate) fn refund(&self, keytag: &Keytag, cost: u64) -> Result<ChannelStatus, Error> {
         if cost != 0 {
             self.db
@@ -751,13 +619,7 @@ impl Ctx {
         Self::channel_status(&self.get(keytag)?)
     }
 
-    /// Decode-and-apply one `Request`: the single dispatch both dialects'
-    /// wire adapters feed into directly (vanilla re-exports the crate
-    /// root's `Request` as-is; x402's own `Request` wraps it as its
-    /// `payload` field). `Request` itself carries nothing dialect-
-    /// specific. Returns the resulting status, plus a fresh session
-    /// `Mac` when (and only when) a Pop-authenticated `ByPopMac`
-    /// payload was accepted.
+    /// The `Mac` is `Some` iff a Pop-authenticated `ByPopMac` was accepted.
     pub(crate) fn handle_payload(
         &self,
         payload: &Request,
@@ -788,14 +650,8 @@ impl Ctx {
         }
     }
 
-    /// The channel a `Request` names, read straight off it: no
-    /// verification, just structure. Every `Request` names exactly one
-    /// channel, directly (`ById`) or via `auth`'s own key/tag
-    /// (`ByPopMac`). Used to build a corrective 402 after a rejected
-    /// `spend` (the client needs *current* status, not the rejected
-    /// attempt's) and, for a refund, as the only identity check that
-    /// request gets: a refund never independently verifies its
-    /// caller.
+    /// Unverified. For a refund this is the only identity check: a refund
+    /// never verifies its caller.
     pub(crate) fn keytag_of(payload: &Request) -> Keytag {
         match payload {
             Request::ById { channel_id, .. } => {
@@ -811,14 +667,8 @@ impl Ctx {
         }
     }
 
-    /// Test-only: create `keytag` with `committed` already on it (an
-    /// `Iou` of that amount, no real signature needed, this bypasses
-    /// `spend`'s verification, it's not exercising it). Dialect adapter
-    /// tests use this to get a spendable channel without needing a real
-    /// signed `Iou` just to set the fixture up. The channel gets a backing
-    /// generous enough that no test's later `Iou` ever trips
-    /// `apply_iou`'s own backing check -- that check has its own tests in
-    /// `channel.rs`; here it's just fixture.
+    /// Unsigned `Iou` of `committed` (bypasses verification) and a backing
+    /// large enough never to trip `apply_iou`'s check.
     #[cfg(test)]
     pub(crate) fn seed_channel_for_test(&self, keytag: &Keytag, committed: u64) {
         const TEST_BACKING: u64 = 1_000_000_000_000;
@@ -828,7 +678,7 @@ impl Ctx {
                 self.default_channel(),
                 keytag,
                 move |mut channel: Channel| {
-                    channel.apply_backing(Some(Backing::new(TEST_BACKING, 0)));
+                    channel.apply_backing(Some(crate::Backing::new(TEST_BACKING, 0)));
                     channel.apply_iou(iou)?;
                     Ok(channel)
                 },

@@ -13,7 +13,7 @@ off-chain, Ed25519-signed, cumulative IOU; the provider redeems accumulated IOUs
 schedule, batching many channels into one transaction. Trust is capital-backed: the consumer's
 own deposit, not a third party, backs every IOU.
 
-This binding defines **self-managed mode only**. §9 explains why no facilitator-managed mode is
+This binding defines **self-managed mode only**. §11 explains why no facilitator-managed mode is
 defined here, and it is a structural claim about this validator, not a policy preference.
 
 This document uses Subbit's own vocabulary throughout. §1 is a glossary against x402's own terms
@@ -36,7 +36,7 @@ for readers coming from other bindings.
 | end            | —                                | consumer's cleanup step after settle; x402 has no equivalent              |
 | mutual         | cooperative refund               | both parties co-sign; validator enforces consent only, not the split (§8) |
 | consumer       | payer / client                   |                                                                           |
-| provider       | receiver / server                | **not** a preset address — see §4.2, §9                                   |
+| provider       | receiver / server                | **not** a preset address — see §4.2, §11                                  |
 | Keytag         | commitment identifier            | `iou_key ‖ tag`; not guaranteed unique (§4.3)                             |
 
 ## 2. Network identifiers
@@ -295,12 +295,3 @@ signature (Ed25519, over `message`):
 ```
 
 `Keytag` for this fixture is `iou_key ‖ tag` (concatenated raw bytes, not hashed).
-
-## 14. Open items
-
-- **Error code mapping.** The `errorReason` field is already wired (§6) but carries `CoreError`'s
-  own `Display` strings verbatim, not x402's §9 vocabulary — see §6.1 for the proposed mapping.
-- **`payment_flow` declaration.** §5.1 now specifies `"upfront"`; not yet implemented in
-  `KnownExtra::SubbitV1`.
-- **Facilitator-managed mode.** Deliberately undefined; see §11. Revisit only if a validator
-  variant exists that fixes the payout address independent of the claiming signer.

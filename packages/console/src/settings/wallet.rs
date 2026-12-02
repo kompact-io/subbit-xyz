@@ -1,21 +1,5 @@
-//! The embedded wallet's own core logic (`plan-embedded-wallet.md`):
-//! a thin layer over
-//! `subbit_wallet::Store` -- generate/import a key, set/clear a
-//! delegation credential, scrub, reveal, and a small read-only `View`
-//! for the Settings tab to render. No I/O here, same rule as every
-//! other core module in this crate: constructing a real
-//! `subbit_wallet::Embedded` (which needs a live `floe_client::Backend`)
-//! happens in `wasm.rs`, using the key material `Ctx::wallet_*`
-//! exposes -- this module only ever touches the `Store` that's already
-//! in memory. Lives under `settings/` alongside `floe.rs`/`keys.rs`/
-//! `providers.rs`/`whitelist.rs` -- see `settings.rs`'s own doc for
-//! why.
-//!
-//! Deliberately a free-function module over `&Store`/`&mut Store`
-//! (mirroring `crate::tx::queue`'s own shape, not a `Keyring`-style
-//! type with its own methods) since there's exactly one
-//! `subbit_wallet::Store` per `Ctx` -- nothing here needs a label or a
-//! collection.
+//! Embedded wallet key/delegation state: free functions over the in-memory
+//! `subbit_wallet::Store`. No I/O; the live `Embedded` is built by the skins.
 
 use std::str::FromStr;
 
@@ -25,9 +9,7 @@ use crate::Error;
 
 pub use subbit_wallet::Store;
 
-/// What the Settings tab renders -- whether a key/delegation are
-/// configured, never the key material itself (see `reveal` for that,
-/// a separate, deliberately-named action).
+/// Never key material (see `reveal`).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct View {
     pub has_key: bool,
@@ -41,11 +23,7 @@ pub fn view(store: &Store) -> View {
     }
 }
 
-/// Mints a fresh key, stores it, and returns it once -- same "shown
-/// once, save it now" contract as `Keyring::generate`. Returns the
-/// serializable key itself, not a pre-formatted string: hex-encoding it
-/// (or any other representation) is the caller's decision, same as
-/// `Keyring::generate` returning `SigningKeyHex` rather than a string.
+/// Shown once, like `Keyring::generate`.
 pub fn generate(store: &mut Store, seed: [u8; 32]) -> LeakableSigningKey {
     let key = LeakableSigningKey::from_str(&hex::encode(seed)).expect("any 32 bytes is a key");
     store.signing_key = Some(key.clone());
@@ -70,20 +48,13 @@ pub fn scrub(store: &mut Store) {
     store.scrub();
 }
 
-/// The held signing key, for backup -- `None` if no key is configured.
-/// Returns the serializable key itself (see `generate`'s own doc on why
-/// this isn't a pre-formatted string); `subbit_wallet::reveal_hex` is
-/// the sanctioned way to turn it into displayable hex, same as every
-/// other caller of a `LeakableSigningKey`. Named distinctly from `view`
-/// (which never exposes key material) to keep this one, deliberately
-/// sensitive, call site easy to grep for.
+/// For backup; `None` if no key is configured. Distinct from `view` so this
+/// sensitive call site is easy to grep for.
 pub fn reveal(store: &Store) -> Option<LeakableSigningKey> {
     store.signing_key.clone()
 }
 
-/// This wallet's address on `network` -- pure derivation, no `Backend`
-/// needed (see `subbit_wallet::derive_address`'s own doc). `None` if no
-/// key is configured yet.
+/// Pure derivation; `None` if no key is configured.
 pub fn address(store: &Store, network: NetworkId) -> Option<cardano_sdk::Address<kind::Any>> {
     let key = store.signing_key.as_ref()?.clone().into_signing_key();
     let credential = subbit_wallet::credential_of(key.to_verification_key());

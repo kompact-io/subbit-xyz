@@ -8,7 +8,6 @@ pub fn hash28_from_seed(seed: &[u8; 32]) -> Hash28 {
     SigningKeyHex::from(*seed).consumer_hash()
 }
 
-/// Derives a labelled 32-byte seed from one root seed.
 pub fn derive_seed(base: &[u8; 32], label: &str) -> [u8; 32] {
     *blake3::hash(&[base.as_slice(), label.as_bytes()].concat()).as_bytes()
 }

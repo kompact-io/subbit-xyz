@@ -21,7 +21,6 @@ pub async fn search_history(
     search(client, pay_hash, stake_hash, Some(0)).await
 }
 
-/// Why `search_since` failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
     /// The `since` point is within Floe's retained history but no longer on
@@ -65,9 +64,8 @@ pub async fn search_since(
         })
 }
 
-/// A search error as the untyped `floe_client::Error`. Every `Op` is about
-/// `since`, so a search without one never gets one; should a server send
-/// one anyway it is kept as text, not dropped.
+/// Every `Op` is about `since`, so a search without one should never get
+/// one; if it does, keep it as text rather than drop it.
 fn without_op(e: floe_client::Error<search_utxos::Error>) -> floe_client::Error {
     match e {
         floe_client::Error::Op(op) => {
@@ -88,10 +86,9 @@ async fn search(
         .map_err(without_op)
 }
 
-/// Rows asked for per `SearchUtxos` page. Floe's default is 100 and its
-/// default ceiling (`--max-page-size`) is 1000; a request above the ceiling
-/// is clamped, not rejected. Pages are fetched one after another, so on a
-/// full history the page count is the cost: ~70k rows took ~150s at 100.
+/// Floe's default is 100, its default ceiling (`--max-page-size`) 1000, and
+/// it clamps above that. Pages are sequential, so page count is the cost
+/// (~70k rows took ~150s at 100).
 const PAGE_SIZE: i32 = 1000;
 
 async fn search_inner(

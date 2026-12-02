@@ -1,19 +1,10 @@
-//! x402's wire framing: `PAYMENT-SIGNATURE` out (base64 JSON
-//! `Request`), `PAYMENT-REQUIRED`/`PAYMENT-RESPONSE` in (base64 JSON
-//! `Require`/`Response`), matching `subbit-gate`'s own
-//! `dialect::x402`.
+//! x402 wire framing: `PAYMENT-SIGNATURE` out, `PAYMENT-REQUIRED`/`PAYMENT-RESPONSE`
+//! in, all base64 JSON; the gate side is `subbit-gate`'s `dialect::x402`.
 //!
-//! A non-2xx reply can carry either of two shapes: a settlement
-//! failure (`PAYMENT-RESPONSE`, `success: false`), or a fresh/
-//! corrective challenge (`PAYMENT-REQUIRED`, the channel's real
-//! status riding in `extra` on the corrective case). [`response`]
-//! takes whichever header the caller actually found and handles it.
-//!
-//! Building a payment (`request`) needs to know which terms it's
-//! paying under (`accepted`): there's no wire-level discovery inside
-//! this module itself, a caller must have already seen one
-//! `PAYMENT-REQUIRED` (via `response`, which hands the `accepts[]`
-//! entry back for exactly this) before it can call `request` at all.
+//! A non-2xx reply is either a settlement failure (`PAYMENT-RESPONSE`) or a challenge
+//! (`PAYMENT-REQUIRED`, with the channel status in `extra` when corrective).
+//! `request` needs `accepted` terms, learned only from a prior challenge via `response`.
+//! Ticket conventions as in `dialect::vanilla`.
 
 use base64::Engine;
 use subbit_l2_dto::ChannelStatus;
@@ -26,23 +17,14 @@ use subbit_l2_dto::dialect::x402::{
 use crate::Stamp;
 use crate::stamp::{ReplyError, ResponseError, Ticket, Wait};
 
-/// What to do about a `PAYMENT-REQUIRED` challenge naming terms to
-/// pay under next -- same shape as `catalog::MissPolicy`: a plain
-/// closure is a complete policy, and whether this is the very first
-/// terms ever learned (`previous: None`) or a change from terms
-/// already accepted (`previous: Some`) is for the policy itself to
-/// look at, not split into separate hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TermsDecision {
-    /// Accept `accept` and pay under it from here on.
     Accept,
-    /// Refuse it -- `accepted_cache` stays as it was (unset, or
-    /// whatever was accepted before), so the caller's next request
-    /// still goes out bare/under the old terms rather than silently
-    /// adopting the new ones.
+    /// `accepted_cache` stays as it was: bare, or the old terms.
     Reject,
 }
 
+/// Like `catalog::MissPolicy`, any closure is one. `previous` is `None` on first terms.
 pub trait TermsPolicy: Send + Sync {
     fn on_terms(&self, accept: &SubbitAccept, previous: Option<&SubbitAccept>) -> TermsDecision;
 }
@@ -56,16 +38,11 @@ where
     }
 }
 
-/// Accept whatever terms a provider names, every time -- the
-/// previous, hardcoded behavior of `apply_required`.
 pub fn accept_always(_accept: &SubbitAccept, _previous: Option<&SubbitAccept>) -> TermsDecision {
     TermsDecision::Accept
 }
 
-/// Accept the first terms ever learned, reject any change away from
-/// them -- the safe default: a provider that raises price (or
-/// otherwise alters terms) mid-session via a fresh challenge doesn't
-/// get silently followed.
+/// The safe default: a mid-session change of terms (say a price rise) is not followed.
 pub fn accept_once(_accept: &SubbitAccept, previous: Option<&SubbitAccept>) -> TermsDecision {
     match previous {
         None => TermsDecision::Accept,
@@ -87,18 +64,11 @@ pub enum Error {
     Core(#[from] ResponseError),
 }
 
-/// Base64 (standard, padded) `PAYMENT-SIGNATURE` envelope committing
-/// `stamp`'s next claim under `accepted`, the terms a prior
-/// `response` call handed back (see this module's own doc comment).
-///
-/// For a caller with one request outstanding at a time: any request still outstanding
-/// is settled as unknown first (see [`Stamp::settle_unknown`]).
+/// Standard padded base64.
 pub fn request(stamp: &mut Stamp, cost: u64, accepted: SubbitAccept) -> String {
     envelope(stamp.next_request(cost), accepted)
 }
 
-/// As [`request`], for a pipelining caller: the envelope with the ticket to hand back
-/// with its reply, or why it must wait (see [`Stamp::try_request`]).
 pub fn try_request(
     stamp: &mut Stamp,
     cost: u64,
@@ -120,20 +90,9 @@ fn envelope(payload: Payload, accepted: SubbitAccept) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Apply whichever header the caller found: `settlement` (the
-/// `PAYMENT-RESPONSE` header, present on both a clean success and a
-/// plain failure) takes priority when both are somehow present,
-/// `required` (`PAYMENT-REQUIRED`) otherwise. `accepted_cache` is
-/// updated as a side effect whenever `required` carries a
-/// recognizable accept that `terms` approves (see `apply_required`),
-/// regardless of whether the overall result is `Ok` or `Err`: a
-/// corrective challenge is still an `Err` for the caller (nothing to
-/// retry with yet without a bigger top-up), but once approved, the
-/// terms it names are still exactly what the next real `request`
-/// should pay under.
-///
-/// The reply settles the oldest outstanding request: for a caller with one outstanding
-/// at a time. A pipelining caller uses [`response_for`].
+/// `settlement` (`PAYMENT-RESPONSE`) wins over `required` (`PAYMENT-REQUIRED`).
+/// `accepted_cache` is updated whenever `terms` approves a challenge's accept, even
+/// though a challenge is always an `Err`.
 pub fn response(
     stamp: &mut Stamp,
     accepted_cache: &mut Option<SubbitAccept>,
@@ -145,10 +104,8 @@ pub fn response(
     response_for(stamp, ticket, accepted_cache, terms, settlement, required)
 }
 
-/// As [`response`], for the reply to `ticket`: `None` for a request that carried no
-/// payment (the first contact, before any terms are known), so nothing is charged and
-/// nothing is handed back. A reply that is not a protocol reply (neither header, or
-/// neither decodes) settles the ticket as unknown.
+/// `ticket` is `None` for a bare request. Neither header, or an undecodable one,
+/// settles the ticket as unknown.
 pub fn response_for(
     stamp: &mut Stamp,
     ticket: Option<Ticket>,
@@ -177,8 +134,6 @@ fn decode<T: serde::de::DeserializeOwned>(base64_json: &[u8]) -> Result<T, Error
     serde_json::from_slice(&bytes).map_err(|_| Error::Decode)
 }
 
-/// A `PAYMENT-RESPONSE` body is a settlement response: read it back into
-/// Subbit's neutral `Response` and apply it exactly as vanilla does.
 fn apply_settlement(
     stamp: &mut Stamp,
     ticket: Option<Ticket>,
@@ -204,8 +159,7 @@ fn apply_required(
     terms: &dyn TermsPolicy,
     required: Require,
 ) -> Result<(), Error> {
-    // A challenge answers a request that was not served (or a first contact that carried
-    // no payment, in which case nothing was charged): hand back any charge.
+    // A challenge means not served: hand back any charge.
     stamp.settle_refused(ticket);
     let accept = required.accepts.into_iter().find(|a| a.scheme == SCHEME);
     if let Some(accept) = &accept
@@ -213,18 +167,11 @@ fn apply_required(
     {
         *accepted_cache = Some(accept.clone());
     }
-    // The channel's own status is read off the challenge's own accept
-    // regardless of whether `terms` approved paying under it -- it's
-    // just the channel's current, factual balance, not itself a term
-    // to consent to.
+    // Status is fact, not a term: adopted whether or not `terms` approved.
     if let Some(status) = accept.as_ref().and_then(channel_status) {
         stamp.apply_status_for(ticket, status, None)?;
     }
-    // `required.error` is the same x402 `errorReason` vocabulary a
-    // `PAYMENT-RESPONSE` carries (gate sets it on a corrective challenge,
-    // e.g. `invalid_batch_settlement_cardano_subbit_insufficient_funds`), so it decodes through `core_error` exactly
-    // as `apply_settlement` does. Absent (a first-contact challenge) or
-    // unrecognized falls back to `Other`.
+    // Same `errorReason` vocabulary as `PAYMENT-RESPONSE`; absent on first contact.
     let err = required
         .error
         .as_deref()
@@ -340,10 +287,6 @@ mod tests {
         assert_eq!(stamp.committed(), Some(7_000));
     }
 
-    /// Parity with `dialect::vanilla`'s own
-    /// `response_clears_the_cached_mac_on_invalid_auth` -- `core_error`
-    /// recovers the same typed `CoreError` from x402's own wire
-    /// vocabulary, so the reaction is driven by an identical match.
     #[test]
     fn response_clears_the_cached_mac_on_invalid_auth() {
         let mut stamp = stamp();
@@ -418,8 +361,6 @@ mod tests {
         ));
         let err =
             response(&mut stamp, &mut accepted, &accept_always, Some(&body), None).unwrap_err();
-        // The x402 wire mapping is a faithful bijection now, so this
-        // round-trips to the exact original variant.
         assert!(matches!(err, Error::Protocol(CoreError::InvalidIou)));
         assert_eq!(stamp.committed(), None);
     }
@@ -467,8 +408,7 @@ mod tests {
         let body = encode(&required);
         let err =
             response(&mut stamp, &mut accepted, &accept_always, None, Some(&body)).unwrap_err();
-        // "cumulative mismatch" isn't this binding's own wire vocabulary,
-        // so it falls back to `Other` rather than misclassifying.
+        // Not in the binding's vocabulary: falls back to `Other`.
         assert!(matches!(err, Error::Protocol(CoreError::Other)));
         assert_eq!(stamp.committed(), Some(7_000));
         assert!(accepted.is_some());
@@ -524,7 +464,6 @@ mod tests {
             response(&mut stamp, &mut accepted, &accept_always, None, Some(&body)).unwrap_err();
         assert!(matches!(err, Error::Protocol(_)));
         assert_eq!(stamp.committed(), None);
-        // Still learned the terms, even though there was nothing to commit.
         assert!(accepted.is_some());
     }
 
@@ -582,13 +521,10 @@ mod tests {
         let second = encode(&required_naming(raised));
         response(&mut stamp, &mut accepted, &accept_once, None, Some(&second)).unwrap_err();
 
-        // Still exactly what was first accepted -- the raised amount
-        // never got in.
         assert_eq!(accepted.map(|a| a.amount), first_accepted.map(|a| a.amount));
     }
 
-    /// x402 rejects with a corrective `PAYMENT-REQUIRED` challenge, which never goes
-    /// through `apply_reply`: the failed request's charge must still be handed back.
+    /// A challenge never goes through `apply_reply`, yet must still hand the charge back.
     #[test]
     fn a_challenge_hands_back_the_charge_of_the_request_it_answers() {
         let mut stamp = stamp();
@@ -623,8 +559,6 @@ mod tests {
         assert_eq!((stamp.committed(), stamp.spent()), (Some(30), 0));
     }
 
-    /// Concurrent first requests go out bare and each gets a challenge: one that carries no
-    /// ticket must not hand back the charge of a paid request still outstanding.
     #[test]
     fn a_challenge_without_a_ticket_leaves_other_requests_charges_alone() {
         let mut stamp = stamp();

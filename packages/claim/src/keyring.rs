@@ -1,17 +1,11 @@
-//! `Keyring` is used to sign txs after build, and before submit.
-//! Specifically those fields belonging to `specified_signatories` (aka `required_signers`)
-//!
-//! Copied from `subbit-session`'s own `keyring` module rather than depending on
-//! that crate -- claim has no other use for `subbit-session`, and pulling it in
-//! just for this would drag `cardano-connector`/`cardano-session`/`cardano-wallet`
-//! back into the dependency tree this crate is deliberately dropping them from.
+//! Signs a built tx for its `specified_signatories` (aka `required_signers`).
+//! A deliberate copy, to keep the `cardano-*` wallet crates out of claim's dependencies.
 
 use std::collections::BTreeMap;
 
 use cardano_sdk::{Hash, SigningKey, Transaction, transaction::state::ReadyForSigning};
 
-/// FIXME :: leakable signing key is unusable.
-/// Encapsulation is predominantly just to have hex serde.
+/// FIXME: derives `Debug`/`Serialize`, so the key can leak.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]

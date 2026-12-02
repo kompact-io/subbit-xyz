@@ -4,10 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use subbit_core::{Tag, VerifyingKey};
 
-/// Identifies a channel at the L2, a synonym for `Keytag` elsewhere.
-///
-/// WARNING :: Uniqueness is not guaranteed at the L1 (docs/adrs/tag.md);
-/// No tooling should assume otherwiser
+/// The L2 channel identifier (`Keytag` elsewhere). Not unique at the L1: never assume
+/// otherwise (docs/adrs/tag.md).
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ChannelId {

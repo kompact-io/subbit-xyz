@@ -1,10 +1,5 @@
-//! Subbit's own definition of the x402 dialect (x402 v2). `spec` is
-//! x402's own generic vocabulary, reachable at its own path for
-//! readers matching the spec directly; `require`/`request`/`response`
-//! are Subbit's own instantiations of it, mirroring `vanilla`'s
-//! `Require`/`Request`/`Response`.
-//!
-//! Binary fields (transactions, signatures) are hex.
+//! The x402 v2 dialect. `spec` is x402's generic vocabulary; the rest instantiates it
+//! for Subbit. Binary fields are hex.
 
 pub mod spec;
 

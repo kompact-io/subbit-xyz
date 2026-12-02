@@ -1,12 +1,5 @@
-//! Subbit's own L2 wire types: shared shapes both dialects use, plus
-//! the dialects themselves, each behind its own feature flag.
-//!
-//! `ChannelStatus` wraps `subbit_core::Iou`, not this crate's own
-//! `Request`/`Commit::Iou`. `Response`'s `status` is the part x402
-//! has no field of its own for, so it rides in `extensions` there
-//! (`dialect::x402::settlement`). `Catalog`'s compiled resolver
-//! (`subbit_cost::Catalog`) is deliberately not re-exported here --
-//! not a wire shape, depend on `subbit-cost` directly for it.
+//! L2 wire types shared by both dialects, plus the feature-gated dialects.
+//! Wire shapes only: the compiled `subbit_cost::Catalog` is deliberately not re-exported.
 
 pub use subbit_cost::dto::{Catalog, Cost, CostByEgress, ResourceInfo};
 

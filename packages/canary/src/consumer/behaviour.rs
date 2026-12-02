@@ -9,18 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use super::tally::Tally;
 
-/// What a behaviour asks the loop to do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Wait(Duration),
-    /// Spend against this catalog route. The cost is whatever the shared catalog says.
+    /// Spend against this catalog route.
     Spend(char),
 }
 
-/// What a behaviour may read when deciding.
 #[derive(Debug, Clone)]
 pub struct Ctx {
-    /// Everything observed so far (monotonic).
     pub tally: Tally,
     /// Consecutive counted failures since the last accepted spend.
     pub streak: u32,
@@ -45,7 +42,6 @@ impl<T: Copy + PartialOrd + rand::distr::uniform::SampleUniform> Span<T> {
     }
 }
 
-/// The behaviour presets, as written in a persona.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Spec {
@@ -128,7 +124,6 @@ struct Bursty {
     gap_ms: Span<u64>,
     levels: Vec<char>,
     rng: StdRng,
-    /// Spends left in the current burst.
     left: u32,
     spacing_next: bool,
     /// The first burst starts straight away; later ones follow a gap.

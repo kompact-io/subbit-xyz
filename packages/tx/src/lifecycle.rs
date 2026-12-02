@@ -23,7 +23,9 @@ use crate::Utxos;
 use crate::queue::{Batch, BuildError, Forgotten, Queue, back_off};
 
 mod footprint;
+mod log;
 pub use footprint::{Footprint, Landed};
+pub use log::{input as log_input, inputs as log_inputs};
 
 /// Default [`Config::max_in_flight`]: about half of what amaru's mempool holds (about 11
 /// full-size txs), so our own txs never fill it.
@@ -33,23 +35,19 @@ pub const MAX_IN_FLIGHT: usize = 6;
 /// positive spend by another tx is conclusive at once.
 const DEAD_AFTER: u8 = 2;
 
-/// Blocks Floe's tip must move past the refusal of an accepted tx before it is given up as
-/// never landing.
+/// Blocks past an accepted tx's refusal before it is given up as never landing.
 const ORPHAN_BLOCKS: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Config {
-    /// How many of our txs may sit in the mempool at once. The next one is built only below
-    /// this.
     pub max_in_flight: usize,
-    /// Blocks on top of a tx's own before it is final: `tip - height >= finality_depth`.
+    /// Final when `tip - height >= finality_depth`.
     pub finality_depth: u64,
-    /// How often a tx in the mempool is submitted again, to learn whether it is still there.
+    /// Resubmit interval for a tx in the mempool, to learn whether it is still there.
     pub recheck: Duration,
-    /// The wait before submitting again after the node had no room or could not be reached.
+    /// After the node had no room or could not be reached.
     pub retry: Duration,
-    /// How often Floe is asked about what we sent.
     pub poll: Duration,
 }
 
@@ -65,30 +63,26 @@ impl Default for Config {
     }
 }
 
-/// A node's refusal of a submit, read once ([`subbit_floe::classify`]) plus its own words.
+/// Classified once ([`subbit_floe::classify`]), plus the node's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub rejection: Rejection,
     pub message: String,
 }
 
-/// Why next in line was scrapped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scrap {
-    /// A channel input it spends left the view (a refresh showed it moved).
     ChannelMoved,
-    /// A fuel input it spends is no longer the wallet's.
     FuelGone,
-    /// A different want was staged for one of its channels (a fresher IOU, say).
+    /// e.g. a fresher IOU.
     Fresher,
     /// The node did not know an input, and Floe shows it spent (or absent).
     InputsSpent(BTreeSet<Input>),
 }
 
-/// What happened, for the caller to log or count. Each is reported once.
+/// Each is reported once.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// A new next in line.
     Built {
         id: Hash<32>,
         size: usize,
@@ -97,74 +91,66 @@ pub enum Event {
         id: Hash<32>,
         why: Scrap,
     },
-    /// The node took next in line.
     Accepted {
         id: Hash<32>,
     },
-    /// No room, or no answer: the same tx goes again after `Config::retry`.
+    /// No room or no answer: retried after `Config::retry`.
     Busy {
         id: Hash<32>,
         message: String,
     },
-    /// Valid only later: the same tx goes again then.
     NotYetValid {
         id: Hash<32>,
         wait: Duration,
     },
-    /// The node did not know an input: Floe is asked whether it is spent.
+    /// Floe is asked whether the input is spent.
     MissingInput {
         id: Hash<32>,
         message: String,
     },
-    /// Too big for the node: back to staged, picked again under a smaller limit.
+    /// Back to staged, picked again under a smaller limit.
     Oversize {
         id: Hash<32>,
         limit: usize,
     },
-    /// The node refused it for a reason building it again would not change. Its work is
-    /// dropped (not staged again) and handed back here.
+    /// Rebuilding would not help: its work is dropped, not restaged, and handed back.
     Refused {
         id: Hash<32>,
         message: String,
         dropped: Batch,
     },
-    /// A tx we sent is still in the mempool.
     StillThere {
         id: Hash<32>,
     },
-    /// A tx we sent had dropped out of the mempool and went back in.
+    /// Had dropped out of the mempool and went back in.
     Rebroadcast {
         id: Hash<32>,
     },
-    /// A tx we sent is out of the mempool and the node will not take it back: it lands only
-    /// if a block Floe has not shown yet holds it.
+    /// Out of the mempool and refused: lands only if a block Floe hasn't shown holds it.
     Orphaned {
         id: Hash<32>,
         message: String,
     },
-    /// An orphan did not land: its work goes back to staged.
+    /// An orphan did not land: back to staged.
     Abandoned {
         id: Hash<32>,
     },
-    /// Seen on chain at `height`, `depth` blocks under Floe's tip. Once per landing: again
-    /// only after a [`RolledBack`](Self::RolledBack). A tx first seen already final reports
-    /// this just before its `Final`, so every landing is reported. `footprint` is read off
-    /// the tx as sent (signed).
+    /// Once per landing (again only after [`RolledBack`](Self::RolledBack)); a tx first
+    /// seen already final reports this just before `Final`.
     InBlock {
         id: Hash<32>,
         depth: u64,
         height: u64,
         footprint: Footprint,
     },
-    /// The block holding it was rolled back: back to the mempool.
+    /// Back to the mempool.
     RolledBack {
         id: Hash<32>,
     },
     Final {
         id: Hash<32>,
     },
-    /// Another tx spent `inputs`: its work goes back to staged and the spent utxos leave the
-    /// view.
+    /// Another tx spent `inputs`: work back to staged, spent utxos leave the view.
     Dead {
         id: Hash<32>,
         inputs: BTreeSet<Input>,
@@ -182,7 +168,7 @@ struct Next {
     fuel_inputs: BTreeSet<Input>,
     #[cfg_attr(feature = "serde", serde(skip))]
     due: Duration,
-    /// While a `MissingInput` is checked against Floe: how many looks found an input absent.
+    /// While checking a `MissingInput`: looks that found an input absent.
     checking: Option<u8>,
 }
 
@@ -212,28 +198,25 @@ struct Sent {
     absent: u8,
 }
 
-/// The queue plus everything built from it. See the module doc.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lifecycle {
     queue: Queue,
     config: Config,
-    /// The size limit picks and builds are held to: `BuildConfig::max_tx_size`, shrunk by a
-    /// node size rejection until a tx is accepted. 0: not shrunk.
+    /// `BuildConfig::max_tx_size`, shrunk by node size rejections until a tx is accepted.
+    /// 0: not shrunk.
     #[cfg_attr(feature = "serde", serde(default))]
     limit: usize,
     next: Option<Next>,
     #[cfg_attr(feature = "serde", serde(with = "as_pairs"))]
     sent: BTreeMap<Hash<32>, Sent>,
-    /// The wallet's utxos, as last passed to `set_fuel`.
     #[cfg_attr(feature = "serde", serde(skip))]
     fuel: Option<Utxos>,
     #[cfg_attr(feature = "serde", serde(skip))]
     next_observe: Duration,
     #[cfg_attr(feature = "serde", serde(skip))]
     tip: u64,
-    /// The last build found nothing to build, and nothing has changed since that could let
-    /// one through. Clear: a build is worth trying now.
+    /// The last build found nothing, and nothing has changed since.
     #[cfg_attr(feature = "serde", serde(skip))]
     idle_build: bool,
 }
@@ -255,8 +238,7 @@ impl Lifecycle {
         &self.config
     }
 
-    /// Floe's ledger tip (block height) at the last sighting this lifecycle was shown. 0 until
-    /// the first one, and not persisted: a restored lifecycle reads 0 until it next observes.
+    /// Block height at the last sighting. Not persisted: 0 until the first observe.
     pub fn tip(&self) -> u64 {
         self.tip
     }
@@ -265,9 +247,8 @@ impl Lifecycle {
         self.config = config;
     }
 
-    /// Changes the queue: new wants, opens, utxos, settings. Whatever it does, next in line
-    /// is checked against the result (and scrapped if it conflicts) before this returns.
-    /// Never pick, build, finalize or roll back through here: those are this type's own.
+    /// Next in line is revalidated (maybe scrapped) after `f`. Never pick, build, finalize
+    /// or roll back through here: those are this type's own.
     pub fn edit<R>(&mut self, f: impl FnOnce(&mut Queue) -> R) -> (R, Vec<Event>) {
         let r = f(&mut self.queue);
         self.idle_build = false;
@@ -275,7 +256,7 @@ impl Lifecycle {
         (r, events)
     }
 
-    /// The wallet's utxos now. Next in line is scrapped if one of its fuel inputs is gone.
+    /// Next in line is scrapped if one of its fuel inputs is gone.
     pub fn set_fuel(&mut self, fuel: Utxos) -> Vec<Event> {
         if self.fuel.as_ref() != Some(&fuel) {
             self.idle_build = false;
@@ -284,8 +265,7 @@ impl Lifecycle {
         self.revalidate()
     }
 
-    /// Every input (collateral included) a sent tx spends: never fuel for another build, and
-    /// never a channel input to step again until that tx resolves.
+    /// Inputs (collateral included) of sent txs: not fuel, not steppable, until resolved.
     pub fn locked(&self) -> BTreeSet<Input> {
         self.sent
             .values()
@@ -301,17 +281,16 @@ impl Lifecycle {
             .count()
     }
 
-    /// Txs built and not yet final: next in line and everything sent.
+    /// Next in line plus everything sent.
     pub fn in_flight(&self) -> usize {
         self.sent.len() + usize::from(self.next.is_some())
     }
 
-    /// Ids of every tx sent and not yet final.
     pub fn sent_ids(&self) -> impl Iterator<Item = Hash<32>> + '_ {
         self.sent.keys().copied()
     }
 
-    /// Nothing built and nothing sent. (Something may still be staged.)
+    /// Something may still be staged.
     pub fn is_settled(&self) -> bool {
         self.next.is_none() && self.sent.is_empty()
     }
@@ -331,12 +310,11 @@ impl Lifecycle {
         }
     }
 
-    /// The next tx to submit, if one is due: next in line, built now from what is staged if
-    /// there is none and the mempool has room. `bounds` is asked only when building.
+    /// Next in line if due, built now from staged if none and the mempool has room.
+    /// `bounds` is asked only when building.
     ///
-    /// Nothing buildable is `Ok(None)`: nothing staged that can be picked, or no fuel or
-    /// collateral free while our own txs hold it (they give it back as they land). A build
-    /// that cannot work whatever lands is an error, and what it picked is staged again.
+    /// `Ok(None)`: nothing pickable, or fuel/collateral held by our own txs. A build that
+    /// cannot work whatever lands is an error; what it picked is staged again.
     pub fn next_due(
         &mut self,
         bounds: impl FnOnce() -> Bounds,
@@ -408,27 +386,25 @@ impl Lifecycle {
         Ok(Some(Event::Built { id, size }))
     }
 
-    /// Next in line, to sign, while it is not yet signed. Signed once: a scrapped tx is
-    /// rebuilt and signed again, a refused one is not.
+    /// Signed once: a scrapped tx is rebuilt and signed again, a refused one is not.
     pub fn next_unsigned(&mut self) -> Option<&mut Transaction<ReadyForSigning>> {
         self.next.as_mut().filter(|n| !n.signed).map(|n| &mut n.tx)
     }
 
-    /// Next in line now carries its witnesses.
     pub fn signed(&mut self) {
         if let Some(next) = self.next.as_mut() {
             next.signed = true;
         }
     }
 
-    /// Next in line could not be signed: its work goes back to staged.
+    /// Signing failed: its work goes back to staged.
     pub fn unsign(&mut self) {
         if let Some(next) = self.next.take() {
             self.queue.rollback(next.tx.id());
         }
     }
 
-    /// Sent txs due a presence check (a resubmit).
+    /// Presence checks are resubmits.
     pub fn due_rechecks(&self, at: Duration) -> Vec<Hash<32>> {
         self.sent
             .iter()
@@ -437,8 +413,7 @@ impl Lifecycle {
             .collect()
     }
 
-    /// How the node answered a submit of `id`: next in line's first (or a repeat), or a
-    /// sent tx's recheck.
+    /// For next in line's submit or a sent tx's recheck.
     pub fn answered(
         &mut self,
         id: Hash<32>,
@@ -586,8 +561,8 @@ impl Lifecycle {
             .expect("next in line, checked by the caller")
     }
 
-    /// Something new to watch: look within one poll, sooner if a look is already due for
-    /// the rest. (Nothing else watched: an old due time means nothing.)
+    /// Look within one poll, sooner if already due. (Nothing else watched: an old due
+    /// time means nothing.)
     fn watch_from(&mut self, at: Duration) {
         let first = self.sent.len() == 1 && self.next.as_ref().is_none_or(|n| n.checking.is_none());
         self.next_observe = if first {
@@ -597,16 +572,14 @@ impl Lifecycle {
         };
     }
 
-    /// Whether Floe should be asked now.
     pub fn observe_due(&self, at: Duration) -> bool {
         let watching =
             !self.sent.is_empty() || self.next.as_ref().is_some_and(|n| n.checking.is_some());
         watching && at >= self.next_observe
     }
 
-    /// The utxos to ask Floe about: every sent tx's inputs and collateral and its output #0
-    /// (whose creation height is the tx's block), and next in line's inputs while a missing
-    /// input is checked.
+    /// Sent txs' inputs, collateral and output #0 (its height is the tx's block), plus next
+    /// in line's inputs while checking a missing input.
     pub fn watch(&self) -> BTreeSet<Input> {
         let mut utxos: BTreeSet<Input> = self
             .sent
@@ -620,12 +593,10 @@ impl Lifecycle {
         utxos
     }
 
-    /// Floe could not be asked: nothing was learned, ask again after a poll.
     pub fn observe_failed(&mut self, at: Duration) {
         self.next_observe = at + self.config.poll;
     }
 
-    /// What Floe showed about [`watch`](Self::watch)'s utxos.
     pub fn observed(&mut self, sighting: &Sighting, at: Duration) -> Vec<Event> {
         self.tip = sighting.tip;
         // A tx resolved here may have freed fuel, collateral or a channel.
@@ -774,19 +745,16 @@ impl Lifecycle {
         })
     }
 
-    /// A sent tx something else saw land (a host's own sync): final now.
+    /// Seen landed elsewhere (a host's own sync): final now.
     pub fn finalize_seen(&mut self, id: Hash<32>) -> Option<Event> {
         self.sent.contains_key(&id).then(|| self.finalize(id))
     }
 
-    /// A build is worth trying now: nothing built, room in the mempool, and something changed
-    /// since the last build found nothing (work staged again, a tx resolved, new fuel).
     pub fn wants_build(&self) -> bool {
         self.next.is_none() && self.in_mempool() < self.config.max_in_flight && !self.idle_build
     }
 
-    /// The earliest time something is due, for the caller to sleep until. `None`: nothing is
-    /// waiting on time (only new work or a new view can move things).
+    /// `None`: only new work or a new view can move things.
     pub fn next_wakeup(&self) -> Option<Duration> {
         let room = self.in_mempool() < self.config.max_in_flight;
         let next = self
@@ -801,7 +769,6 @@ impl Lifecycle {
         let watching =
             !self.sent.is_empty() || self.next.as_ref().is_some_and(|n| n.checking.is_some());
         let observe = watching.then_some(self.next_observe);
-        // Room and nothing built, and something may have changed: build now.
         let build = self.wants_build().then_some(Duration::ZERO);
         next.into_iter()
             .chain(build)
@@ -810,8 +777,6 @@ impl Lifecycle {
             .min()
     }
 
-    /// Checks next in line against the queue and the wallet, scrapping it on a conflict, and
-    /// drops staged wants that only repeat one a built tx already carries.
     fn revalidate(&mut self) -> Vec<Event> {
         self.drop_duplicates();
         let Some(next) = &self.next else {
@@ -865,8 +830,7 @@ impl Lifecycle {
         wants || opens
     }
 
-    /// Drops every staged want or open identical to one a built tx (next in line or sent)
-    /// already carries for the same channel: staging it again would step the channel twice.
+    /// Staged duplicates of what a built tx carries would step the channel twice.
     fn drop_duplicates(&mut self) {
         let ids: Vec<Hash<32>> = self
             .next

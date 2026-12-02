@@ -27,6 +27,7 @@ hex.workspace = true
 minicbor = { workspace = true, features = ["alloc", "derive"] }
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 toml.workspace = true
@@ -52,4 +53,3 @@ subbit-build-info.workspace = true
 
 [dev-dependencies]
 minicbor_old.workspace = true
-serde_json.workspace = true

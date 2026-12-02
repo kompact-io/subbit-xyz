@@ -1,28 +1,17 @@
-//! The index's in-memory cache over Floe: pure and synchronous (the
-//! caller does all I/O).
+//! The index's in-memory cache over Floe; pure, the caller does all I/O.
 //!
-//! Per `(Constants, stake)` partition it holds the parsed items and the
-//! lines built from them (`lineage::build_lines`, with end-markers), the
-//! partition's *change point* (the block of its newest item, markers
-//! included), and a global *known points* set (every block that holds an
-//! item or marker). It ingests Floe's `search_since` deltas and serves
-//! `SearchChannels`.
+//! Per `(Constants, stake)` partition: parsed items, their lines (with
+//! end-markers), and the *change point* (block of the newest item or
+//! marker). Globally, the *known points* (every block holding one).
 //!
-//! See `plan-index-incremental.md` ("API: SearchChannels", "Cache").
+//! Cost per tick: O(live channels + touched partitions' items), since a
+//! delta carries every unspent row. A full `rebuild`, a delta from origin,
+//! and [`IndexState::prune`] are O(history/state).
 //!
-//! Cost per tick: O(delta + touched partitions) -- the delta carries
-//! every unspent row, so in practice O(live channels) plus the rebuild
-//! of each touched partition (O(that partition's items)). Where it is
-//! not:
-//! - a full `rebuild` and a delta from `ORIGIN` are O(history);
-//! - [`IndexState::prune`] is O(state).
-//!
-//! Two different cuts, not to be confused:
-//! - *storage* ([`IndexState::prune`]): mirrors Floe's own pruning, so
-//!   the state never holds more than a fresh `rebuild` from Floe would.
-//!   Driven by the server only, never by `apply_delta`/`rebuild`.
-//! - *serving* ([`trim_line`]): what a client is sent, `retained_depth`
-//!   blocks behind the tip (far shallower than Floe's window).
+//! Two cuts, not to be confused:
+//! - *storage* ([`IndexState::prune`]): mirrors Floe's pruning. Server only.
+//! - *serving* ([`trim_line`]): `retained_depth` behind the tip, far
+//!   shallower than Floe's window.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -40,17 +29,13 @@ use crate::lineage::{
     Parsed, build_lines, chain_point_to_point, index_by_ref, marker_spends, parse,
 };
 
-/// Page size when the request names none (still clamped by
-/// `StateConfig::max_page_size`).
+/// When the request names none; still clamped by `max_page_size`.
 pub const DEFAULT_PAGE_SIZE: u32 = 100;
 
-/// Partition key.
 type Key = (Constants, Option<Hash28>);
 
-/// The implicit, always-known start of the chain. A client sending it
-/// (or no points) means "from origin".
-///
-/// A function, not a `const`: `Hash32` has no const constructor.
+/// Always known. A client sending it (or no points) means "from origin".
+/// Also the zero `block_ref` Floe gives rows in pruned blocks.
 pub fn origin() -> Point {
     Point {
         slot: 0,
@@ -63,67 +48,54 @@ pub fn is_origin(p: &Point) -> bool {
     *p == origin()
 }
 
-/// Blocks after which a block can no longer be rolled back: Cardano's
-/// security parameter `k` (mainnet and preprod).
+/// Cardano's security parameter `k` (mainnet and preprod).
 pub const IMMUTABLE_DEPTH: u64 = 2160;
 
-/// Which resolved spends a full fetch may reuse rather than resolve again
-/// (`IndexState::known_spends`). A spending tx's block only changes if that
-/// block is rolled back.
+/// Which resolved spends a full fetch may reuse. A spending tx's block only
+/// changes if that block is rolled back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
-    /// Nothing was rolled back (the checkpoint aged out of Floe's window):
-    /// every resolved spend is still where it was.
+    /// Nothing was rolled back (the checkpoint aged out of Floe's window).
     All,
-    /// A rollback may have moved recent txs: only spends at least
-    /// [`IMMUTABLE_DEPTH`] below the new tip are reused.
+    /// Only spends at least [`IMMUTABLE_DEPTH`] below the new tip.
     Immutable,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct StateConfig {
-    /// Blocks behind the ledger tip served to clients (`trim_line`) and
-    /// that they can resume from. Serving only: storage follows Floe's
-    /// window instead (`IndexState::prune`).
+    /// See `Config`.
     pub retained_depth: u64,
-    /// Blocks behind the ledger tip at which the delta checkpoint sits.
     pub reorg_margin: u64,
-    /// Upper clamp on a page's channel count (soft: whole blocks).
     pub max_page_size: u32,
 }
 
-/// The delta contradicts the cache; the caller must `rebuild` from a
-/// full fetch. The state is left untouched.
+/// The caller must `rebuild` from a full fetch. The state is untouched.
 #[derive(Debug, thiserror::Error)]
 #[error("cache inconsistent with delta: {0}")]
 pub struct Inconsistent(pub String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SearchError {
-    /// No client point is usable: the client must start from scratch (410).
+    /// 410: the client must start from scratch.
     #[error("gone: none of the points is known and retained")]
     Gone,
-    /// No first build yet (503).
+    /// 503: no first build yet.
     #[error("not ready")]
     NotReady,
 }
 
-/// What one [`IndexState::prune`] dropped or forgot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PruneStats {
-    /// Items dropped (spent before the cutoff).
+    /// Items dropped: spent before the cutoff.
     pub items: usize,
-    /// Items kept whose creation point was zeroed (block before the cutoff).
+    /// Items kept with their creation point zeroed.
     pub zeroed: usize,
-    /// `spends` entries dropped (no remaining item references them).
     pub spends: usize,
-    /// Partitions dropped (no item left).
     pub partitions: usize,
 }
 
 const SNAPSHOT_VERSION: u8 = 1;
 
-/// [`IndexState::snapshot`]'s wire form.
 #[derive(minicbor::Encode, minicbor::Decode)]
 struct Snapshot {
     #[n(0)]
@@ -144,7 +116,7 @@ struct StoredSpend {
     block: Point,
 }
 
-/// A cached `Parsed` item (`Parsed` itself stays free of wire concerns).
+/// Keeps `Parsed` free of wire concerns.
 #[derive(minicbor::Encode, minicbor::Decode)]
 struct StoredItem {
     #[n(0)]
@@ -195,8 +167,7 @@ impl From<StoredItem> for Parsed {
 struct Partition {
     items: BTreeMap<OutputReference, Parsed>,
     lines: Vec<Line>,
-    /// Point of the newest item or marker (valid when `lines` is
-    /// non-empty).
+    /// Newest item or marker; valid only when `lines` is non-empty.
     change: Point,
 }
 
@@ -206,23 +177,18 @@ pub struct IndexState {
     config: StateConfig,
     ledger_tip: Option<Point>,
     parts: BTreeMap<Key, Partition>,
-    /// Unspent cached items -> slot of their block.
+    /// Unspent items -> creation slot.
     live: BTreeMap<OutputReference, u64>,
-    /// Spending tx hash -> its block, for end-markers.
     spends: BTreeMap<[u8; 32], Point>,
     spends_by_slot: BTreeMap<u64, BTreeSet<[u8; 32]>>,
-    /// Change-point slot -> (the block, partitions whose newest item is in it).
+    /// Change-point slot -> (block, partitions changed there).
     by_change: BTreeMap<u64, (Point, BTreeSet<Key>)>,
-    /// Slot -> (block, number of line items created in it).
+    /// Known points: slot -> (block, line items in it).
     known: BTreeMap<u64, (Point, usize)>,
-    /// Floe ledger tips seen, by height: the last `2 * reorg_margin` blocks
-    /// of them, plus the newest at least `reorg_margin` deep. Where deltas resume
-    /// (`checkpoint`). Facts about the chain, not cached channel data, so a
-    /// rebuild keeps them.
+    /// Floe tips seen, by height, where deltas resume (`checkpoint`). Chain
+    /// facts, not channel data, so a rebuild keeps them.
     tips: BTreeMap<u64, Point>,
-    /// Spending txs Floe could not find (`mark_unfound`), left out of
-    /// `unresolved_spends` so they are not asked for every tick. Not
-    /// persisted, and cleared by a `rebuild`, so they are retried then.
+    /// Not asked for again until a `rebuild` clears it. Not persisted.
     unfound: BTreeSet<[u8; 32]>,
 }
 
@@ -263,18 +229,15 @@ impl IndexState {
         self.known.len()
     }
 
-    /// Cached items, spent or not.
     pub fn item_count(&self) -> usize {
         self.parts.values().map(|p| p.items.len()).sum()
     }
 
-    /// Resolved spending-tx blocks held for end-markers.
     pub fn spend_count(&self) -> usize {
         self.spends.len()
     }
 
-    /// The newest known point (other than the origin) at or below
-    /// `height`.
+    /// Excludes the origin.
     pub fn known_point_at_or_below(&self, height: u64) -> Option<Point> {
         self.known
             .values()
@@ -285,15 +248,12 @@ impl IndexState {
 
     // ---- ingest ----------------------------------------------------
 
-    /// Where the next delta fetch starts: the newest recorded Floe tip at
-    /// least `reorg_margin` blocks behind the current one, or the oldest
-    /// recorded tip while none is that deep yet (a rollback past it costs a
-    /// rebuild). `None` before the first build, `ORIGIN` once every tip was
-    /// forgotten (`forget_tips_from`): either way, a full fetch.
+    /// Where the next delta starts: the newest recorded tip at least
+    /// `reorg_margin` deep, else the oldest. `None` before the first build,
+    /// origin once every tip was forgotten: either way, a full fetch.
     ///
-    /// Floe accepts any block still on its chain, so this follows Floe's
-    /// tip, polled every tick, rather than the blocks channels changed in:
-    /// those stop moving on a quiet chain and age out of Floe's window.
+    /// Follows Floe's tips, not channel change blocks: those stop moving on a
+    /// quiet chain and age out of Floe's window.
     pub fn checkpoint(&self) -> Option<Point> {
         let tip = self.ledger_tip?;
         let bound = tip.height.saturating_sub(self.config.reorg_margin);
@@ -307,20 +267,19 @@ impl IndexState {
         )
     }
 
-    /// Floe says `since` is no longer on its chain: forget it and every
-    /// recorded tip above it, so `checkpoint` walks back to an older one.
+    /// `since` is off Floe's chain: forget it and every tip above, so
+    /// `checkpoint` walks back.
     pub fn forget_tips_from(&mut self, since: &Point) {
         self.tips.retain(|h, _| *h < since.height);
     }
 
     fn record_tip(&mut self, tip: Point) {
-        // Anything at or above the new tip is from an abandoned fork (or is
-        // this tip again).
+        // At or above the new tip: an abandoned fork (or this tip again).
         self.tips.retain(|h, _| *h < tip.height);
         self.tips.insert(tip.height, tip);
-        // Keep `2 * reorg_margin` blocks of them, so a rollback past the
-        // checkpoint can walk back to an older one, and always the newest at
-        // least `reorg_margin` deep (ticks may be sparser than blocks).
+        // Keep `2 * reorg_margin` blocks, so a rollback past the checkpoint
+        // can walk back, and always the newest `reorg_margin` deep (ticks may
+        // be sparser than blocks).
         let margin = self.config.reorg_margin;
         let bound = tip.height.saturating_sub(margin);
         let floor = tip.height.saturating_sub(2 * margin);
@@ -328,9 +287,7 @@ impl IndexState {
         self.tips.retain(|h, _| *h >= floor || Some(*h) == deep);
     }
 
-    /// The blocks of `needed` spending txs this state already resolved and
-    /// may keep through a rebuild to `tip`, per `keep`. A full fetch resolves
-    /// only the rest, and passes these to `rebuild` alongside.
+    /// Already-resolved blocks of `needed` reusable in a rebuild to `tip`.
     pub fn known_spends(
         &self,
         needed: &BTreeSet<[u8; 32]>,
@@ -347,13 +304,11 @@ impl IndexState {
             .collect()
     }
 
-    /// Spending tx hashes whose block the caller must resolve (`ReadTx`)
-    /// to place end-markers for `utxos`, minus those already resolved.
+    /// Spending txs the caller must resolve (`ReadTx`) for `utxos`' end-markers.
     ///
-    /// Pass the `since` the delta was fetched with (`None` for a full
-    /// fetch): cached entries after it are about to be purged and don't
-    /// count as resolved (the same tx may land in another block on the
-    /// new fork).
+    /// `since`: the delta's (`None` for a full fetch). Cached entries after it
+    /// are about to be purged, so don't count (the tx may land elsewhere on
+    /// the new fork).
     pub fn spends_needed(&self, since: Option<&Point>, utxos: &[Utxo]) -> BTreeSet<[u8; 32]> {
         let items: Vec<Parsed> = utxos.iter().filter_map(|u| parse(u, &self.spec)).collect();
         self.spends_needed_parsed(since, items)
@@ -381,7 +336,6 @@ impl IndexState {
             .collect()
     }
 
-    /// Replace everything from a full fetch.
     pub fn rebuild(
         &mut self,
         utxos: Vec<Utxo>,
@@ -392,9 +346,7 @@ impl IndexState {
         self.rebuild_parsed(items, spends, chain_point_to_point(&ledger_tip));
     }
 
-    /// Apply Floe's delta for `since`: every currently-unspent row plus
-    /// rows spent after `since`. On `Err` the state is unchanged and the
-    /// caller must do a full fetch and `rebuild`.
+    /// Floe's delta: every unspent row plus rows spent after `since`.
     pub fn apply_delta(
         &mut self,
         since: Point,
@@ -440,9 +392,8 @@ impl IndexState {
         spends: BTreeMap<[u8; 32], Point>,
         tip: Point,
     ) -> Result<(), Inconsistent> {
-        // 1. Consistency, before any mutation. A cached unspent item that
-        // is not purged (created at/before `since`) must still be unspent,
-        // so must be in the delta.
+        // 1. Consistency, before any mutation: a cached unspent item created
+        // at/before `since` must be in the delta.
         if let Some(since) = &since {
             let delta: BTreeSet<OutputReference> = items.iter().map(|p| p.txo_ref).collect();
             if let Some((r, _)) = self
@@ -531,13 +482,9 @@ impl IndexState {
         Ok(())
     }
 
-    /// Every end-marker's spending tx whose block is not known yet, over
-    /// the whole state (not just one delta's rows): those markers sit at the
-    /// ledger tip until resolved (`add_spends`). Excludes txs Floe could not
-    /// find (`mark_unfound`) until the next rebuild. Lets a caller that
-    /// applies rows before their spends (`ingest::tick_in_steps`) pick up
-    /// whatever an earlier, interrupted resolution left, including after a
-    /// `restore`.
+    /// Unknown end-marker spends across the whole state (those markers sit at
+    /// the tip), excluding unfound. Lets `ingest::tick_in_steps` pick up what
+    /// an interrupted resolution left, also after a `restore`.
     pub fn unresolved_spends(&self) -> BTreeSet<[u8; 32]> {
         self.parts
             .values()
@@ -546,13 +493,11 @@ impl IndexState {
             .collect()
     }
 
-    /// Floe has no such spending tx: stop asking for it (`unresolved_spends`)
-    /// until the next rebuild. Its marker stays at the ledger tip.
+    /// Its marker stays at the ledger tip.
     pub fn mark_unfound(&mut self, tx: [u8; 32]) {
         self.unfound.insert(tx);
     }
 
-    /// Records resolved spending-tx blocks; returns their hashes.
     fn merge_spends(&mut self, spends: BTreeMap<[u8; 32], Point>) -> BTreeSet<[u8; 32]> {
         let hashes: BTreeSet<[u8; 32]> = spends.keys().copied().collect();
         for (h, p) in spends {
@@ -570,13 +515,8 @@ impl IndexState {
         hashes
     }
 
-    /// Places end-markers whose spending tx was resolved after the items
-    /// were ingested (`rebuild`/`apply_delta` with those spends missing,
-    /// whose markers fell back to the ledger tip). Ingesting the items and
-    /// the spends in one call, or in these two steps, ends in the same
-    /// state; the two steps let a caller show the lines before every
-    /// spend is resolved. Returns how many partitions changed. A no-op
-    /// before the first build.
+    /// Places end-markers resolved after their items were ingested. Same end
+    /// state as ingesting both at once. Returns partitions changed.
     pub fn add_spends(&mut self, spends: BTreeMap<[u8; 32], Point>) -> usize {
         let Some(tip) = self.ledger_tip else {
             return 0;
@@ -603,7 +543,6 @@ impl IndexState {
         let Some(mut part) = self.parts.remove(&key) else {
             return;
         };
-        // Retire the old derived data.
         if !part.lines.is_empty() {
             for item in part.lines.iter().flat_map(|l| &l.0) {
                 if let Some((_, n)) = self.known.get_mut(&item.created_at.slot) {
@@ -651,26 +590,17 @@ impl IndexState {
 
     // ---- storage ---------------------------------------------------
 
-    /// Forget what Floe forgets when it prunes at `cutoff` (the oldest
-    /// block it retains), so the state matches a fresh `rebuild` from a
-    /// Floe pruned there:
-    /// - drop every item spent in a block before `cutoff` (Floe's
-    ///   `spent_slot < cutoff_slot`);
-    /// - zero the creation point of every kept item created before it
-    ///   (Floe's unknown `block_ref` for a pruned block);
-    /// - drop `spends` entries no kept item references, and partitions
-    ///   left empty; rebuild the touched partitions' lines, change points
-    ///   and known points as `apply_delta` does.
+    /// Forget what Floe forgets pruning at `cutoff` (its oldest retained
+    /// block), matching a fresh `rebuild` from it:
+    /// - drop items spent before `cutoff` (Floe's `spent_slot < cutoff_slot`);
+    /// - zero the creation point of kept items created before it;
+    /// - drop unreferenced `spends` and empty partitions.
     ///
-    /// An item's spending block is its `spends` entry, else the block of
-    /// any cached item its spending tx created (a line's next item). A
-    /// zero (unknown) block counts as before the cutoff: Floe has already
-    /// pruned it. A spend whose block is unknown here (an unresolved
-    /// end-marker, at the ledger tip) is kept: it may be recent, and a
-    /// rebuild sorts it out.
+    /// Spending block: the `spends` entry, else the block of an item the
+    /// spending tx created. A zero block counts as before the cutoff. A spend
+    /// with no known block (unresolved marker) is kept: it may be recent.
     ///
-    /// Only the server calls this; a client cache keeps its history.
-    /// A no-op before the first build.
+    /// Server only; a client cache keeps its history.
     pub fn prune(&mut self, cutoff: Point) -> PruneStats {
         let mut stats = PruneStats::default();
         let Some(tip) = self.ledger_tip else {
@@ -730,10 +660,8 @@ impl IndexState {
 
     // ---- persistence -----------------------------------------------
 
-    /// The minimum to resume from: every cached item, the resolved
-    /// spends and the ledger tip, as CBOR. Everything else (lines,
-    /// change points, known points) is derived, so [`Self::restore`]
-    /// rebuilds it. `None` before the first build.
+    /// Items, resolved spends and tip; the rest is derived on
+    /// [`Self::restore`].
     pub fn snapshot(&self) -> Option<Vec<u8>> {
         let tip = self.ledger_tip?;
         let snapshot = Snapshot {
@@ -757,9 +685,7 @@ impl IndexState {
         Some(minicbor::to_vec(&snapshot).expect("encoding to a Vec cannot fail"))
     }
 
-    /// A state resumed from [`Self::snapshot`] bytes. The next delta then
-    /// starts from `checkpoint()`, not from genesis; if Floe no longer
-    /// knows that point the caller's tick rebuilds, as for any stale cache.
+    /// The next delta starts from `checkpoint()`, not genesis.
     pub fn restore(
         spec: ChannelSpec,
         config: StateConfig,
@@ -863,16 +789,10 @@ impl IndexState {
     }
 }
 
-/// Serve-time cut (`floor_height` = tip - `retained_depth`): a line keeps
-/// every item at `height >= floor_height` plus the newest item older than
-/// that, which preserves the gate's candidate (newest item at least
-/// `finality_depth` deep) for any `finality_depth` up to the retained
-/// depth. An item whose creation point Floe forgot (zero, height 0) is
-/// as deep as can be, so it is that kept item when it is a line's newest
-/// old one.
-///
-/// The stored lines are not touched; storage is bounded separately, to
-/// Floe's window, by [`IndexState::prune`].
+/// Keeps items at `height >= floor_height` plus the newest older one: that
+/// preserves the gate's candidate (newest item `finality_depth` deep) for any
+/// `finality_depth` up to `retained_depth`. A zeroed creation point (height
+/// 0) is as deep as can be.
 pub fn trim_line(line: &Line, floor_height: u64) -> Line {
     let first = line
         .0

@@ -1,26 +1,11 @@
-//! Measures whether `Ctx::handle_spend` running synchronously, inline,
-//! on tokio's worker threads caps `subbit-gate`'s real-world
-//! throughput -- not write-transaction contention, which
-//! `l2_throughput.rs`'s own buffered-vs-unbuffered comparison already
-//! rules out.
+//! Does running `Ctx::handle_spend` inline on tokio workers cap throughput?
+//! Every request carries a fresh `Pop` (ed25519 verify): the worst case for
+//! inline. The real `app::router` is mounted in process.
 //!
-//! Every request here carries a fresh `Pop`, so each pays an ed25519
-//! verify: this is all-signature traffic, the worst case for inline.
-//! Test B once motivated running spends on `spawn_blocking`. On the
-//! current, mostly cached-MAC traffic, inline measured faster, and it is
-//! what `app` does now; see `notes/results-gate-inline.md`.
-//!
-//! Mounts the real, unmodified `subbit_gate::app::router` in
-//! process (no canary/preprod dependency) and drives it over real
-//! HTTP with a real async client, under:
-//!
-//! - **Test A**: fixed concurrency, swept tokio worker-thread count,
-//!   against both the real router and a bare-axum no-op baseline
-//!   (calibration: rules out "axum/tokio itself is slow on this
-//!   hardware" as a confound).
-//! - **Test B**: fixed (small) worker-thread count, swept
-//!   concurrency, comparing the real router's inline handler against
-//!   a `spawn_blocking`-wrapped variant of the same call.
+//! - **Test A**: fixed concurrency, swept worker threads, vs a bare-axum
+//!   no-op baseline for calibration.
+//! - **Test B**: fixed worker threads, swept concurrency, inline vs
+//!   `spawn_blocking`.
 //!
 //! Run with: `cargo bench --bench worker_threads`
 
@@ -59,10 +44,6 @@ const TEST_B_WORKER_THREADS: usize = 2;
 const CONCURRENCY_LEVELS: &[usize] = &[1, 10, 50, 200];
 const SPEND_PATH: &str = "/v1/spend/resource";
 
-// ---------------------------------------------------------------------------
-// Fixtures: a real `Ctx`, real signed consumers
-// ---------------------------------------------------------------------------
-
 fn catalog_dto() -> CatalogDto {
     CatalogDto {
         resources: vec![(
@@ -94,8 +75,7 @@ fn terms() -> Terms {
     }
 }
 
-/// Backed and committed for far more than any run here could spend,
-/// so no request ever hits `InsufficientFunds`.
+/// Funded so no request hits `InsufficientFunds`.
 fn funded_channel() -> Channel {
     Channel::new(
         Some(Backing::new(u64::MAX / 2, 0)),
@@ -110,11 +90,7 @@ fn funded_channel() -> Channel {
     )
 }
 
-/// One consumer: its own seeded channel plus a pre-signed, far-
-/// future-TTL liveness proof, reused across every request it makes --
-/// `Ctx::spend`'s no-commit path only checks liveness, not nonce
-/// uniqueness, so this is safe and keeps per-request cost limited to
-/// what `handle_spend` itself does, not request setup.
+/// A far-future-TTL `Pop`, reused: the no-commit path checks no nonce.
 fn build_consumer(db: &Db, seed: u8) -> http::HeaderMap {
     let (sk, pk) = ed25519::keypair(&[seed; 32]);
     let key = VerifyingKey::from(pk);
@@ -142,9 +118,7 @@ fn build_consumer(db: &Db, seed: u8) -> http::HeaderMap {
     headers
 }
 
-/// A fresh `Ctx` plus `consumers` pre-signed header sets. Rebuilt per
-/// run (not shared across sweep cells) so no run's buffered/flush
-/// state leaks into the next.
+/// Rebuilt per run so buffer/flush state doesn't leak between cells.
 fn build_ctx(consumers: usize) -> (tempfile::TempPath, Arc<Ctx>, Vec<http::HeaderMap>) {
     let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     let db = Arc::new(
@@ -172,10 +146,6 @@ fn build_ctx(consumers: usize) -> (tempfile::TempPath, Arc<Ctx>, Vec<http::Heade
     (file, ctx, headers)
 }
 
-// ---------------------------------------------------------------------------
-// Router variants
-// ---------------------------------------------------------------------------
-
 async fn noop() -> StatusCode {
     StatusCode::OK
 }
@@ -184,12 +154,7 @@ fn bare_axum_router() -> Router {
     Router::new().route("/", get(noop))
 }
 
-/// `app::router`'s production handler now wraps this same call in
-/// `spawn_blocking` (see `app.rs`'s own doc comment -- landed on the
-/// strength of this bench's Test B). These two bench-local variants
-/// exist so Test B keeps comparing inline-vs-blocking directly,
-/// independent of whatever `app::router` currently does -- the whole
-/// point of this bench is deciding that, not assuming it.
+/// Test B's two variants, independent of what `app::router` does.
 async fn inline_spend(State(ctx): State<Arc<Ctx>>, headers: http::HeaderMap) -> impl IntoResponse {
     let wire = ctx.handle_spend(&headers, "/resource");
     (wire.status, wire.body)
@@ -217,16 +182,8 @@ fn blocking_router(ctx: Arc<Ctx>) -> Router {
         .with_state(ctx)
 }
 
-// ---------------------------------------------------------------------------
-// Load
-// ---------------------------------------------------------------------------
-
-/// Bind `router` on an ephemeral loopback port, serve it on the
-/// current (already-running) tokio runtime, and hammer `path` with
-/// `concurrency` concurrent real async tasks for `RUN_DURATION`,
-/// each one a fresh HTTP request over a real `reqwest::Client`
-/// (connection-pooled, not reconnecting per request). Returns total
-/// completed requests across every task.
+/// Serves `router` on loopback in the current runtime; returns completed
+/// requests.
 async fn run_load(router: Router, path: &str, headers: http::HeaderMap, concurrency: usize) -> u64 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -324,11 +281,6 @@ fn main() {
         (router, SPEND_PATH.to_string(), headers[0].clone())
     });
 
-    // Test B compares two bench-local handlers, not `app::router`:
-    // `app::router`'s production handler already always uses
-    // `spawn_blocking` (see `app.rs`), so it can't supply an inline
-    // baseline to compare against -- these two exist independent of
-    // whatever's currently landed there.
     println!(
         "\n-- Test B: fixed worker-thread count={TEST_B_WORKER_THREADS}, swept concurrency --"
     );

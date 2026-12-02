@@ -1,12 +1,6 @@
-//! `subbit-wallet`: a `Wallet` trait, one implementor (`Embedded`: keys
-//! supplied by the caller via `Store`, chain I/O via a `floe_client::Backend`),
-//! and `mule`: a `Mule` decorator that tracks what a wallet submits and
-//! follows it to resolution (landed, dead, timed out) with configurable retry
-//! and backoff. The `Mule` watches inputs through a Floe `Backend` of its own;
-//! sleeping between steps is the caller's, so it runs on tokio or in a browser.
-//!
-//! Any `Wallet` can be mule'd, so long as its `Error` implements `Classify`
-//! (how that error reads as a submit rejection).
+//! `Wallet` trait with one implementor (`Embedded`), and the `Mule` decorator
+//! that follows submissions to resolution. Any `Wallet` whose `Error: Classify`
+//! can be mule'd.
 
 pub mod drive;
 pub mod mule;

@@ -1,6 +1,6 @@
 use minicbor::Encode;
 
-// General To-Be-Signed.
+/// Domain-separated (`SUBBIT_AUTH`) signing payload.
 #[derive(Debug, Clone, PartialEq, Encode)]
 pub struct Tbs<B> {
     #[n(0)]

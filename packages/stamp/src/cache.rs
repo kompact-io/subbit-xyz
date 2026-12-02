@@ -3,24 +3,17 @@ use std::collections::BTreeMap;
 use minicbor::{Decode, Encode};
 use subbit_l2_dto::{Catalog, MacTtl as Mac};
 
-/// What the cache remembers about one request that has been sent and not yet settled.
+/// A request sent and not yet settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub struct InFlight {
-    /// The cost already added to `spent` for it.
+    /// Already added to `spent`.
     #[n(0)]
     pub cost: u64,
-    /// Whether the request carries an IOU. At most one in-flight request ever does, so
-    /// IOUs reach the server in the order they were minted.
     #[n(1)]
     pub carries_iou: bool,
 }
 
-/// Server-observed state, everything a caller needs to persist/restore to
-/// resume a session across a restart (e.g. the CLI, where `spend` and
-/// `response` run as separate processes).
-///
-/// Field `n(4)` once held `charged: Option<u64>`, the cost of the one request in flight.
-/// It is no longer written; an old cache that has it decodes as one ticket in `in_flight`.
+/// Everything a `Stamp` persists to resume across a restart.
 #[derive(Debug, Clone, Default, Encode)]
 pub struct Cache {
     #[n(0)]
@@ -31,21 +24,19 @@ pub struct Cache {
     mac: Option<Mac>,
     #[n(3)]
     catalog: Option<Catalog>,
-    /// Requests sent and not yet settled, by ticket. Their cost is already in `spent`.
-    /// Kept here, not on the stamp, so a CLI that sends and receives in separate
-    /// processes still hands a cost back if the reply is a failure.
+    /// By ticket. Persisted so a cost can be handed back across processes.
     #[n(5)]
     in_flight: BTreeMap<u64, InFlight>,
-    /// The next ticket to hand out. Monotonic, never reused.
+    /// Monotonic, never reused.
     #[n(6)]
     next_ticket: u64,
-    /// Some request ended with no protocol reply: `spent` may be off until a reply
-    /// carrying the server's status resyncs it.
+    /// `spent` may be off until a reply carrying the server's status resyncs it.
     #[n(7)]
     needs_resync: bool,
 }
 
-/// The on-disk shape, a superset of every field ever written.
+/// The on-disk shape, a superset of every field ever written. `n(4)` is the retired
+/// single-slot `charged`: never reuse it.
 #[derive(Decode)]
 struct Raw {
     #[n(0)]
@@ -72,9 +63,7 @@ impl<'b, C> Decode<'b, C> for Cache {
         let mut in_flight = raw.in_flight.unwrap_or_default();
         let mut next_ticket = raw.next_ticket.unwrap_or(0);
         if let Some(cost) = raw.charged {
-            // The old single slot becomes one ticket. Whether it carried an IOU was never
-            // recorded; it makes no difference, since settling the ticket releases the
-            // IOU gate either way.
+            // `carries_iou` was never recorded; harmless, settling releases the gate anyway.
             let ticket = next_ticket;
             next_ticket += 1;
             in_flight.insert(
@@ -118,18 +107,14 @@ impl Cache {
         self.catalog.as_ref()
     }
 
-    /// Requests sent and not yet settled, by ticket.
     pub fn in_flight(&self) -> &BTreeMap<u64, InFlight> {
         &self.in_flight
     }
 
-    /// The next ticket that will be handed out.
     pub fn next_ticket(&self) -> u64 {
         self.next_ticket
     }
 
-    /// Some request ended with no protocol reply, and no reply carrying the server's
-    /// status has resynced `spent` since.
     pub fn needs_resync(&self) -> bool {
         self.needs_resync
     }
@@ -138,7 +123,6 @@ impl Cache {
         self.needs_resync = v;
     }
 
-    /// Records a new in-flight request, returning its ticket.
     pub(crate) fn open_ticket(&mut self, cost: u64, carries_iou: bool) -> u64 {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
@@ -232,7 +216,6 @@ mod tests {
         assert!(cache.catalog().is_some());
     }
 
-    /// A cache file written before `charged` existed still decodes.
     #[test]
     fn a_cache_written_without_charged_still_decodes() {
         #[derive(Encode)]
@@ -260,7 +243,6 @@ mod tests {
         );
     }
 
-    /// A cache written when `charged` was a single slot (`n(4)`) decodes it as one ticket.
     #[test]
     fn an_old_charged_slot_decodes_as_one_ticket() {
         #[derive(Encode)]
@@ -292,7 +274,6 @@ mod tests {
         assert_eq!(cache.next_ticket(), ticket + 1);
         assert!(!cache.needs_resync());
 
-        // And it round-trips in the new shape.
         let again: Cache = minicbor::decode(&minicbor::to_vec(&cache).unwrap()).unwrap();
         assert_eq!(again.in_flight(), cache.in_flight());
         assert_eq!(again.next_ticket(), cache.next_ticket());

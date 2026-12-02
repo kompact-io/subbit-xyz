@@ -1,22 +1,6 @@
-//! CIP-30 as a `subbit_wallet::Wallet` implementor -- the "complement"
-//! that crate's own doc names but deliberately doesn't build itself,
-//! since it's inherently wasm/JS-dependent (see `subbit_wallet::
-//! Wallet`'s own doc). Everything here is JS interop glue (`js_sys::
-//! Reflect` + `Function` + `JsFuture`) over an already-`enable()`d
-//! CIP-30 `api` object -- `app.js`'s `wallet-connect` handler still
-//! does the connect/network-check/address-derivation dance exactly as
-//! before (none of that moved here); it just hands the resulting `api`
-//! object to `JsConsole::connectCip30` once connected, and this struct
-//! becomes that session's `Wallet` from then on.
-//!
-//! **Always requests a partial signature** (`signTx(tx, true)`) --
-//! CIP-30 returns only a `transaction_witness_set` either way (never a
-//! complete transaction, regardless of this flag), so asking for
-//! partial is also the honest request: this wallet never assumes it's
-//! the only signer a transaction needs. `submit::submit`'s own
-//! `add_witness` step is what actually assembles a submittable
-//! transaction from that witness, the same step `Embedded`'s own
-//! (already-complete, single-signer) witness goes through too.
+//! CIP-30 as a `subbit_wallet::Wallet`, over an already-`enable()`d `api`
+//! object handed in by `app.js`. Always requests a partial signature: CIP-30
+//! returns only a witness set anyway, and `submit` assembles the tx.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -57,11 +41,7 @@ fn as_array(v: JsValue, context: &str) -> Result<js_sys::Array, Error> {
         .map_err(|_| Error::Js(format!("{context} didn't return an array")))
 }
 
-/// One `TransactionUnspentOutput = [transaction_input, transaction_output]`
-/// CBOR entry, same shape `getUtxos()` returns -- a local decode (not
-/// `ui::wasm`'s own `decode_unspent_output`) so this module's errors
-/// stay this module's own `Error`, not a second, unrelated `JsError`
-/// threaded through.
+/// Local decode (not `ui::wasm`'s) so errors stay this module's `Error`.
 fn decode_unspent_output(hex_cbor: &str) -> Result<(Input, Output), Error> {
     let bytes = hex::decode(hex_cbor)?;
     let mut decoder = cardano_sdk::cbor::Decoder::new(&bytes);
@@ -120,10 +100,7 @@ impl Wallet for Cip30 {
         let id = v
             .as_f64()
             .ok_or_else(|| Error::Js("getNetworkId didn't return a number".into()))?;
-        // CIP-30 only ever distinguishes testnet (0) from mainnet (1) --
-        // it has no notion of preprod vs preview (that's the chain's
-        // own network magic, never surfaced to a dApp). Same limit
-        // `app.js`'s own `networkMismatch` already lives with.
+        // CIP-30 only distinguishes testnet (0) from mainnet (1).
         let network = if id as u64 == 1 {
             cardano_sdk::Network::Mainnet
         } else {
@@ -157,11 +134,7 @@ impl Wallet for Cip30 {
         &mut self,
         _value: Option<Value<u64>>,
     ) -> Result<Option<BTreeMap<Input, Output>>, Self::Error> {
-        // No pagination/value-hint argument -- matches `app.js`'s own
-        // prior `wallet.api.getUtxos()` call exactly (every utxo, every
-        // time); `Embedded::utxos` is the one that actually honors a
-        // value hint, since CIP-30 wallets are free to ignore theirs
-        // anyway.
+        // No value hint: CIP-30 wallets may ignore it anyway.
         let v = self.call("getUtxos", &[]).await?;
         if v.is_null() || v.is_undefined() {
             return Ok(None);
@@ -204,8 +177,7 @@ impl Wallet for Cip30 {
 }
 
 impl subbit_wallet::Classify for Error {
-    /// A CIP-30 wallet reports a node's rejection in its own error text; read it
-    /// the same way Floe's is read.
+    /// A CIP-30 wallet reports a node's rejection in its error text, read as Floe's is.
     fn rejection(&self) -> subbit_floe::Rejection {
         subbit_floe::classify_message(&self.to_string())
     }

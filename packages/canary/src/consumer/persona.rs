@@ -16,15 +16,11 @@ pub struct Persona {
     pub deposit: Span<u64>,
     /// Probability of x402 over vanilla.
     pub x402: f64,
-    /// The `Add` budget: at most this many `Add`s, each one's size a fraction of the
-    /// deposit. An `Add` fires only when needed (see `add_below`); once the budget is spent
-    /// and the balance runs low the consumer closes.
+    /// At most this many `Add`s, each sized as a fraction of the deposit; see `l1`.
     pub adds: Span<u32>,
     pub add_frac: Span<f64>,
-    /// Lovelace. The consumer wants its next `Add` once its effective balance (paid in
-    /// less spent on L2) is at or below this, and closes there once the budget is gone.
-    /// Required: work it out per persona as about four `Sub`s' worth at its spend rate
-    /// (see docs/design/canary.md, "Add threshold").
+    /// Lovelace. Effective balance at which the next `Add` (or, budget gone, `Close`) is wanted.
+    /// Required: about four `Sub`s' worth at the persona's spend rate. See docs/design/canary.md.
     pub add_below: Span<u64>,
     pub behaviour: Spec,
     /// Catalog routes the behaviour draws from per spend.
@@ -53,7 +49,6 @@ impl Default for Persona {
     }
 }
 
-/// One consumer's sampled plan.
 pub struct Plan {
     pub dialect: Dialect,
     pub deposit: u64,

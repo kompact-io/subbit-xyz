@@ -1,5 +1,4 @@
-/// Fixed-length byte newtype: struct + Encode/Decode/Arbitrary/serde derives,
-/// plus the standard conversions (new/to_bytes/Display/FromStr/AsRef/From/TryFrom).
+/// Fixed-length byte newtype with derives and standard conversions.
 macro_rules! newtype_array {
     ($(#[$doc:meta])* $name:ident, $len:expr) => {
         $(#[$doc])*
@@ -39,11 +38,8 @@ macro_rules! newtype_array {
             }
         }
 
-        // NOTE: both AsRef<[u8; $len]> and AsRef<[u8]> are provided. This is a
-        // known sharp edge: in a generic context bounded by `T: AsRef<[u8]>`,
-        // calling `x.as_ref()` directly on `$name` can be ambiguous and require
-        // an explicit turbofish/annotation to pick one. Don't "simplify" this
-        // to a single impl without checking call sites.
+        // Both AsRef<[u8; $len]> and AsRef<[u8]>: bare `x.as_ref()` can be
+        // ambiguous. Check call sites before dropping either.
         impl AsRef<[u8; $len]> for $name {
             fn as_ref(&self) -> &[u8; $len] {
                 &self.0
@@ -85,7 +81,7 @@ macro_rules! newtype_array {
 }
 pub(crate) use newtype_array;
 
-/// Variable-length byte newtype: struct + derives, plus the standard conversions.
+/// Variable-length byte newtype with derives and standard conversions.
 macro_rules! newtype_bytes {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*

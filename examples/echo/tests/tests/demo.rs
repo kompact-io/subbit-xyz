@@ -1,13 +1,7 @@
-//! End-to-end coverage of the echo demo: the real `subbit-gate`,
-//! `echo-server`, `echo-proxy`, and `echo-client` binaries, wired
-//! together, across both wire dialects and all three cost models.
-//!
-//! This is what `plan-update-echo.md` asked to demonstrate; these
-//! tests are that demonstration, automated.
+//! End-to-end: the real `subbit-gate`, `echo-server`, `echo-proxy` and `echo-client`
+//! binaries, across both wire dialects and all three cost models.
 
 mod support;
-
-use std::net::SocketAddr;
 
 use subbit_examples_echo_client::config::{Config as ClientConfig, Dialect};
 use subbit_l2_dto::{Catalog, Cost, CostByEgress, ResourceInfo};
@@ -17,9 +11,7 @@ use support::{EchoProxy, EchoServer, SubbitGate};
 const BACKING: u64 = 10_000;
 const FLAT_COST: u64 = 5;
 
-/// `ByRequest` on the default path, `ByEgress`/`ByClaim` overrides on
-/// the other two: exactly the three resources `plan-update-echo.md`
-/// asked the demo to cover.
+/// One route per cost model: `ByRequest` default, `ByEgress`/`ByClaim` overrides.
 fn demo_catalog() -> Catalog {
     let resource_info = |cost: Cost| ResourceInfo {
         cost,
@@ -82,33 +74,6 @@ fn client_config(
     }
 }
 
-/// `pubkey || tag`, the byte layout `subbit-gate`'s own `Keytag` and
-/// `subbit-index`'s wire `Keytag` both use.
-fn keytag_bytes(seed: [u8; 32], tag: &[u8]) -> Vec<u8> {
-    let (_sk, pk) = cryptoxide::ed25519::keypair(&seed);
-    let mut buf = pk.to_vec();
-    buf.extend_from_slice(tag);
-    buf
-}
-
-/// Posts a fake backing straight to the gate's `/v1/a/backings`, the
-/// same way the real `naive-index` binary (or `mock-index` for tests)
-/// would after seeing a confirmed on-chain deposit.
-async fn deposit(gate_addr: SocketAddr, seed: [u8; 32], tag: &[u8]) {
-    let row = subbit_index::wire::Row {
-        keytag: subbit_index::wire::Keytag(keytag_bytes(seed, tag)),
-        amount: Some(BACKING),
-        subbed: Some(0),
-    };
-    let endpoint = format!("http://{gate_addr}/v1/a/backings").parse().unwrap();
-    subbit_index::naive::Gate::new(endpoint)
-        .send(vec![row])
-        .await
-        .expect("push backing");
-}
-
-/// Writes `config` to a fresh temp file, returning the dir (kept
-/// alive by the caller) and the config's own path.
 fn write_client_config(config: &ClientConfig) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("echo-client-config.toml");
@@ -124,7 +89,7 @@ async fn vanilla_demonstrates_all_three_cost_models() {
     let gate = SubbitGate::spawn(gate_config(true, false)).await;
     let echo = EchoServer::spawn().await;
     let proxy = EchoProxy::spawn(echo.addr(), gate.addr()).await;
-    deposit(gate.addr(), seed, tag).await;
+    gate.deposit(seed, tag, BACKING).await;
 
     let config = client_config(
         Dialect::Vanilla,
@@ -135,9 +100,8 @@ async fn vanilla_demonstrates_all_three_cost_models() {
     );
     let (_dir, config_path) = write_client_config(&config);
 
-    // Same stamp, same channel, three different cost models: one
-    // `echo-client` invocation per path, same as real usage (each
-    // `send` is its own one-shot process).
+    // Same stamp and channel, three cost models: one `echo-client` process per send, as in
+    // real use.
     let flat = support::echo_client_send(&config_path, "/echo", "\"flat\"")
         .await
         .expect("flat request");
@@ -159,14 +123,12 @@ async fn x402_demonstrates_all_three_cost_models() {
     let seed = [12u8; 32];
     let tag = b"echo-demo-x402";
 
-    // x402 only: with both dialects configured, the first (x402,
-    // see `Ctx::configured_dialects`'s own doc comment) answers the
-    // fallback challenge anyway, but pinning it here keeps this test
-    // from depending on that ordering.
+    // x402 only: with both dialects configured x402 answers the fallback challenge anyway
+    // (see `Ctx::configured_dialects`), but pinning it keeps this test off that ordering.
     let gate = SubbitGate::spawn(gate_config(false, true)).await;
     let echo = EchoServer::spawn().await;
     let proxy = EchoProxy::spawn(echo.addr(), gate.addr()).await;
-    deposit(gate.addr(), seed, tag).await;
+    gate.deposit(seed, tag, BACKING).await;
 
     let config = client_config(
         Dialect::X402,

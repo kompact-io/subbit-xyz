@@ -18,7 +18,7 @@ aiken build
 
 ## Tests & Bench
 
-Are tests are in `./lib/mark` ("test" and "bench" are keywords, hence "mark").
+Tests and benches sit next to the code they cover, in `./lib/subbit/**`.
 
 ```sh
 aiken check
@@ -26,4 +26,4 @@ aiken check
 
 ## Documentation
 
-See the spec
+See the spec, [`docs/design/l1-spec.md`](../docs/design/l1-spec.md).

@@ -3,10 +3,8 @@ use crate::{Channel, Point};
 #[cfg(feature = "json")]
 use serde::{Deserialize, Serialize};
 
-/// Snapshot of the index service's full view at a given chain tip.
-///
-/// Snapshot mode: a channel (identified by its `constants_ext`) missing
-/// from `channels` is implied Terminated.
+/// The index's full view at `tip`. A channel (keyed by `constants_ext`)
+/// missing from `channels` is Terminated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "cbor", derive(minicbor::Encode, minicbor::Decode))]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]

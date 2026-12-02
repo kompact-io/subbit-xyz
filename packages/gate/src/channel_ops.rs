@@ -3,9 +3,8 @@ use super::{Backing, Channel, channel::Error};
 use subbit_core::Iou;
 use subbit_index_dto_http::OutputReference;
 
-/// Apply an already-verified `Iou`. Amount returned is the increase
-/// over the previous commitment. Exposed, use with
-/// `Db::update_exposed`.
+/// `iou` must be verified. Exposure is the increase over the previous
+/// commitment; use with `Db::update_exposed`.
 pub fn apply_iou(iou: Iou) -> impl FnOnce(Channel) -> Result<(Channel, u64), Error> {
     move |mut channel| {
         let delta = channel.apply_iou(iou)?;
@@ -13,19 +12,8 @@ pub fn apply_iou(iou: Iou) -> impl FnOnce(Channel) -> Result<(Channel, u64), Err
     }
 }
 
-/// Replace/top-up the channel's backing. No exposure, use with
-/// `Db::update`.
-pub fn apply_backing(backing: Option<Backing>) -> impl FnOnce(Channel) -> Result<Channel, Error> {
-    move |mut channel| {
-        channel.apply_backing(backing);
-        Ok(channel)
-    }
-}
-
-/// Replace both the channel's backing and its `safe_to_settle` set in
-/// one write -- the index service's lineage report (`index_output`)
-/// always decides both together, from the same `Output`. No exposure,
-/// use with `Db::update`.
+/// One write: `index_output` decides both from the same `Output`.
+/// Use with `Db::update`.
 pub fn apply_index_decision(
     backing: Option<Backing>,
     safe_to_settle: Vec<OutputReference>,
@@ -37,10 +25,8 @@ pub fn apply_index_decision(
     }
 }
 
-/// Checked spend, fails if `cost` exceeds what's spendable. `cost`
-/// itself is the exposure: a lost spend that already triggered
-/// external delivery/settlement is the same failure mode
-/// `update_exposed` exists to bound. Use with `Db::update_exposed`.
+/// `cost` is the exposure (a lost spend that was already served).
+/// Use with `Db::update_exposed`.
 pub fn apply_spend(cost: u64) -> impl FnOnce(Channel) -> Result<(Channel, u64), Error> {
     move |mut channel| {
         channel.apply_spend(cost)?;
@@ -48,30 +34,20 @@ pub fn apply_spend(cost: u64) -> impl FnOnce(Channel) -> Result<(Channel, u64), 
     }
 }
 
-/// What [`apply_iou_and_spend`] did, for the caller's metrics and
-/// response.
 #[derive(Debug)]
 pub struct IouSpend {
-    /// The IOU's increase over the previous commitment; 0 when no IOU
-    /// was sent.
+    /// 0 when no IOU was sent.
     pub delta: u64,
-    /// Whether `cost` was charged. A failure here with `delta > 0` means
-    /// the IOU was stored but did not cover the request.
+    /// Err with `delta > 0`: the IOU was stored but did not cover `cost`.
     pub spend: Result<(), Error>,
 }
 
-/// Apply an already-verified `iou` (if any), then charge `cost`, all in
-/// one merge. A concurrent request on the same channel can't use up the
-/// runway between the IOU landing and its own request being charged.
+/// Apply a verified `iou`, then charge `cost`, in one merge, so a concurrent
+/// request can't use up the runway in between.
 ///
-/// When the IOU lands but `cost` still doesn't fit, the channel is
-/// written with the IOU stored and `report.spend` holds the failure:
-/// a valid, newer IOU is kept even if it is too small for the request.
-/// When nothing would change, the merge fails and nothing is written.
-///
-/// Exposure is the IOU's delta plus `cost` if charged, the same total
-/// the two separate merges used to report. Use with
-/// `Db::update_exposed`.
+/// A newer IOU is stored even if `cost` doesn't fit (`report.spend` holds
+/// the failure). When nothing would change, the merge fails. Exposure is
+/// delta plus `cost` if charged; use with `Db::update_exposed`.
 pub fn apply_iou_and_spend(
     iou: Option<Iou>,
     cost: u64,
@@ -94,8 +70,7 @@ pub fn apply_iou_and_spend(
     }
 }
 
-/// Refund `amount` off the running spent total. No exposure, use
-/// with `Db::update`.
+/// Use with `Db::update`.
 pub fn apply_refund(amount: u64) -> impl FnOnce(Channel) -> Result<Channel, Error> {
     move |mut channel| {
         channel.apply_refund(amount);

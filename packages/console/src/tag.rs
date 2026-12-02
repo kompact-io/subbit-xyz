@@ -1,15 +1,11 @@
-//! Tags are user-chosen bytes. People think of them as hex (what the
-//! stamp/gate configs and keytags use) or as a name. How to *show* the
-//! bytes is a display choice only: a global default
-//! (`config::Display::tags_as_text`) that a channel can override
-//! (`channels::meta::Extras::tag_as_text`), resolved by
-//! `Ctx::tag_as_text`.
+//! Tags are user-chosen bytes; showing them as hex or text is display only:
+//! a global default a channel can override, resolved by `Ctx::tag_as_text`.
 
 use subbit_core::Tag;
 
 use crate::Error;
 
-/// Turns what a user typed into a tag, and whether to show it as text.
+/// Also returns whether to show it as text.
 ///
 /// `force_unicode`:
 /// - `None` (command line): hex if it parses as hex, otherwise text.
@@ -41,13 +37,9 @@ pub fn parse(input: &str, force_unicode: Option<bool>) -> Result<(Tag, bool), Er
     }
 }
 
-/// How to show `tag`: exact hex, or (`as_text`) text, best effort.
-///
-/// Text is lossy but always readable and always one line: bytes that are
-/// not UTF-8 become U+FFFD, and control characters (newlines, tabs,
-/// escapes, ...) are written `\u{..}`, so a tag can never break a table
-/// or a terminal. Hex is the only exact form; an empty tag is shown as
-/// its (empty) hex either way.
+/// Hex is exact. Text is lossy but one readable line: non-UTF-8 becomes
+/// U+FFFD and control characters are escaped, so a tag can't break a table or
+/// terminal. An empty tag shows as empty hex.
 pub fn display(tag: &Tag, as_text: bool) -> String {
     let bytes = tag.as_ref();
     if !as_text || bytes.is_empty() {

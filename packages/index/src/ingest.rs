@@ -1,31 +1,18 @@
-//! The poll loop's tick: keep an [`IndexState`] in step with Floe.
+//! The poll tick: keep an [`IndexState`] in step with Floe.
 //!
-//! All I/O happens outside the state's lock; the result is applied
-//! under the write lock in one synchronous call, so readers never see a
-//! half-applied tick. Generic over `floe_client::Backend`, so it is
-//! tested against a scripted fake.
+//! All I/O happens outside the lock; the result is applied under the write
+//! lock in one call, so readers never see a half-applied tick. [`tick`] is
+//! a free function so the server ([`Ingest`]) and the console share it.
 //!
-//! [`tick`] is the whole algorithm as a free function over a borrowed
-//! client, so the server ([`Ingest`], which owns its client) and the
-//! console (which holds an in-process state and a `&mut` client per
-//! refresh) run the same code.
+//! Spending-tx `ReadTx`s need one client each to run concurrently
+//! (`Backend` takes `&mut self`): pass a `fork` (typically `Clone::clone`)
+//! for up to [`SPEND_CONCURRENCY`] in flight (`buffer_unordered`, so fine
+//! on wasm32). Only newly spent channels are looked up, so this matters
+//! only on a rebuild or first sync.
 //!
-//! `ReadTx` calls (the blocks of spending txs, for end-markers): `Backend`
-//! methods take `&mut self`, so running them concurrently needs one
-//! client per request. Pass a `fork` (typically `Clone::clone`; every
-//! floe-client client, `AnyClient` included, is a cheap `Clone` sharing one
-//! connection) and up to [`SPEND_CONCURRENCY`] are in flight at once (a
-//! `buffer_unordered`, so it works on single-threaded wasm32); without one
-//! they are sequential. The number of calls is bounded by the *newly* spent
-//! channels per tick (already-resolved spends are skipped by
-//! `spends_needed`), so this only matters on a full rebuild or a first sync.
-//!
-//! TODO(upstream floe): this whole `ReadTx` path exists only because a
-//! search row carries the spending tx's hash (`spent_by`) but not its block.
-//! Once Floe serves the spending point on the row
-//! (`notes/proposal-floe-upstream.md` item 1), end-markers come straight off
-//! the rows and `resolve_spends`, `read_block`, `Fork` and the
-//! `Step::Spends` phase go.
+//! TODO(upstream floe): the `ReadTx` path exists only because a search row
+//! has `spent_by` but not its block. Once Floe serves the spending point,
+//! `read_block`, `Fork` and `Step::Spends` go.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -42,8 +29,7 @@ use crate::lineage::chain_point_to_point;
 use crate::metrics::{Metrics, RebuildReason};
 use crate::state::{IndexState, Keep, PruneStats, is_origin};
 
-/// Metrics are optional: `Metrics` holds a `Heartbeat`, which reads a clock
-/// that does not exist on wasm32, so the console passes none.
+/// Metrics are optional: `Metrics`' `Heartbeat` needs a clock wasm32 lacks.
 fn note(metrics: Option<&Metrics>, f: impl FnOnce(&Metrics)) {
     if let Some(m) = metrics {
         f(m);
@@ -53,17 +39,14 @@ fn note(metrics: Option<&Metrics>, f: impl FnOnce(&Metrics)) {
 /// Spending-tx lookups in flight at once, when the client can be forked.
 pub const SPEND_CONCURRENCY: usize = 16;
 
-/// What a successful tick did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tick {
     Rebuilt(RebuildReason),
     Delta,
 }
 
-/// Shared handle on the cache; the server reads it, [`Ingest`] writes it.
 pub type SharedState = Arc<RwLock<IndexState>>;
 
-/// Makes an independent handle on the same Floe, for a concurrent request.
 pub type Fork<B> = fn(&B) -> B;
 
 pub struct Ingest<B> {
@@ -72,7 +55,6 @@ pub struct Ingest<B> {
     state: SharedState,
     metrics: Arc<Metrics>,
     fork: Option<Fork<B>>,
-    /// See `Config::floe_k`.
     floe_k: u64,
 }
 
@@ -88,19 +70,17 @@ impl<B: Backend> Ingest<B> {
         }
     }
 
-    /// Resolve spends [`SPEND_CONCURRENCY`] at a time, one `fork`ed client each.
     pub fn with_fork(mut self, fork: Fork<B>) -> Self {
         self.fork = Some(fork);
         self
     }
 
-    /// Floe's prune depth, for [`Self::prune`] (default [`DEFAULT_FLOE_K`]).
+    /// See `Config::floe_k`.
     pub fn with_floe_k(mut self, floe_k: u64) -> Self {
         self.floe_k = floe_k;
         self
     }
 
-    /// One poll. An `Err` leaves the state as it was; retry next tick.
     pub async fn tick(&mut self) -> floe_client::Result<Tick> {
         tick(
             &mut self.client,
@@ -112,10 +92,8 @@ impl<B: Backend> Ingest<B> {
         .await
     }
 
-    /// Drop from the state what Floe has pruned (`IndexState::prune`), so it
-    /// holds no more than a fresh rebuild would. `None` (nothing done) when
-    /// no cutoff can be told yet. For the server, every so often after a
-    /// successful tick; never part of [`tick`], which a client cache shares.
+    /// Drop what Floe has pruned. `None` when no cutoff is known yet. Server
+    /// only: never part of [`tick`], which a client cache shares.
     pub async fn prune(&mut self) -> Option<PruneStats> {
         let cutoff = self.prune_cutoff().await?;
         let stats = self.state.write().expect("state lock").prune(cutoff);
@@ -133,17 +111,13 @@ impl<B: Backend> Ingest<B> {
         Some(stats)
     }
 
-    /// The oldest block Floe still holds, or an older one: the newest point
-    /// the state knows at or below `tip - floe_k`. Floe cuts at its first
-    /// block at least `its tip - k` high, and its tip is no older than ours,
-    /// so this never cuts later than Floe; with sparse channel activity it
-    /// lags (prunes less). `None` without such a point: right after a
-    /// rebuild every point that deep is already zero, and there is nothing
-    /// to prune until the tip moves past some.
+    /// The newest known point at or below `tip - floe_k`. Floe's tip is no
+    /// older than ours, so this never cuts later than Floe; with sparse
+    /// activity it prunes less. `None` right after a rebuild (every point
+    /// that deep is already zeroed).
     ///
-    /// TODO(floe): Floe reports neither its cutoff nor its `k` yet, so this
-    /// assumes `floe_k` is Floe's `--k`. Once it does, read it here (e.g.
-    /// from `Backend::get_health`) and drop `floe_k`; nothing else changes.
+    /// TODO(floe): read Floe's cutoff/`k` (e.g. `get_health`) once it reports
+    /// it, and drop `floe_k`.
     async fn prune_cutoff(&mut self) -> Option<Point> {
         let state = self.state.read().expect("state lock");
         let target = state.ledger_tip()?.height.checked_sub(self.floe_k)?;
@@ -151,8 +125,7 @@ impl<B: Backend> Ingest<B> {
     }
 }
 
-/// One poll of `client` into `state`. An `Err` leaves the state as it
-/// was; retry next tick.
+/// An `Err` leaves the state as it was; retry next tick.
 pub async fn tick<B: Backend>(
     client: &mut B,
     spec: &ChannelSpec,
@@ -173,15 +146,12 @@ pub async fn tick<B: Backend>(
     Ok(result)
 }
 
-/// A tick's first fetch: Floe's delta since the state's checkpoint, or why a
-/// full fetch is needed instead.
+/// The delta since the checkpoint, or why a full fetch is needed.
 type Fetched = Result<(Point, Vec<Utxo>, ChainPoint), RebuildReason>;
 
-/// Floe's delta since the state's checkpoint (`IndexState::checkpoint`, a
-/// recorded Floe tip). Past a rollback it forgets the rejected tip and tries
-/// the next older one (`IndexState::forget_tips_from`), so a rollback costs a
-/// full fetch only once no recorded tip is left on Floe's chain. Each retry
-/// forgets at least one tip, so this ends.
+/// On a rollback, forgets the rejected tip and tries the next older one, so
+/// a full fetch is needed only once no recorded tip is on Floe's chain.
+/// Each retry forgets at least one tip, so this terminates.
 async fn fetch_delta<B: Backend>(
     client: &mut B,
     spec: &ChannelSpec,
@@ -221,8 +191,7 @@ fn floe_point(p: &Point) -> ChainPoint {
     }
 }
 
-/// Which resolved spends a full fetch for `reason` reuses: all of them
-/// unless a rollback may have moved recent txs.
+/// All resolved spends are reusable unless a rollback may have moved recent txs.
 fn keep_for(reason: RebuildReason) -> Keep {
     match reason {
         RebuildReason::Initial | RebuildReason::TooOld => Keep::All,
@@ -298,9 +267,7 @@ async fn full<B: Backend>(
     Ok(Tick::Rebuilt(reason))
 }
 
-/// For a full fetch of `utxos` at `tip`: the spending blocks the state
-/// already knows and may reuse (`IndexState::known_spends`), and the
-/// spending txs left to resolve.
+/// For a full fetch: (reusable known spending blocks, spending txs to resolve).
 fn known_and_needed(
     state: &SharedState,
     utxos: &[Utxo],
@@ -317,30 +284,28 @@ fn known_and_needed(
 /// Spends folded into the state per [`Step::Spends`] in [`tick_in_steps`].
 pub const SPEND_STEP: usize = 64;
 
-/// What [`tick_in_steps`] has just applied to the state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// Floe's rows are in (`rows` of them), with every end-marker whose
-    /// spending block is not yet known placed at the ledger tip.
-    Rows { rows: usize, tick: Tick },
-    /// `done` of `total` spending blocks resolved so far, and placed.
-    Spends { done: usize, total: usize },
+    /// Rows applied; end-markers with unknown spending blocks sit at the tip.
+    Rows {
+        rows: usize,
+        tick: Tick,
+    },
+    Spends {
+        done: usize,
+        total: usize,
+    },
 }
 
-/// [`tick`], applied in steps a caller can show as they land: Floe's rows
-/// first ([`Step::Rows`]), then the spending blocks [`SPEND_STEP`] at a time
-/// ([`Step::Spends`]). `on_step` runs after each step is applied, with the
-/// state's lock released, so it can read the state.
+/// [`tick`] in steps a client cache (the console) can show as they land:
+/// rows, then spending blocks [`SPEND_STEP`] at a time. `on_step` runs with
+/// the lock released.
 ///
-/// Unlike [`tick`], readers see the intermediate states, in which an
-/// unresolved end-marker sits at the ledger tip (so a line reads as ended
-/// "now", never as final too early). An `Err` mid-way keeps what was
-/// applied; the next tick resolves whatever is still missing anywhere in the
-/// state (`IndexState::unresolved_spends`, so also after a restore), not
-/// just among its own rows. A spending tx Floe cannot find is not asked for
-/// again until the next rebuild (`IndexState::mark_unfound`). Ends in the
-/// same state as [`tick`]. Meant for a client cache (the console), not a
-/// server that others read.
+/// Readers see intermediate states, where an unresolved end-marker sits at
+/// the tip (reads as ended "now", never final too early). An `Err` mid-way
+/// keeps what was applied; the next tick resolves anything still missing in
+/// the state, not just its own rows. A tx Floe can't find is not asked for
+/// again until the next rebuild. Ends in the same state as [`tick`].
 pub async fn tick_in_steps<B: Backend>(
     client: &mut B,
     spec: &ChannelSpec,
@@ -376,8 +341,7 @@ pub async fn tick_in_steps<B: Backend>(
         None => {
             let (utxos, tip) = search_history(client, spec.validator_hash, None).await?;
             let rows = utxos.len();
-            // Spends this state already resolved go in with the rows; the
-            // rest are resolved below, like any other unresolved marker.
+            // Known spends go in with the rows; the rest are resolved below.
             let (kept, _) = known_and_needed(state, &utxos, &tip, reason);
             state.write().expect("state lock").rebuild(utxos, kept, tip);
             (rows, Tick::Rebuilt(reason))
@@ -385,8 +349,7 @@ pub async fn tick_in_steps<B: Backend>(
     };
     on_step(Step::Rows { rows, tick });
 
-    // Everything still unresolved, not just this fetch's: what an earlier,
-    // interrupted tick left is picked up here.
+    // Includes what an earlier, interrupted tick left.
     let needed = state.read().expect("state lock").unresolved_spends();
 
     let total = needed.len();
@@ -447,8 +410,7 @@ pub async fn tick_in_steps<B: Backend>(
         }
     }
     match failed {
-        // What resolved before the failure is kept; the rest stays in
-        // `unresolved_spends` for the next tick.
+        // Keep what resolved; the rest stays unresolved for the next tick.
         Some(e) => {
             if !batch.is_empty() {
                 state.write().expect("state lock").add_spends(batch);
@@ -459,7 +421,6 @@ pub async fn tick_in_steps<B: Backend>(
     }
 }
 
-/// The block of one spending tx; `None` when Floe can't find it.
 async fn read_block<B: Backend>(
     client: &mut B,
     metrics: Option<&Metrics>,
@@ -473,8 +434,7 @@ async fn read_block<B: Backend>(
     Ok((hash, found))
 }
 
-/// The blocks of the `needed` spending txs. One Floe can't find is left
-/// out (the ledger-tip fallback applies), with a warning.
+/// One Floe can't find is left out (ledger-tip fallback).
 async fn fetch_spends<B: Backend>(
     client: &mut B,
     metrics: Option<&Metrics>,
@@ -549,7 +509,6 @@ mod tests {
         }
     }
 
-    /// An unspent, well-formed channel output created at `height`.
     fn channel_utxo(tag: u8, height: u64) -> Utxo {
         let constants = Constants::new(
             Tag::from(vec![tag]),
@@ -588,14 +547,11 @@ mod tests {
 
     enum Step {
         Ok(Vec<Utxo>, ChainPoint),
-        /// Floe's typed `SearchUtxos` error about `since`.
         Op(floe_client::search_utxos::Error),
         Err(&'static str),
     }
 
-    /// Answers `search_utxos` from a script and records each call's
-    /// `since_slot`.
-    /// Also answers `read_tx` from `blocks`, recording each hash asked for.
+    /// Scripted `search_utxos` (records `since_slot`); `read_tx` from `blocks`.
     #[derive(Default)]
     struct Fake {
         script: VecDeque<Step>,
@@ -908,7 +864,6 @@ mod tests {
         assert_eq!(i.client.calls[5..], [Some(2100), Some(2050)]);
     }
 
-    /// `channel_utxo`, spent by `tx`: its line ends at `tx`'s block.
     fn spent_utxo(tag: u8, height: u64, tx: [u8; 32]) -> Utxo {
         Utxo {
             spent_by: Some(tx),

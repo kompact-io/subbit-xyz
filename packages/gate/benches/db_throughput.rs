@@ -1,4 +1,4 @@
-//! Throughput benchmarks for `Db` under the relaxed-durability design.
+//! `Db` per-call write cost under the relaxed-durability design.
 //!
 //! Run with: `cargo bench --bench db_throughput`
 use std::time::Duration;
@@ -8,10 +8,6 @@ use tempfile::NamedTempFile;
 
 use subbit_gate::db::{self, BufferConfig, Db, ExposureConfig};
 use subbit_gate::{Aux, Backing, Bucket, Channel, Keytag};
-
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 fn sample_key(i: u64) -> Keytag {
     let mut buf = vec![0u8; 35];
@@ -30,9 +26,8 @@ fn sample_channel(spent: u64) -> Channel {
     )
 }
 
-/// Mostly-small amounts with occasional larger ones, so the exposure
-/// policy exercises both untouched `None` commits and forced
-/// checkpoints. Tune to your real traffic shape.
+/// Mostly small, occasionally large: exercises both `None` commits and
+/// forced checkpoints.
 fn mixed_amount(i: u64) -> u64 {
     if i.is_multiple_of(50) { 1_000 } else { 5 }
 }
@@ -48,12 +43,8 @@ fn open_db(exposure: ExposureConfig) -> (NamedTempFile, Db) {
     (file, db)
 }
 
-/// A buffer config whose thresholds are effectively unreachable within
-/// a single benchmark run -- these benches measure `update`/
-/// `update_exposed`'s own per-call cost, not the buffer's size/time
-/// flush trigger, so every call here still does its own flush via
-/// `note_exposed_write`/an explicit `checkpoint()`, exactly as before
-/// buffering existed.
+/// Never reached in a run: measure per-call cost, not the buffer's flush
+/// trigger.
 fn config_never_flushes_buffer() -> BufferConfig {
     BufferConfig {
         max_pending: u64::MAX,
@@ -61,8 +52,6 @@ fn config_never_flushes_buffer() -> BufferConfig {
     }
 }
 
-/// A config whose thresholds are effectively unreachable within a single
-/// benchmark run — `update_exposed` never forces a checkpoint on its own.
 fn config_never_checkpoints() -> ExposureConfig {
     ExposureConfig {
         max_cumulative_exposure: u64::MAX,
@@ -71,9 +60,6 @@ fn config_never_checkpoints() -> ExposureConfig {
     }
 }
 
-/// A config where every single exposed write exceeds the cap, forcing a
-/// checkpoint every time — the exposure-path equivalent of "always
-/// durable."
 fn config_always_checkpoints() -> ExposureConfig {
     ExposureConfig {
         max_cumulative_exposure: 0,
@@ -82,11 +68,8 @@ fn config_always_checkpoints() -> ExposureConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// upsert / update: never touch the exposure lock, always `Durability::None`.
-// No config axis to vary — these measure the relaxed-write floor, and a
-// manual-checkpoint variant to show the durable ceiling for comparison.
-// ---------------------------------------------------------------------------
+// upsert / update never touch exposure: the relaxed-write floor, plus a
+// checkpoint-every-write variant as the durable ceiling.
 
 fn bench_upsert(c: &mut Criterion) {
     let mut group = c.benchmark_group("upsert");
@@ -105,9 +88,6 @@ fn bench_upsert(c: &mut Criterion) {
         );
     });
 
-    // Manually forces a checkpoint after every write — simulates the old
-    // "always immediate" baseline now that durability isn't a per-write
-    // config choice for `upsert`.
     i = 0;
     group.bench_function("checkpoint_every_write", |b| {
         let (_file, db) = open_db(config_never_checkpoints());
@@ -164,10 +144,7 @@ fn bench_update(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// update_exposed: the one path that touches the exposure lock and can
-// force a checkpoint on its own. This is where the policy config matters.
-// ---------------------------------------------------------------------------
+// update_exposed: the one path that can force a checkpoint on its own.
 
 fn bench_update_exposed(c: &mut Criterion) {
     let mut group = c.benchmark_group("update_exposed");
@@ -215,9 +192,7 @@ fn bench_update_exposed(c: &mut Criterion) {
     group.finish();
 }
 
-// ---------------------------------------------------------------------------
-// checkpoint: cost of the bare fsync-only transaction in isolation.
-// ---------------------------------------------------------------------------
+// checkpoint: the bare fsync-only transaction.
 
 fn bench_checkpoint(c: &mut Criterion) {
     let mut group = c.benchmark_group("checkpoint");

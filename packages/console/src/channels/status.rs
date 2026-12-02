@@ -1,10 +1,6 @@
-//! A txo's status as seen by this particular consumer: whether it's
-//! theirs (`mine`), and which actions are currently available (`can`,
-//! filtered to the consumer-relevant subset of `Channel::can` --
-//! `Sub`/`Settle` are provider-only, out of Console's own scope).
-//! Decided once, here, so every frontend (the browser app, and
-//! whatever consumes this next) reads the answer instead of
-//! re-deriving it.
+//! A txo's status for this consumer: `mine`, and the consumer-relevant subset
+//! of `Channel::can` (`Sub`/`Settle` are provider-only). Decided once here so
+//! frontends don't re-derive it.
 
 use cardano_sdk::Input;
 use subbit_l1_dto::Constants;
@@ -38,11 +34,6 @@ pub fn statuses<'a>(
         .collect()
 }
 
-/// The subset of `Channel::can()` that's actually a consumer's own to
-/// act on -- `Sub`/`Settle` are provider-only, out of Console's own
-/// scope (see this module's own doc). `pub(crate)` so `channels::
-/// lineage` can attach the exact same decision to a line's own tip,
-/// rather than re-deriving it.
 pub(crate) fn consumer_can(channel: &Channel) -> Vec<Can> {
     channel
         .can()

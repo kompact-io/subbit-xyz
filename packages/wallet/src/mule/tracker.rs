@@ -1,7 +1,6 @@
-//! The sans-io core: what is in flight, when each tx is next due, and what an
-//! observation resolves. No I/O, no clock reads -- `at` is a `Duration` since
-//! an epoch the caller chose (so it works on wasm32, where `Instant::now`
-//! panics). `T` is whatever the caller needs to resubmit (a `Transaction`).
+//! Sans-io: what is in flight, when each tx is next due, what an observation
+//! resolves. `at` is a `Duration` since a caller-chosen epoch; `T` is what the
+//! caller needs to resubmit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -14,49 +13,71 @@ use super::policy::Policy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
-    /// The tx was seen on chain.
     Landed,
-    /// Inputs were spent by another tx, or stayed absent: it can never land. `inputs` are the
-    /// ones responsible, so whoever built it knows which intents to drop.
-    Dead { inputs: BTreeSet<Input> },
+    /// Inputs spent by another tx, or stayed absent. `inputs` are the culprits, so the
+    /// builder knows which intents to drop.
+    Dead {
+        inputs: BTreeSet<Input>,
+    },
     /// `Policy::give_up_after` elapsed with neither.
     TimedOut,
-    /// Too big, or over the script budget: only a smaller tx can land. `bytes` is set when
-    /// the backend named the size it measured and the ceiling.
-    Oversize { bytes: Option<Overrun> },
-    /// The backend refused it for a reason resubmitting cannot change.
+    /// Too big or over the script budget. `bytes` is set when the backend named the size
+    /// and ceiling.
+    Oversize {
+        bytes: Option<Overrun>,
+    },
     Refused(String),
-    /// The backend had no room for it on its first submit (a full mempool), so it was
-    /// never accepted and is no longer tracked. Backpressure: the caller holds it and
-    /// whatever it would have sent next until a later call.
+    /// Full mempool on first submit: never accepted, no longer tracked. Backpressure: the
+    /// caller holds it and what would follow until a later call.
     Busy,
+}
+
+/// How a resolution reads in a log line or an error: inputs as `<tx>#<ix>`, never `Debug`'s
+/// `Hash(Hash<32>("..."))`.
+impl std::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Resolution::Landed => f.write_str("landed"),
+            Resolution::Dead { inputs } => {
+                f.write_str("dead, inputs spent: [")?;
+                for (i, input) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}#{}", input.transaction_id(), input.output_index())?;
+                }
+                f.write_str("]")
+            }
+            Resolution::TimedOut => f.write_str("timed out"),
+            Resolution::Oversize { bytes: None } => f.write_str("oversize"),
+            Resolution::Oversize {
+                bytes: Some(Overrun { supplied, limit }),
+            } => write!(f, "oversize ({supplied} > {limit} bytes)"),
+            Resolution::Refused(message) => write!(f, "refused: {message}"),
+            Resolution::Busy => f.write_str("busy"),
+        }
+    }
 }
 
 /// What a resubmission of a tracked tx came back as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Accepted,
-    /// The backend already has it.
     AlreadyKnown,
-    /// The backend doesn't know a named input: evidence, so observe now.
+    /// Evidence: observe now.
     MissingInput,
-    /// Valid, but not yet: resubmit once the validity interval opens.
     NotYetValid(Duration),
-    /// Nothing was decided (the backend could not be reached): try again.
     Unavailable,
-    /// No room at the backend (a full mempool). Ends a tx never accepted (`Resolution::Busy`);
-    /// one already accepted is just tried again later, like `Unavailable`.
+    /// Full mempool. Ends a tx never accepted (`Resolution::Busy`); an accepted one is
+    /// retried like `Unavailable`.
     Busy,
-    /// Resubmitting cannot help: the tx is resolved now.
     Terminal(Resolution),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
-    /// Txs positively seen on chain (e.g. a utxo of theirs appeared).
     pub landed: BTreeSet<Hash<32>>,
-    /// Per-input status. An input that was not asked about is simply absent
-    /// from the map and is never presumed missing.
+    /// An input not asked about is absent here and never presumed missing.
     pub status: BTreeMap<Input, InputStatus>,
 }
 
@@ -110,7 +131,7 @@ impl<T> Tracker<T> {
         self.txs.get(id).map(|e| &e.payload)
     }
 
-    /// Every input (collateral included) covered by an unresolved tx.
+    /// Collateral included.
     pub fn inputs(&self) -> BTreeSet<Input> {
         self.txs
             .values()
@@ -136,7 +157,6 @@ impl<T> Tracker<T> {
         self.next_observe = at + self.policy.poll.delay(0);
     }
 
-    /// Txs whose resubmission is due.
     pub fn due_resubmits(&self, at: Duration) -> Vec<Hash<32>> {
         self.txs
             .iter()
@@ -145,8 +165,7 @@ impl<T> Tracker<T> {
             .collect()
     }
 
-    /// Records how an attempt, the first or a later one, came back. A terminal outcome
-    /// resolves the tx on the spot.
+    /// A terminal outcome resolves the tx on the spot.
     pub fn resubmitted(
         &mut self,
         id: &Hash<32>,
@@ -192,7 +211,6 @@ impl<T> Tracker<T> {
         !self.txs.is_empty() && at >= self.next_observe
     }
 
-    /// Resolves what `obs` settles, then expires anything past its deadline.
     pub fn observe(&mut self, obs: &Observation, at: Duration) -> Vec<(Hash<32>, Resolution)> {
         let mut resolved = Vec::new();
         for id in self.txs.keys().copied().collect::<Vec<_>>() {
@@ -236,7 +254,6 @@ impl<T> Tracker<T> {
         resolved
     }
 
-    /// Times out whatever has outlived `Policy::give_up_after`.
     pub fn expire(&mut self, at: Duration) -> Vec<(Hash<32>, Resolution)> {
         let Some(limit) = self.policy.give_up_after else {
             return Vec::new();
@@ -256,7 +273,6 @@ impl<T> Tracker<T> {
             .collect()
     }
 
-    /// The earliest time something is due, for the caller to sleep until.
     pub fn next_wakeup(&self) -> Option<Duration> {
         let mut t = self
             .txs

@@ -7,29 +7,18 @@ use core::{
 
 use crate::ParseError;
 
-/// A relative amount of time: a thin newtype over `std::time::Duration`,
-/// purely to carry this crate's own serde/cbor encoding (milliseconds,
-/// as a bare `u64`). Opposite number to [`Instant`], an *absolute*
-/// point in time.
+/// Relative span. Newtype over `std::time::Duration` only to fix the wire
+/// encoding: bare `u64` milliseconds.
 #[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct Duration(time::Duration);
 
-/// A point in time: milliseconds since the Posix epoch -- the same
-/// quantity `std::time::SystemTime::duration_since(UNIX_EPOCH)` would
-/// hand back, stored directly rather than going through `SystemTime`
-/// itself (`SystemTime`/`std::time::Instant` are both platform clock
-/// types with no raw constructor from a stored/decoded value, and
-/// `SystemTime` in particular is a known wasm trouble spot -- this
-/// crate never touches either, every `now()` lives in a caller with
-/// its own wasm-safe clock access, e.g. `web_time`, which then hands
-/// this type a plain millis value).
+/// Absolute time: milliseconds since the Posix epoch. Not `SystemTime`
+/// (no raw constructor, wasm trouble); callers read their own wasm-safe
+/// clock and hand in millis.
 ///
-/// Opposite number to [`Duration`], a *relative* span:
-/// `Instant + Duration = Instant`, `Instant - Duration = Instant`,
-/// `Instant - Instant = Duration`. Adding or scaling two `Instant`s
-/// together is never meaningful, so neither is implemented -- the same
-/// shape `std::time::SystemTime`'s own arithmetic takes.
+/// Arithmetic mirrors `SystemTime`: abs ± rel = abs, abs - abs = rel;
+/// no abs + abs or n * abs.
 #[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct Instant(time::Duration);
@@ -52,8 +41,6 @@ macro_rules! millis_wire {
             }
         }
 
-        /// Deref onto `std::time::Duration` so read-only methods
-        /// (`as_millis`, `as_secs`, ...) need no explicit conversion.
         impl Deref for $ty {
             type Target = time::Duration;
 
@@ -68,17 +55,12 @@ macro_rules! millis_wire {
             }
         }
 
-        /// The idiomatic way in: wrapping a `std::time::Duration` this
-        /// crate didn't itself produce (e.g. one measured via
-        /// `web_time`/`std::time::SystemTime::duration_since`).
         impl From<time::Duration> for $ty {
             fn from(value: time::Duration) -> Self {
                 Self(value)
             }
         }
 
-        /// The idiomatic way out: handing this back to an API that
-        /// wants a plain `std::time::Duration`.
         impl From<$ty> for time::Duration {
             fn from(value: $ty) -> Self {
                 value.0
@@ -156,11 +138,7 @@ macro_rules! millis_wire {
 millis_wire!(Duration);
 millis_wire!(Instant);
 
-/// Parsing a relative span from a string slice with a unit postfix
-/// (e.g. "210s"). No equivalent exists for `Instant`: an absolute
-/// instant has no natural short-hand text form, every caller that
-/// needs one resolves it from a parsed `Duration` plus `now()` instead
-/// (see e.g. `subbit_cli::ui::prompt::prompt_relative_duration`).
+/// e.g. "210s". Units: ms, s, min, h.
 impl FromStr for Duration {
     type Err = ParseError;
 
@@ -191,7 +169,6 @@ impl FromStr for Duration {
     }
 }
 
-/// `rel + rel = rel`, via `std::time::Duration`'s own `Add`.
 impl Add for Duration {
     type Output = Duration;
 
@@ -200,7 +177,6 @@ impl Add for Duration {
     }
 }
 
-/// `rel - rel = rel`, via `std::time::Duration`'s own `Sub`.
 impl Sub for Duration {
     type Output = Duration;
 
@@ -209,7 +185,6 @@ impl Sub for Duration {
     }
 }
 
-/// `n * rel = rel`, via `std::time::Duration`'s own `Mul<u32>`.
 impl Mul<u32> for Duration {
     type Output = Duration;
 
@@ -218,7 +193,6 @@ impl Mul<u32> for Duration {
     }
 }
 
-/// `rel * n = rel`.
 impl Mul<Duration> for u32 {
     type Output = Duration;
 
@@ -227,8 +201,6 @@ impl Mul<Duration> for u32 {
     }
 }
 
-/// `abs + rel = abs` -- the same shape `std::time::SystemTime`'s own
-/// `Add<Duration>` takes, via `std::time::Duration`'s own `Add`.
 impl Add<Duration> for Instant {
     type Output = Instant;
 
@@ -237,7 +209,6 @@ impl Add<Duration> for Instant {
     }
 }
 
-/// `rel + abs = abs`.
 impl Add<Instant> for Duration {
     type Output = Instant;
 
@@ -246,8 +217,6 @@ impl Add<Instant> for Duration {
     }
 }
 
-/// `abs - rel = abs`, mirroring `std::time::SystemTime`'s own
-/// `Sub<Duration>`.
 impl Sub<Duration> for Instant {
     type Output = Instant;
 
@@ -256,12 +225,7 @@ impl Sub<Duration> for Instant {
     }
 }
 
-/// `abs - abs = rel`: the one way to turn two instants back into a
-/// span, mirroring `std::time::SystemTime::duration_since` (infallible
-/// here, unlike `SystemTime`'s own, since this crate's `Instant` can't
-/// go backwards the way a real wall clock can). Deliberately no
-/// `abs + abs` or `n * abs` -- neither is ever meaningful, so neither
-/// is implemented (see this module's own doc).
+/// Panics if `rhs` is later than `self`; see [`Instant::saturating_sub`].
 impl Sub for Instant {
     type Output = Duration;
 
@@ -271,15 +235,12 @@ impl Sub for Instant {
 }
 
 impl Instant {
-    /// Like `Instant::sub` (`abs - abs = rel`), but saturates to a
-    /// zero `Duration` instead of panicking when `earlier` is actually
-    /// later than `self`.
+    /// Zero instead of panicking when `earlier` is later than `self`.
     pub fn saturating_sub(self, earlier: Instant) -> Duration {
         Duration(self.0.saturating_sub(earlier.0))
     }
 
-    /// `abs - rel = abs`, but `None` rather than panicking when `span`
-    /// would push the result before the epoch.
+    /// `None` rather than panicking before the epoch.
     pub fn checked_sub(self, span: Duration) -> Option<Instant> {
         self.0.checked_sub(span.0).map(Instant)
     }

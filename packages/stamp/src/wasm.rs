@@ -7,8 +7,7 @@ pub struct JsStamp(Stamp);
 
 #[wasm_bindgen]
 impl JsStamp {
-    /// `signing_key`: 32 raw ed25519 seed bytes. `tag`: opaque tag bytes.
-    /// `ttl_relative_secs`: Pop TTL in seconds.
+    /// `signing_key`: 32 raw ed25519 seed bytes. `ttl_relative_secs`: Pop TTL.
     #[wasm_bindgen(constructor)]
     pub fn new(signing_key: &[u8], tag: &[u8], ttl_relative_secs: u64) -> Result<JsStamp, JsError> {
         let key: [u8; 32] = signing_key
@@ -21,24 +20,20 @@ impl JsStamp {
         Ok(JsStamp(Stamp::new(id, ttl)))
     }
 
-    /// Base64 request envelope for spending `cost`. Send it yourself
-    /// (fetch/XHR), then pass the reply to `response`.
+    /// Base64 request envelope; send it yourself, then pass the reply to `response`.
     #[wasm_bindgen(js_name = spend)]
     pub fn spend(&mut self, cost: u64) -> String {
         vanilla::request(&mut self.0, cost)
     }
 
-    /// Apply a base64 response envelope. Throws on decode/verify failure.
     #[wasm_bindgen(js_name = response)]
     pub fn response(&mut self, envelope: &str) -> Result<(), JsError> {
         vanilla::response(&mut self.0, envelope).map_err(|e| JsError::new(&e.to_string()))
     }
 
-    /// Apply a *failed* reply, whose envelope rides in the body as raw CBOR
-    /// (`bytes`), with the HTTP `status` it came with. A gate refusal carries
-    /// the channel's current status, so a page that is behind (fresh load,
-    /// another tab) syncs from it and can retry. Always throws, with the
-    /// refusal's reason, unless the reply turns out to be a success.
+    /// A failed reply: raw CBOR body plus HTTP status. A gate refusal carries the
+    /// channel status, so a page that is behind (fresh load, another tab) resyncs and
+    /// can retry. Always throws, unless the reply turns out to be a success.
     #[wasm_bindgen(js_name = failure)]
     pub fn failure(&mut self, status: u16, bytes: &[u8]) -> Result<(), JsError> {
         vanilla::response_failure(&mut self.0, status, bytes)
@@ -50,8 +45,7 @@ impl JsStamp {
         self.0.committed().unwrap_or(0)
     }
 
-    /// Cache a catalog learned some other way (e.g. a `.well-known/subbit`
-    /// fetch). `catalog_json` is a JSON-encoded `Catalog`.
+    /// `catalog_json`: a JSON `Catalog`, e.g. from `.well-known/subbit`.
     #[wasm_bindgen(js_name = setCatalog)]
     pub fn set_catalog(&mut self, catalog_json: &str) -> Result<(), JsError> {
         let catalog: subbit_l2_dto::Catalog =
@@ -61,8 +55,7 @@ impl JsStamp {
             .map_err(|e| JsError::new(&e.to_string()))
     }
 
-    /// The cached catalog, JSON-encoded for the JS side to `JSON.parse`
-    /// and present for consent. `None` if nothing's been cached yet.
+    /// JSON, for the JS side to present for consent.
     #[wasm_bindgen(js_name = catalog)]
     pub fn catalog(&self) -> Option<String> {
         self.0

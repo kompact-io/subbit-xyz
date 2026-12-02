@@ -1,13 +1,5 @@
-//! `Wallet` backed by a raw signing key held in-process, plus a
-//! `floe_client::Backend` for chain I/O -- shared, not owned: see this
-//! struct's own field doc. Single address (no HD derivation, no
-//! multiple accounts), single optional delegation credential, per
-//! `plan-embedded-wallet.md`'s scope.
-//!
-//! Where the key/delegation come from is `crate::store::Store`'s job,
-//! not this module's -- `Embedded::from_store` is the only place the
-//! two meet, and it's a thin, fallible lookup, not a dependency in
-//! either direction (`Store` doesn't know `Embedded` exists).
+//! `Wallet` over an in-process signing key and a `floe_client::Backend`.
+//! Single address, no HD derivation, optional delegation credential.
 
 use std::collections::BTreeMap;
 
@@ -40,12 +32,7 @@ impl crate::wallet::Classify for Error {
     }
 }
 
-/// Pure address derivation -- no `Backend`, no key material beyond a
-/// payment credential, so callers that only need "what address does
-/// this key have" (e.g. `subbit-console`'s own wallet tab, previewing
-/// an address before any `Embedded`/`Backend` exists at all) can use
-/// this directly instead of duplicating it. `Embedded::change_address`
-/// is this plus nothing else.
+/// Usable before any `Embedded`/`Backend` exists (e.g. previewing an address).
 pub fn derive_address(
     network: NetworkId,
     credential: &Credential,
@@ -58,21 +45,13 @@ pub fn derive_address(
     address.into()
 }
 
-/// This key's payment credential -- `Credential::from_key(Hash::<28>::
-/// new(verification_key))`, named so callers don't have to remember the
-/// exact hash construction (same reasoning as `derive_address` above).
 pub fn credential_of(verification_key: VerificationKey) -> Credential {
     Credential::from_key(Hash::<28>::new(verification_key))
 }
 
 pub struct Embedded<B: Backend> {
-    /// Shared, caller-supplied -- this struct never constructs its own
-    /// connection. Whoever integrates `Embedded` (console, a CLI, a
-    /// test) is responsible for reusing one `Backend` instance across
-    /// every Floe-talking thing it owns, not reconnecting per call --
-    /// this field being taken by value at construction, rather than
-    /// e.g. a base-URL string `Embedded` would connect from itself, is
-    /// what enforces that by construction.
+    /// Caller-supplied, never constructed here: integrators reuse one
+    /// connection rather than reconnecting per call.
     backend: B,
     signing_key: SigningKey,
     verification_key: VerificationKey,
@@ -100,9 +79,7 @@ impl<B: Backend> Embedded<B> {
         }
     }
 
-    /// Fails only when `store.signing_key` is unset -- a `Store` with
-    /// no key configured yet has nothing to build an `Embedded` wallet
-    /// from.
+    /// Fails only when `store.signing_key` is unset.
     pub fn from_store(store: &Store, backend: B, network: NetworkId) -> Result<Self, Error> {
         let signing_key = store
             .signing_key

@@ -1,7 +1,5 @@
-//! The `Mule`'s time: a monotonic offset from creation (so it works on wasm32,
-//! where `std::time::Instant` panics, and native alike) plus how to wait.
-//! Waiting is the one thing that differs between tokio and a browser, so the
-//! caller supplies it once, here, as a plain function -- no runtime type
+//! The `Mule`'s monotonic time (offset from creation; `std::time::Instant`
+//! panics on wasm32) and a caller-supplied sleep, so no runtime type
 //! parameter leaks into `Mule`.
 
 use std::future::Future;
@@ -52,14 +50,13 @@ impl Clock {
         }
     }
 
-    /// The real clock, sleeping with tokio.
     #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
     pub fn tokio() -> Self {
         Self::real(|d| Box::pin(tokio::time::sleep(d)))
     }
 
-    /// A clock that moves only when [`advance`](Self::advance)d, and whose
-    /// sleeping advances it. For tests; clones share the same time.
+    /// Moves only via [`advance`](Self::advance) or sleeping. For tests;
+    /// clones share the same time.
     pub fn manual() -> Self {
         Self {
             time: Time::Manual(Arc::new(AtomicU64::new(0))),
@@ -74,7 +71,7 @@ impl Clock {
         }
     }
 
-    /// Moves a manual clock forward; does nothing to a real one.
+    /// No-op on a real clock.
     pub fn advance(&self, d: Duration) {
         if let Time::Manual(ns) = &self.time {
             ns.fetch_add(d.as_nanos() as u64, Ordering::SeqCst);

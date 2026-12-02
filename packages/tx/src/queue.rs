@@ -40,9 +40,8 @@ pub enum BuildError {
     Fuel(#[from] fuel::SelectError),
     #[error("cannot balance tx: {0}")]
     Balancing(String),
-    /// The batch runs a script but no plain utxo of at least `min` lovelace is free to back
-    /// it. Usually transient: the wallet's only big-enough utxo is locked by one of its own
-    /// in-flight txs and comes back (as change) once that tx lands.
+    /// Usually transient: the only big-enough utxo is locked by an in-flight tx and comes
+    /// back as change when it lands.
     #[error("no collateral: no free plain utxo of at least {min} lovelace")]
     NoCollateral { min: u64 },
     #[error("nothing eligible to pick")]
@@ -61,63 +60,40 @@ pub struct BuildConfig {
     pub max_tx_size: usize,
     pub min_collateral_value: u64,
     pub fee_buffer: Lovelace,
-    /// If the scripts exceed the ExUnits budget, the next attempt's budget is
-    /// `attempt_max * shrink_factor / 256`. (A size overrun shrinks by the overrun itself, see
-    /// [`back_off`].) 0 turns both shrinks off: an overrun is an error.
+    /// ExUnits overrun: next budget is `attempt_max * shrink_factor / 256`. (Size overruns
+    /// use [`back_off`].) 0 turns both off: an overrun is an error.
     pub shrink_factor: u8,
-    /// How many times `build` will shrink-and-retry (via `backoff`)
     pub retries: u8,
-    /// How many fuel utxos the wallet at `Settings::fuel_address` keeps. A fuel utxo is
-    /// a plain one of at least `fuel_lovelace`: enough to fuel a build and be its
-    /// collateral. Each tx in flight locks the fuel it spends until it lands, so this is
-    /// how many txs that wallet can have in flight at once.
+    /// Fuel utxos (plain, `>= fuel_lovelace`) kept at `Settings::fuel_address`: how many
+    /// txs can be in flight, since each locks its fuel until it lands.
     ///
-    /// While the fuel passed to `build` holds fewer, the tx pays the wallet new ones out
-    /// of what its channel inputs release (a `Sub`'s gain, a `Settle`'s payout), one
-    /// `fuel_lovelace` each. Once it holds enough, it stops: everything else goes to the
-    /// change address. A tx never spends fuel to make fuel, and one that releases nothing
-    /// (an `Open`, an `Add`) pays nothing. 0 (the default) never tops up.
-    ///
-    /// The fuel passed to `build` leaves out what is in flight, so while txs are in
-    /// flight the wallet can end up a few over.
+    /// When short, a tx tops up from what its channel inputs release (`Sub` gain, `Settle`
+    /// payout), one `fuel_lovelace` each; never from fuel, so `Open`/`Add` pay nothing.
+    /// In-flight fuel isn't counted, so the wallet can end up a few over. 0: never.
     #[cfg_attr(feature = "serde", serde(default))]
     pub fuel_utxos: usize,
 }
 
-/// Cardano's protocol-wide `maxTxSize` -- unchanged since Alonzo,
-/// identical on preprod and mainnet. The real, hard ceiling -- not a
-/// usable default on its own; see `default_max_tx_size`.
+/// Protocol `maxTxSize` (preprod and mainnet). Hard ceiling; see `default_max_tx_size`.
 pub const MAX_TX_SIZE: usize = 16_384;
 
-/// Fixed slack on top of the one wallet witness `default_max_tx_size` already reserves,
-/// covering the other costs `Accounting` deliberately has no opinion on (its own doc:
-/// "no opinion on fuel, collateral, or change") -- one collateral input and one change
-/// output, always present whenever any Will is in the batch, plus a few bytes of CBOR
-/// integer-width rounding (e.g. the fee field crossing a byte-width boundary). Measured
-/// live: a real claim batch still came in 4 bytes over with zero slack here; this is
-/// deliberately generous rather than exact, same spirit as the witness margin itself.
+/// Slack for what `accounting` leaves out (collateral input, change output, CBOR int-width
+/// rounding). Deliberately generous: a live claim batch came in 4 bytes over with none.
 const EXTRA_MARGIN: usize = 150;
 
-/// Lovelace fuel selection reserves for the change output on top of `fee_buffer`. Every
-/// build has one change output, and an ada-only output's min-UTxO is about 0.98 ADA, so
-/// `fee_buffer` alone is not enough once the real fee approaches it: a saturated script
-/// batch (near the ExUnits ceiling) cost about 2.02 ADA live (canary stage 4) and left
-/// 977,980 lovelace of change against a 978,370 minimum, failing the build.
+/// Reserved for the change output on top of `fee_buffer` (ada-only min-UTxO ~0.98 ADA):
+/// a saturated script batch's ~2 ADA fee otherwise leaves change under the minimum.
 const MIN_CHANGE: Lovelace = 1_000_000;
 
-/// The size `tx` will have once signed: what is built carries no key witnesses, and each
-/// required signer adds one (canary: one per consumer whose Close or Add is in the batch).
-/// The wallet's own witness is not counted here: [`default_max_tx_size`] reserves it.
-/// Measured unsigned, a batch of 48 Opens and 16 consumer Wills passed this check and the
-/// node refused it as over 16,384 bytes (endurance, 27 Nov).
+/// Size once signed: one vkey witness per required signer. The wallet's own is reserved by
+/// [`default_max_tx_size`]. Checking unsigned size let oversize txs through.
 fn signed_size(tx: &Transaction<ReadyForSigning>, signers: usize) -> usize {
     tx.to_cbor().len() + signers * step::vkey_witness_bytes()
 }
 
-/// The one size back-off: `attempt` shrunk by how far `supplied` overran `limit`, less 5% for
-/// safety, and always by at least one byte. Both the local check in [`Queue::build_within`]
-/// (the measured signed size) and a node's size rejection (the size it measured) use it:
-/// every retry shrinks by the gap, never by a byte at a time. Never below 1.
+/// The one size back-off, for both the local check in [`Queue::build_within`] and a node's
+/// size rejection: shrink `attempt` by the overrun ratio less 5%, by at least one byte,
+/// never below 1.
 pub fn back_off(attempt: usize, supplied: usize, limit: usize) -> usize {
     let scaled = attempt as u128 * limit as u128 * 95 / (supplied.max(1) as u128 * 100);
     (scaled as usize).clamp(1, attempt.saturating_sub(1).max(1))
@@ -141,8 +117,7 @@ impl Default for BuildConfig {
 }
 
 impl BuildConfig {
-    /// Selects fuel inputs to cover whatever `produced` needs beyond
-    /// `spent`, plus `fee_buffer`, plus `MIN_CHANGE` for the change output.
+    /// Covers `produced - spent + fee_buffer + MIN_CHANGE`.
     fn select_fuel(
         &self,
         fuel: &Utxos,
@@ -156,15 +131,13 @@ impl BuildConfig {
         Ok(fuel::select(&usable, &target)?)
     }
 
-    /// One fuel utxo's worth: enough to be collateral, and to cover a fee and the change
-    /// output when it is spent as fuel.
+    /// Enough to be collateral, or to cover a fee and change when spent as fuel.
     pub fn fuel_lovelace(&self) -> Lovelace {
         self.min_collateral_value.max(self.fee_buffer + MIN_CHANGE)
     }
 
-    /// How many fuel utxos a tx should pay the fuel wallet: what `fuel` is short of
-    /// `fuel_utxos`, capped by what `released` (the lovelace the channel inputs give up,
-    /// net of the channel outputs) can fund beyond the fee reserve.
+    /// Shortfall against `fuel_utxos`, capped by what `released` (channel inputs net of
+    /// channel outputs) funds beyond the fee reserve.
     fn fuel_top_up(&self, fuel: &Utxos, released: Lovelace) -> usize {
         let piece = self.fuel_lovelace();
         let have = collateral_candidates(fuel)
@@ -177,9 +150,7 @@ impl BuildConfig {
             .min(affordable as usize)
     }
 
-    /// One plain utxo of at least `min_collateral_value` -- `[]` when
-    /// no script runs at all (a pure `Open` batch), `NoCollateral` when
-    /// a script runs and nothing qualifies.
+    /// `[]` when no script runs (a pure `Open` batch).
     fn select_collateral(&self, has_wills: bool, fuel: &Utxos) -> Result<Vec<Input>, BuildError> {
         if !has_wills {
             return Ok(Vec::new());
@@ -194,10 +165,7 @@ impl BuildConfig {
     }
 }
 
-/// The slow-changing part of a `Queue`: network, policy, reference
-/// script, change address. A `Queue` lives as long as its owner: only what the chain
-/// showed (`utxos`/`channels`) is ever replaced, by `Queue::replace_utxos`. The staged and
-/// in-flight batches are the queue's own record of what has been asked and sent.
+/// The slow-changing part of a `Queue`.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Settings {
@@ -205,10 +173,8 @@ pub struct Settings {
     build_config: BuildConfig,
     reference_utxo: Option<(Input, Output)>,
     change_address: Option<Address<kind::Any>>,
-    /// The paying wallet's own address, which `BuildConfig::fuel_utxos` keeps topped up
-    /// with fuel utxos. Only needed when the change goes somewhere else (`subbit-claim`
-    /// sends its change, proceeds included, to the provider's main wallet). Unset, no tx
-    /// tops anything up.
+    /// Kept topped up per `BuildConfig::fuel_utxos`. Only needed when change goes elsewhere
+    /// (`subbit-claim` sends it to the provider's main wallet). Unset: no top-ups.
     #[cfg_attr(feature = "serde", serde(default))]
     fuel_address: Option<Address<kind::Any>>,
 }
@@ -289,16 +255,17 @@ impl Default for Settings {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Ref {
+    /// A keytag (`Constants::keytag`): whichever utxo backs the channel, re-resolved at
+    /// every pick.
     ById(String),
+    /// Pinned to this exact utxo.
     ByInput(Input),
 }
 
-/// What `Queue::forget_spent` did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Forgotten {
-    /// Channel utxos taken out of the view.
     pub channels: usize,
-    /// Wants pinned to those utxos (`Ref::ByInput`), dropped with them.
+    /// `Ref::ByInput` wants pinned to those utxos.
     pub dropped: BTreeMap<Ref, Want>,
 }
 
@@ -324,10 +291,7 @@ impl Batch {
     }
 }
 
-/// What `pick` selected, plus the `Bounds` it was selected against and
-/// the `Will`s derived for `batch.wants` at that moment -- all three
-/// always set together, so they live together. `wills` is computed
-/// once, here, not re-derived by every assembly step that needs it.
+/// What `pick` selected, with the `Bounds` and the `Will`s derived under them.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct Picked {
@@ -345,8 +309,7 @@ impl Picked {
         self.batch.is_empty()
     }
 
-    /// Total value of `wills`' own existing channel utxos, looked up
-    /// in `utxos` (the caller's -- `Picked` doesn't own that map).
+    /// Value of the channel utxos the `wills` spend.
     fn spent(&self, utxos: &BTreeMap<Input, Output>) -> Value<u64> {
         self.wills.keys().filter_map(|input| utxos.get(input)).fold(
             Value::new(0),
@@ -403,11 +366,9 @@ impl Queue {
         Ok(())
     }
 
-    /// Replaces what the chain showed: the utxo set, and the channels derived from it. This
-    /// is how a refresh reaches a long-lived queue. Everything the queue holds on its own
-    /// account is left alone: staged `Open`s and wants, what is in flight, the settings. A
-    /// want whose utxo is gone stays staged: `pick` skips it and `evict_invalid` removes it.
-    /// Anything picked but not yet built goes back to staged first.
+    /// How a refresh reaches a long-lived queue: replaces only the chain view. Staged,
+    /// in-flight and settings stay; a picked batch is unpicked. A want whose utxo is gone
+    /// stays staged: `pick` skips it, `evict_invalid` removes it.
     ///
     /// All or nothing: if an output is not a channel, the previous view is kept.
     pub fn replace_utxos(&mut self, utxos: BTreeMap<Input, Output>) -> Result<(), Error> {
@@ -418,10 +379,8 @@ impl Queue {
         Ok(())
     }
 
-    /// Drops every tracked channel for which `pred` returns false,
-    /// along with any staged want against it -- resolved *before* the
-    /// channel's removed, so a `Ref::ById` want currently backed by a
-    /// dropped channel is caught too, not just a frozen `ByInput` one.
+    /// Also drops staged wants against them, resolved before removal so `ById` ones are
+    /// caught too.
     pub fn keep_if(&mut self, pred: impl Fn(&Channel) -> bool) {
         let drop: Vec<Input> = self
             .channels
@@ -453,32 +412,23 @@ impl Queue {
         &self.channels
     }
 
-    /// A `Close`/`Elapse` staged want never resolves here (no real `bounds`
-    /// is available before `pick`) -- it's still staged (see `has_staged`),
-    /// just not representable as a concrete `Will` yet.
+    /// Excludes staged `Close`/`Elapse`: no `Will` until `pick` gives real bounds.
     pub fn wills(&self) -> BTreeMap<Input, Will> {
         wills_for(&self.batch.wants, &self.channels, &Bounds::default())
     }
 
-    /// Whether anything is staged at all -- unlike `wills().is_empty()`,
-    /// this doesn't go through per-want resolution, so a staged `Close`/
-    /// `Elapse` (unresolvable without a real `bounds`, see `wills`'s own
-    /// doc) still counts.
-    /// Every queued want, by how it was paired (`Ref`) -- unlike `wills`,
-    /// this includes a `Close`/`Elapse`, which has no `Will` until `pick`
-    /// gives it real bounds.
+    /// Unlike `wills`, includes `Close`/`Elapse`.
     pub fn wants(&self) -> &BTreeMap<Ref, Want> {
         &self.batch.wants
     }
 
+    /// Unlike `wills().is_empty()`, counts a staged `Close`/`Elapse`.
     pub fn has_staged(&self) -> bool {
         !self.batch.is_empty()
     }
 
-    /// Keytags of every channel with work still in the queue: staged, picked, or in a
-    /// submitted tx not yet finalized. Every failed submit puts its picks back, so a step
-    /// leaves this set only by landing (`finalize`) or by being dropped as stale. A
-    /// by-input want whose channel is no longer tracked has no keytag and is left out.
+    /// Channels with work staged, picked or in flight. A step leaves only by landing
+    /// (`finalize`) or being dropped as stale. An untracked `ByInput` want has no keytag.
     pub fn pending_keytags(&self) -> BTreeSet<String> {
         let batches = [&self.batch, &self.picked.batch]
             .into_iter()
@@ -494,32 +444,17 @@ impl Queue {
         keytags
     }
 
-    /// Pairs `want` to this exact utxo -- see `Ref::ByInput`'s own doc.
     pub fn propose(&mut self, input: Input, want: Want) -> Result<(), Error> {
         self.propose_ref(Ref::ByInput(input), want)
     }
 
-    /// Pairs `want` to whichever utxo currently backs the channel
-    /// identified by `keytag` (`iou_key.to_string() + tag.to_string()`,
-    /// same convention as `Channel::keytag`) -- re-resolved fresh at
-    /// every `pick_at`, not frozen at propose time. See `Ref::ById`'s
-    /// own doc.
     pub fn propose_by_id(&mut self, keytag: impl Into<String>, want: Want) -> Result<(), Error> {
         self.propose_ref(Ref::ById(keytag.into()), want)
     }
 
-    /// Shared body of `propose`/`propose_by_id` -- also used directly
-    /// by a caller (e.g. `Ctx::queue_refresh_txos`) re-staging wants
-    /// it drained from a prior `Queue` against a freshly rebuilt one,
-    /// preserving each want's original `Ref` kind rather than
-    /// collapsing it to whatever input it last resolved to.
     pub fn propose_ref(&mut self, r: Ref, want: Want) -> Result<(), Error> {
         let (_, channel) = resolve_ref(&r, &self.channels).ok_or(Error::MissingInput)?;
-        // No real `bounds` exists yet at propose time -- a `Close`/`Elapse`
-        // that's otherwise legal for this channel's stage comes back
-        // `Err(step::Error::Bound)` here (see `Channel::try_will`'s own
-        // doc), which isn't a reason to refuse staging it; only a genuine
-        // mismatch (wrong stage, bad IOU, ...) is.
+        // No bounds yet: `Bound` is "not yet decidable", not a refusal.
         if let Err(boxed) = channel.clone().try_will(want.clone(), &Bounds::default())
             && !matches!(boxed.1, step::Error::Bound { .. })
         {
@@ -529,8 +464,7 @@ impl Queue {
         Ok(())
     }
 
-    /// Removes whichever staged want currently resolves to `input`,
-    /// regardless of whether it was staged `ByInput` or `ById`.
+    /// Whether staged `ByInput` or `ById`.
     pub fn drop_intent(&mut self, input: &Input) -> Option<Want> {
         if let Some(want) = self.batch.wants.remove(&Ref::ByInput(input.clone())) {
             return Some(want);
@@ -547,24 +481,14 @@ impl Queue {
         self.batch.wants.remove(&matching)
     }
 
-    /// Removes the want queued under exactly `r`.
     pub fn drop_want(&mut self, r: &Ref) -> Option<Want> {
         self.batch.wants.remove(r)
     }
 
-    /// `inputs` were spent by a tx other than the one this queue built to spend them (a
-    /// concurrent `Sub`, say). A spent utxo is gone whoever spent it, so it leaves the
-    /// view now rather than at the next refresh. What that means for a want depends on how
-    /// it was staged:
-    ///
-    /// - `Ref::ByInput` is pinned to that exact utxo, so it goes too, and is returned.
-    /// - `Ref::ById` is about the channel, not the utxo, and the channel lives on in the
-    ///   spender's output. It stays staged, resolving to nothing (so `pick` skips it)
-    ///   until a refresh shows that successor, and is then built against it. Whether it
-    ///   still applies to the channel's new state is `evict_invalid`'s call, as for any
-    ///   want after a refresh.
-    ///
-    /// Inputs that are not channels (the wallet's fuel) are ignored.
+    /// `inputs` were spent by someone else's tx: they leave the view now, not at the next
+    /// refresh. `ByInput` wants go too and are returned. `ById` wants stay staged,
+    /// unresolved until a refresh shows the successor (`evict_invalid` then judges them).
+    /// Non-channel inputs are ignored.
     pub fn forget_spent(&mut self, inputs: &BTreeSet<Input>) -> Forgotten {
         let channels = inputs
             .iter()
@@ -587,11 +511,8 @@ impl Queue {
         self.batch.wants.clear();
     }
 
-    /// Drops every staged want that no longer validates against the
-    /// latest known channel state -- including a `Ref::ById` want
-    /// whose identity no longer matches *any* tracked channel at all
-    /// (the channel's genuinely gone), not just one whose exact input
-    /// vanished.
+    /// Drops staged wants that no longer validate, including `ById` ones whose channel is
+    /// gone entirely.
     pub fn evict_invalid(&mut self) -> BTreeMap<Ref, Want> {
         let dead: Vec<Ref> = self
             .batch
@@ -599,8 +520,7 @@ impl Queue {
             .iter()
             .filter(|(r, want)| match resolve_ref(r, &self.channels) {
                 None => true,
-                // Same tolerance as `propose_ref`: a `Close`/`Elapse` only
-                // pending on a `bounds` not yet known is not invalid.
+                // As in `propose_ref`: `Bound` is not invalid.
                 Some((_, channel)) => match channel
                     .clone()
                     .try_will((*want).clone(), &Bounds::default())
@@ -642,23 +562,15 @@ impl Queue {
         self.batch.opens.clear();
     }
 
-    /// Drains the queue into `self.picked`, in strict priority order
-    /// (`will_priority`, with every `Open` ranked below every `Will`
-    /// kind -- new business is never as urgent as rescuing an
-    /// existing channel), against `build_config`'s byte budget
-    /// (`max_tx_size`, see `accounting::Accounting`) instead of a flat
-    /// per-kind headcount: the first candidate that would push the
-    /// running `Accounting::size` past that budget stops the drain
-    /// right there (the batch is "saturated"), rather than skipping
-    /// ahead to look for a smaller one that might still fit. Errors
-    /// if a pick is already pending, or if nothing ends up eligible.
+    /// Drains staged work in strict priority order (`will_priority`, every `Open` last)
+    /// against the `max_tx_size` byte budget. The first candidate that doesn't fit stops
+    /// the drain; nothing smaller is looked for.
     pub fn pick(&mut self, bounds: Bounds) -> Result<(), BuildError> {
         let max_size = self.settings.build_config().max_tx_size;
         self.pick_within(bounds, max_size, &BTreeSet::new())
     }
 
-    /// `pick` against an explicit byte budget, leaving out every want whose channel utxo is
-    /// in `exclude` (inputs a tx already sent spends: they wait for its outcome).
+    /// `exclude`: channel utxos a sent tx spends; they wait for its outcome.
     pub fn pick_within(
         &mut self,
         bounds: Bounds,
@@ -668,10 +580,6 @@ impl Queue {
         self.pick_at(bounds, max_size, exclude.clone())
     }
 
-    /// `pick`'s own body, against an explicit `max_size` rather than
-    /// always reading `build_config().max_tx_size` -- the seam
-    /// `build`'s own backoff loop re-picks through at a shrunk
-    /// budget, without needing to mutate `settings` to do it.
     fn pick_at(
         &mut self,
         bounds: Bounds,
@@ -683,17 +591,12 @@ impl Queue {
         }
 
         enum Candidate {
-            // The `Ref` as originally staged, plus the `Input` it
-            // resolves to *right now* -- resolved once here, at the
-            // top of `pick_at`, and reused rather than re-resolved
-            // (`self.channels` doesn't change within one `pick_at`
-            // call).
+            // The staged `Ref` and the `Input` it resolves to now.
             Will(Ref, Input, Will),
             Open(String),
         }
 
-        // One rank past `will_priority`'s lowest (`End` = 5): every
-        // Open is less urgent than any existing channel's own step.
+        // Below every `Will`: new business never outranks an existing channel.
         const OPEN_PRIORITY: u8 = 6;
 
         let mut candidates: Vec<(u8, Candidate)> = self
@@ -705,11 +608,7 @@ impl Queue {
                 if exclude.contains(&input) {
                     return None;
                 }
-                // A `Close`/`Elapse` that needs a side of `bounds` the
-                // caller didn't give comes back `Err` here (see
-                // `Channel::try_will`'s own doc) and is simply never a
-                // candidate -- it stays staged for a later `pick` whose
-                // caller does supply one.
+                // A `Close`/`Elapse` missing its bound stays staged for a later pick.
                 let will = channel.clone().try_will(want.clone(), &bounds).ok()?;
                 Some((
                     will_priority(&will),
@@ -727,9 +626,7 @@ impl Queue {
             a.0.cmp(&b.0).then_with(|| match (&a.1, &b.1) {
                 (Candidate::Will(_, xi, wa), Candidate::Will(_, yi, wb)) => {
                     match (sub_gain(wa), sub_gain(wb)) {
-                        // Within the `Sub` priority tier, the batch's own byte budget
-                        // caps how many fit -- so pick the most valuable ones first,
-                        // not an arbitrary (if deterministic) Input order.
+                        // The budget caps how many `Sub`s fit: most valuable first.
                         (Some(ga), Some(gb)) => gb.cmp(&ga).then_with(|| xi.cmp(yi)),
                         _ => xi.cmp(yi),
                     }
@@ -743,8 +640,7 @@ impl Queue {
         let mut accounting = accounting::Accounting::default();
         let mut picked_refs = Vec::new();
         let mut picked_keytags = Vec::new();
-        // Tracked separately so a Close-only batch doesn't carry an unused lower (and
-        // vice versa) -- see `Will::needs_upper`/`needs_lower`.
+        // So a Close-only batch carries no unused lower, and vice versa.
         let mut needs_upper = false;
         let mut needs_lower = false;
 
@@ -777,8 +673,6 @@ impl Queue {
             }
         }
 
-        // Evicted from `batch` straight into `picked` -- no window
-        // where a want sits duplicated in both.
         let picked_wants: BTreeMap<Ref, Want> = picked_refs
             .into_iter()
             .filter_map(|r| self.batch.wants.remove(&r).map(|want| (r, want)))
@@ -809,27 +703,15 @@ impl Queue {
         Ok(())
     }
 
-    /// Undoes a pending `pick`, merging it back into the staged
-    /// batch. Idempotent. Nothing here can go stale across the
-    /// undo: `self.picked.batch` only ever holds the original bare
-    /// `Want`s (never a resolved `Will`, and never a copy of the
-    /// `bounds` they were resolved against -- those live only in
-    /// `self.picked.wills`/`self.picked.bounds`, both dropped here
-    /// along with the rest of `self.picked`). A re-staged `Close`/
-    /// `Elapse` is exactly the value it was before picking; the next
-    /// `pick` resolves it fresh, against whatever `bounds` that call
-    /// supplies, not whatever was used last time.
+    /// Idempotent. Only bare `Want`s go back; wills and bounds are dropped, so the next
+    /// `pick` resolves afresh.
     pub fn unpick(&mut self) {
         let picked = std::mem::take(&mut self.picked);
         self.batch.wants.extend(picked.batch.wants);
         self.batch.opens.extend(picked.batch.opens);
     }
 
-    /// Assembles `self.picked` into one transaction, using
-    /// `picked_bounds` as the tx's own validity interval verbatim,
-    /// retrying against a shrunk budget (`BuildConfig::backoff`/
-    /// `retries`) if the real, measured result is oversized -- see
-    /// `build`'s own doc for why this exists as a loop around this.
+    /// One attempt; `build_within` loops around it.
     fn assemble(&self, fuel: &Utxos) -> Result<Transaction<ReadyForSigning>, BuildError> {
         if self.picked.is_empty() {
             return Err(BuildError::Empty);
@@ -846,10 +728,8 @@ impl Queue {
             return Err(BuildError::MissingReference);
         }
 
-        // `usable_fuel` deliberately allows a script-bearing utxo as fuel -- but the
-        // reference-script utxo itself is already going in as a reference input above, and
-        // amaru rejects a tx that spends the very utxo it also references. Only relevant
-        // when the wallet paying fuel is the same one hosting the reference script.
+        // amaru rejects spending a utxo the tx also references, and `usable_fuel` allows
+        // script-bearing utxos.
         let fuel: Utxos = match &reference_utxo {
             Some((ref_input, _)) => fuel
                 .iter()
@@ -864,8 +744,7 @@ impl Queue {
         let mut outputs = self.tx_outputs();
         let spent = self.picked.spent(&self.utxos);
         let channel_lovelace: Lovelace = outputs.iter().map(|o| o.value().lovelace()).sum();
-        // Fuel for later builds, paid out of what the channel inputs release (see
-        // `BuildConfig::fuel_utxos`); the rest of that goes to the change address.
+        // See `BuildConfig::fuel_utxos`.
         if let Some(fuel_address) = self.settings.fuel_address() {
             let released = spent.lovelace().saturating_sub(channel_lovelace);
             let top_up = build_config.fuel_top_up(fuel, released);
@@ -892,8 +771,6 @@ impl Queue {
         let specified_signatories = self.tx_signers();
         let (lower_bound, upper_bound) = self.validity_interval();
 
-        // Only inputs actually used in this tx get resolved -- never
-        // a full scan of `self.utxos`/`fuel`.
         let mut resolved_inputs: BTreeMap<Input, Output> = BTreeMap::new();
         for input in self.picked.wills.keys() {
             if let Some(output) = self.utxos.get(input) {
@@ -930,13 +807,9 @@ impl Queue {
         let tx = match build_result {
             Ok(tx) => tx,
             Err(err) => {
-                // `Transaction::build` evaluates every script itself (to measure real
-                // execution units for fee estimation) -- a Plutus failure happens *inside*
-                // that call, before it ever hands back a `Transaction` to dump. Replaying
-                // the same `with_*` calls directly (skipping `build`'s own fee/change-
-                // finalization loop) gets a stand-in tx that still carries the exact same
-                // inputs/outputs/redeemers the real attempt did, which is all `aiken tx
-                // simulate` needs to reproduce the failure.
+                // A script failure happens inside `Transaction::build`, leaving no tx to
+                // dump. Replaying the `with_*` calls gives a stand-in with the same
+                // inputs/outputs/redeemers, enough for `aiken tx simulate`.
                 let mut attempt = Transaction::<state::InConstruction>::default();
                 attempt
                     .with_inputs(inputs.clone())
@@ -954,37 +827,18 @@ impl Queue {
         Ok(tx)
     }
 
-    /// `assemble`'s own result is measured against `max_tx_size`
-    /// directly -- the *real* CBOR length plus one key witness per
-    /// required signer ([`signed_size`]), not `pick`'s own
-    /// `accounting::Accounting` estimate (which deliberately never
-    /// accounted for fuel/collateral/change/fee in the first place;
-    /// see `accounting.rs`'s module doc) -- so this is the first
-    /// point an overrun can actually be caught, offline, before ever
-    /// reaching a chain's own `MaxTxSizeUTxO` rejection.
+    /// Checks the real `signed_size` (not `accounting`'s estimate) against the limit:
+    /// the first point an overrun is caught before the chain's `MaxTxSizeUTxO`.
     ///
-    /// On an overrun, with `backoff` nonzero and retries remaining:
-    /// `unpick`s everything back to `batch`, shrinks the budget to
-    /// `attempt_max * backoff / 256`, and re-`pick_at`s + reassembles
-    /// from scratch against that smaller budget -- a clean re-
-    /// derivation each time, not an incremental trim of the existing
-    /// selection, so the same priority order (`pick`'s own doc)
-    /// always governs which wills/opens survive a shrink. Exhausting
-    /// `retries` (or `backoff == 0`) returns `BuildError::Oversized`
-    /// instead of ever submitting something the chain would reject.
-    ///
-    /// Leaves `self.picked` untouched on failure (final shrink
-    /// included -- `assemble`'s own doc); on success, moves it
-    /// (already evicted from `batch` by `pick`) into `in_flight`
-    /// keyed by the built tx's id.
+    /// On an overrun (size, or ExUnits), while `shrink_factor > 0` and `retries` remain:
+    /// unpick, shrink the budget, re-pick from scratch so priority order still decides.
+    /// Otherwise `Oversized`. On success the pick moves to `in_flight` under the tx id.
     pub fn build(&mut self, fuel: &Utxos) -> Result<Transaction<ReadyForSigning>, BuildError> {
         let limit = self.settings.build_config().max_tx_size;
         self.build_within(fuel, limit)
     }
 
-    /// `build` against an explicit size `limit` instead of `BuildConfig::max_tx_size`: the
-    /// caller's own back-off after a node size rejection (see [`back_off`]). The local
-    /// overrun check shrinks a pick by the same rule.
+    /// `limit`: the caller's [`back_off`] after a node size rejection.
     pub fn build_within(
         &mut self,
         fuel: &Utxos,
@@ -999,13 +853,8 @@ impl Queue {
         loop {
             let tx = match self.assemble(fuel) {
                 Ok(tx) => tx,
-                // A real tx whose script execution cost exceeds the protocol's per-tx
-                // ExUnits budget surfaces here as a `Balancing` error (from `uplc`'s own
-                // `OutOfExError`, evaluated inside `Transaction::build` itself) rather
-                // than as a post-build size overrun below -- `Accounting` has no opinion
-                // on ExUnits at all (its own module doc), so a byte-budget-feasible batch
-                // can still overrun on CPU/mem alone. Treated the same as an oversized tx:
-                // shrink and re-pick, since both mean "picked too much."
+                // ExUnits overrun (`uplc`'s `OutOfExError`): `accounting` ignores ExUnits,
+                // so a size-feasible batch can still pick too much.
                 Err(BuildError::Balancing(msg))
                     if msg.contains("OutOfExError")
                         && build_config.shrink_factor > 0
@@ -1074,8 +923,7 @@ impl Queue {
         self.in_flight.remove(&id).is_some()
     }
 
-    /// Puts a built tx's batch back to staged. Anything staged since for the same `Ref` or
-    /// keytag is newer (a fresher IOU, say) and is kept over the rolled-back one.
+    /// Back to staged. Anything staged since for the same `Ref` or keytag is newer and wins.
     pub fn rollback(&mut self, id: Hash<32>) -> bool {
         let Some(batch) = self.in_flight.remove(&id) else {
             return false;
@@ -1089,24 +937,20 @@ impl Queue {
         true
     }
 
-    /// The batch a built tx carries, while it is in flight.
     pub fn in_flight_batch(&self, id: &Hash<32>) -> Option<&Batch> {
         self.in_flight.get(id)
     }
 
-    /// Takes a built tx's batch out of the queue without staging it again: work that will
-    /// never be built as asked (refused), handed to the caller to report.
+    /// Without restaging: refused work, handed back to report.
     pub fn drop_in_flight(&mut self, id: Hash<32>) -> Option<Batch> {
         self.in_flight.remove(&id)
     }
 
-    /// The channel input `r` resolves to now, if any.
     pub fn resolve(&self, r: &Ref) -> Option<Input> {
         resolve_ref(r, &self.channels).map(|(input, _)| input)
     }
 
-    /// Continuing outputs (from `self.picked.wills`) followed by
-    /// new-channel outputs (from `self.picked.batch.opens`).
+    /// Continuing outputs, then opens.
     fn tx_outputs(&self) -> Vec<Output> {
         let cont = self
             .picked
@@ -1193,21 +1037,25 @@ impl Queue {
     }
 }
 
-/// Dumps `tx` to `tx-dump-<id><tag>-{tx,inputs,outputs}.txt` in the current directory, in
-/// the exact three-file hex-CBOR shape `aiken tx simulate` takes (see
-/// `scripts/aiken-simulate.sh`) -- lets a tx the chain later rejects (or one that failed to
-/// build locally, via `assemble`'s own stand-in reconstruction -- `tag` is `"-failed"` then)
-/// be replayed locally against a trace-enabled validator override, without having to
-/// reconstruct it by hand. Opt-in via the `tx_dump` tracing target (`RUST_LOG=tx_dump=info`),
-/// not always-on I/O.
+/// Unset or empty: no dumps.
+pub const TX_DUMP_DIR_VAR: &str = "SUBBIT_TX_DUMP_DIR";
+
+/// Writes `tx-dump-<id><tag>-{tx,inputs,outputs}.txt` in the hex-CBOR shape
+/// `aiken tx simulate` takes, to replay a rejected or failed (`tag` `"-failed"`) tx.
+/// Gated on [`TX_DUMP_DIR_VAR`], not a log filter: file I/O needs its own switch.
 fn dump_for_simulate<State: IsTransactionBodyState>(
     tx: &Transaction<State>,
     resolved_inputs: &BTreeMap<Input, Output>,
     tag: &str,
 ) {
-    if !tracing::enabled!(target: "tx_dump", tracing::Level::INFO) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        std::env::var_os(TX_DUMP_DIR_VAR)
+            .filter(|d| !d.is_empty())
+            .map(Into::into)
+    }) else {
         return;
-    }
+    };
     let id = format!("{}{tag}", tx.id());
     let (inputs, outputs): (Vec<Input>, Vec<Output>) = resolved_inputs
         .iter()
@@ -1218,16 +1066,14 @@ fn dump_for_simulate<State: IsTransactionBodyState>(
         ("inputs", inputs.to_cbor()),
         ("outputs", outputs.to_cbor()),
     ] {
-        let path = format!("tx-dump-{id}-{suffix}.txt");
+        let path = dir.join(format!("tx-dump-{id}-{suffix}.txt"));
         if let Err(error) = std::fs::write(&path, hex::encode(bytes)) {
-            tracing::warn!(target: "tx_dump", %path, %error, "failed to write tx dump file");
+            tracing::warn!(path = %path.display(), %error, "failed to write tx dump file");
         }
     }
-    tracing::info!(target: "tx_dump", %id, "dumped tx for `aiken tx simulate`");
+    tracing::info!(%id, dir = %dir.display(), "dumped tx for `aiken tx simulate`");
 }
 
-/// `Some(gain)` for a `Sub`, `None` for every other `Will` kind -- used to break ties
-/// within `pick`'s `Sub` priority tier by most-valuable-first instead of Input order.
 fn sub_gain(will: &Will) -> Option<u64> {
     match will {
         Will::Cont {
@@ -1278,11 +1124,6 @@ fn wills_for(
         .collect()
 }
 
-/// Resolves one staged `Ref` against the latest known channel state:
-/// `ByInput` is a direct lookup, `ById` searches for whichever channel's
-/// own `iou_key`+`tag` identity currently matches -- first match wins,
-/// same tolerance `propose_by_id`'s predecessor had (a `keytag` is
-/// expected unique per provider in practice).
 fn channels_of(utxos: &BTreeMap<Input, Output>) -> Result<BTreeMap<Input, Channel>, Error> {
     Ok(utxos
         .iter()
@@ -1290,6 +1131,7 @@ fn channels_of(utxos: &BTreeMap<Input, Output>) -> Result<BTreeMap<Input, Channe
         .collect::<Result<_, FromOutputError>>()?)
 }
 
+/// `ById`: first match wins (a keytag is unique per provider in practice).
 fn resolve_ref<'a>(
     r: &Ref,
     channels: &'a BTreeMap<Input, Channel>,
@@ -1303,12 +1145,8 @@ fn resolve_ref<'a>(
     }
 }
 
-/// A datum-*hash* fuel input isn't accommodated -- spending it would
-/// need the matching datum bytes as witness data, which this builder
-/// never tracks. An inline datum is already in the output, so it
-/// spends fine as plain fuel. Everything else -- including a
-/// reference-script-bearing utxo -- is fair game; fuel quality is the
-/// caller's call, not this builder's.
+/// Excludes datum-hash utxos: spending one needs datum bytes we never track.
+/// Anything else (inline datum, reference script) is the caller's call.
 fn usable_fuel(fuel: &Utxos) -> Utxos {
     fuel.iter()
         .filter(|(_, output)| !matches!(output.datum(), Some(cardano_sdk::Datum::Hash(_))))
@@ -1362,8 +1200,6 @@ mod tests {
 
     use crate::Variables;
 
-    /// Pinned so a future change to `step::vkey_witness_bytes`'s own
-    /// measured value is caught here too, not just where it's defined.
     #[test]
     fn default_max_tx_size_reserves_one_wallet_witness() {
         assert_eq!(
@@ -1401,8 +1237,6 @@ mod tests {
         )
     }
 
-    /// A degenerate `[t, t]` window -- lets a test exercise `Close`/`Elapse`
-    /// resolution against one fixed instant playing both roles at once.
     fn point(t: Instant) -> Bounds {
         Bounds {
             lower: Some(t),
@@ -1412,13 +1246,8 @@ mod tests {
 
     #[test]
     fn pick_and_build_caps_opens_and_leaves_the_rest_pending() {
-        // `build`'s own real-size check (not just `pick`'s marginal
-        // `Accounting` estimate) now has to fit too, so the budget
-        // below is measured off a real 2-Open build (fuel/change/fee
-        // included), not `Open::size_estimate() * 2` -- that alone
-        // was always an underestimate of the real total by design
-        // (see `accounting.rs`'s module doc), and would just trigger
-        // `backoff` here instead of capping cleanly at 2.
+        // Measured off a real 2-Open build: `size_estimate` alone underestimates
+        // (no fuel/change/fee) and would trigger a shrink instead.
         let two_opens_size = {
             let mut probe = Queue::new(
                 network_parameters(),
@@ -1477,10 +1306,7 @@ mod tests {
         assert_eq!(queue.opens().len(), 1);
     }
 
-    /// A budget that `pick`'s own marginal `Accounting` estimate says
-    /// 2 Opens fit under, but the *real* built tx (fuel/change/fee
-    /// included) doesn't -- with `backoff` disabled, `build` must
-    /// fail outright rather than silently submit something oversized.
+    /// Fits the marginal estimate but not the real tx: with shrinking off, `build` fails.
     #[test]
     fn build_errors_oversized_when_backoff_is_disabled() {
         let one_open = Open::new(
@@ -1490,9 +1316,6 @@ mod tests {
             ),
             None,
         );
-        // Comfortably above the marginal estimate for 2 Opens, but
-        // (per the previous test's own measurement) well under their
-        // real built size once fuel/change/fee are included.
         let max_tx_size = one_open.size_estimate() * 2 + 50;
         let config = BuildConfig {
             max_tx_size,
@@ -1521,10 +1344,7 @@ mod tests {
         );
     }
 
-    /// Same setup as `build_errors_oversized_when_backoff_is_disabled`,
-    /// but with retries available: `build` must shrink, re-pick, and
-    /// succeed with fewer Opens -- restaging whatever it had to drop
-    /// back to `batch`, not losing it.
+    /// As above with retries: shrinks, re-picks, and restages what it dropped.
     #[test]
     fn build_shrinks_and_retries_when_backoff_is_enabled() {
         let one_open = Open::new(
@@ -1560,7 +1380,6 @@ mod tests {
             .build(&fuel())
             .expect("build should shrink-and-retry down to a size that actually fits");
         assert!(built.to_cbor().len() <= max_tx_size);
-        // The Open bumped by the shrink is back in `batch`, not lost.
         assert_eq!(queue.opens().len(), 1);
     }
 
@@ -1702,11 +1521,7 @@ mod tests {
         queue.propose(close_input.clone(), Want::Close).unwrap();
         queue.propose(elapse_input.clone(), Want::Elapse).unwrap();
 
-        // One `pick`, one `bounds` for the whole tx: a `Close` only ever
-        // needs an `upper` to exist at all (always legal, given one), but an
-        // `Elapse` additionally needs the given `lower` to actually be past
-        // the channel's own `elapse_at` -- 100 isn't past 200, so only the
-        // `Close` gets picked.
+        // An `Elapse` also needs `lower` past `elapse_at`: 100 isn't past 200.
         queue.pick(point(Instant::from_secs(100))).unwrap();
         assert_eq!(queue.picked.batch.wants.len(), 1);
         assert_eq!(
@@ -1714,8 +1529,6 @@ mod tests {
             1,
             "the not-yet-legal Elapse stays staged"
         );
-        // Only a `Close` got picked -- the tx needs `upper` (what `Close`
-        // checks), but there's no `Elapse` in it to need `lower` too.
         assert_eq!(queue.picked.bounds.upper, Some(Instant::from_secs(100)));
         assert_eq!(
             queue.picked.bounds.lower, None,
@@ -1727,9 +1540,7 @@ mod tests {
     fn pick_leaves_an_elapse_staged_until_now_reaches_its_lower() {
         let mut queue = Queue::new(network_parameters(), BuildConfig::default());
         let elapse_at = Instant::from_secs(200);
-        // The channel step itself requires `lower` strictly past the channel's own
-        // `elapse_at` -- mirrors `L1::exit_want`'s `after + elapse_margin`, never
-        // `elapse_at` verbatim.
+        // `lower` must be strictly past `elapse_at`.
         let lower = elapse_at + Duration::from_secs(1);
         let elapse_channel = Channel::new(
             constants(1),
@@ -1753,20 +1564,15 @@ mod tests {
             .unwrap();
         queue.propose(elapse_input, Want::Elapse).unwrap();
 
-        // Before `lower`: nothing eligible at all -- `BuildError::Empty`, want
-        // stays staged, not just skipped out of an otherwise-successful pick.
         assert!(matches!(
             queue.pick(point(lower - Duration::from_secs(1))),
             Err(BuildError::Empty)
         ));
         assert_eq!(queue.batch.wants.len(), 1);
 
-        // At `lower`: now legal.
         queue.pick(point(lower)).unwrap();
         assert_eq!(queue.picked.batch.wants.len(), 1);
         assert_eq!(queue.batch.wants.len(), 0);
-        // Only an `Elapse` got picked -- the tx needs `lower` (what `Elapse`
-        // checks), but there's no `Close` in it to need `upper` too.
         assert_eq!(queue.picked.bounds.lower, Some(lower));
         assert_eq!(
             queue.picked.bounds.upper, None,
@@ -1774,11 +1580,7 @@ mod tests {
         );
     }
 
-    /// A `Close` skipped for lack of an `upper` (stays staged, same as an
-    /// `Elapse` not yet legal) must still be a bare, unresolved `Want` once
-    /// `unpick` puts it back -- not something carrying a stale `upper` from
-    /// the failed attempt -- so a later `pick` with a real `bounds` resolves
-    /// it fresh rather than reusing anything left over.
+    /// A `Close` skipped for lack of `upper` stays a bare `Want`, resolved afresh later.
     #[test]
     fn unpick_restages_a_skipped_close_with_no_stale_time() {
         let mut queue = Queue::new(network_parameters(), BuildConfig::default());
@@ -1797,9 +1599,7 @@ mod tests {
             )]))
             .unwrap();
         queue.propose(close_input.clone(), Want::Close).unwrap();
-        // Something else staged too, so an indefinite `bounds` still picks
-        // *something* -- `Err(Empty)` would short-circuit before even
-        // reaching the re-stage this test is about.
+        // Something else staged, so the pick isn't `Empty`.
         queue.add_open(Open::new(opened_channel(1), None));
 
         queue.pick(Bounds::default()).unwrap();
@@ -1814,9 +1614,6 @@ mod tests {
         assert_eq!(queue.batch.wants.len(), 1, "back to staged, unresolved");
         assert_eq!(queue.opens().len(), 1);
 
-        // A later pick, with a real bound this time, resolves the exact
-        // same staged `Want::Close` fresh -- it was never anything but a
-        // bare `Want` in between.
         let upper = Instant::from_secs(100);
         queue
             .pick(Bounds {
@@ -1902,11 +1699,7 @@ mod tests {
         )
     }
 
-    /// Validates `Open::size_estimate` against `cardano-sdk`'s own
-    /// builder directly: build real transactions with one and two
-    /// Opens, and assert the measured CBOR-length delta is *exactly*
-    /// the second Open's own `size_estimate` -- not approximately,
-    /// to the byte.
+    /// One vs two Opens: the real CBOR delta is exactly `size_estimate`.
     #[test]
     fn open_cbor_delta_matches_size_estimate_exactly() {
         let mut base = Queue::new(network_parameters(), BuildConfig::default());
@@ -1927,11 +1720,8 @@ mod tests {
         assert_eq!(size_two - size_one, second_open.size_estimate());
     }
 
-    /// Same idea, for `Will`s: both channels use the same consumer
-    /// key (`constants`'s fixed consumer/provider hashes), so the
-    /// second `Add` adds no new `required_signers` entry -- the
-    /// measured delta should be exactly `Will::size_estimate` plus
-    /// one `redeemer_witness_overhead`.
+    /// Same for `Will`s (same consumer, so no new signer): bounded by `size_estimate`
+    /// plus one `redeemer_witness_overhead`.
     #[test]
     fn will_cbor_delta_matches_size_estimate_plus_redeemer_overhead() {
         let mut base = Queue::new(network_parameters(), BuildConfig::default());
@@ -1974,13 +1764,7 @@ mod tests {
         two.pick(Bounds::default()).unwrap();
         let size_two = two.build(&fuel()).unwrap().to_cbor().len();
 
-        // Not an exact match: `redeemer_witness_overhead` prices the
-        // redeemer-pointer/ex-units entry at the worst case
-        // (max index, protocol-max ex-units) on purpose, while this
-        // unsigned, not-yet-evaluated build still carries a cheaper
-        // placeholder ex-units value (evaluation hasn't run). The
-        // real, measured delta must never exceed the upper bound --
-        // that's the actual property worth asserting here.
+        // Upper bound only: the overhead is worst case, this build's ex-units a placeholder.
         let second_will = opened_channel(2).try_will(add, &Bounds::default()).unwrap();
         let upper_bound = second_will.size_estimate() + crate::step::redeemer_witness_overhead();
         let measured_delta = size_two - size_one;
@@ -2086,7 +1870,6 @@ mod tests {
                 Output::new(fuel_address.clone(), Value::new(lovelace)),
             )
         };
-        // Outputs to the fuel wallet, for `want` on `channel` with `fuel` to spend.
         let topped_up = |channel: Channel, want: Want, fuel: &Utxos| -> Vec<u64> {
             let mut queue = base.clone();
             let output = Output::new(validator_address.clone(), channel.buffered_value())
@@ -2124,9 +1907,7 @@ mod tests {
         assert!(topped_up(opened_channel(1), Want::Add { amount: 1_000_000 }, &short).is_empty());
     }
 
-    /// Fuel covers `fee_buffer` *and* a change output's min-UTxO: a utxo that covers
-    /// `produced + fee_buffer` exactly is no longer enough on its own, since a fee near
-    /// `fee_buffer` would leave change under min-UTxO.
+    /// Fuel covers `fee_buffer` and the change output's min-UTxO.
     #[test]
     fn fuel_selection_reserves_room_for_the_change_output() {
         let config = BuildConfig::default();
@@ -2151,10 +1932,7 @@ mod tests {
         assert!(selected.contains(&big) && selected.contains(&small));
     }
 
-    /// A will batch whose fuel covers the fee but holds no plain utxo of at least
-    /// `min_collateral_value` fails with the typed `NoCollateral`, not the builder's opaque
-    /// balancing message. This is what `subbit-claim` hit live right after a mid-run sweep
-    /// left its wallet one big-enough utxo, locked by its own in-flight batch.
+    /// No big-enough plain utxo: the typed `NoCollateral`, not an opaque balancing error.
     #[test]
     fn will_batch_without_a_collateral_sized_utxo_is_no_collateral() {
         let mut queue = Queue::new(network_parameters(), BuildConfig::default());
@@ -2199,10 +1977,7 @@ mod tests {
         assert!(queue.build(&fuel()).is_ok());
     }
 
-    /// A consumer Will is signed by its consumer after the tx is built. The size check must
-    /// count that witness: measured unsigned, a batch can pass it and still be over the
-    /// ceiling once signed (endurance, 27 Nov: 48 Opens and 16 consumer Wills, refused by
-    /// the node as over 16,384 bytes).
+    /// The size check counts the consumer witnesses added after build.
     #[test]
     fn the_size_check_counts_a_witness_for_every_signer() {
         let queue_with = |max_tx_size: usize| {
@@ -2260,15 +2035,8 @@ mod tests {
             .with_datum(to_plutus_data(channel.datum()))
     }
 
-    /// The headline property `Ref::ById` exists for: a want staged
-    /// against a channel's *identity* survives that channel's utxo
-    /// moving underneath it (e.g. a concurrent `subbit-claim` Sub/
-    /// Settle landing on the same channel between propose and pick),
-    /// while a want staged `ByInput` -- pinned to the old utxo -- does
-    /// not. Mirrors exactly what `Ctx::queue_refresh_txos` does on a
-    /// real utxo-set refresh: drain the old queue's wants and
-    /// re-propose each (via `propose_ref`) against a freshly rebuilt
-    /// one.
+    /// A `ById` want survives its channel's utxo moving (e.g. a concurrent claim);
+    /// a `ByInput` one does not.
     #[test]
     fn by_id_want_survives_its_channel_moving_to_a_new_utxo_but_by_input_does_not() {
         let validator_address: Address<kind::Any> =
@@ -2289,11 +2057,7 @@ mod tests {
         let add = Want::Add { amount: 1_000_000 };
         queue.propose_by_id(keytag.clone(), add.clone()).unwrap();
         queue.propose(old_input.clone(), add.clone()).unwrap();
-        // Both staged (two distinct `Ref`s); `wills()` itself would
-        // only show one, since both currently resolve to the same
-        // `Input` and collapse onto one key in that Input-keyed map --
-        // not a real conflict, since nothing stages both an `ById` and
-        // a `ByInput` want against the same channel in practice.
+        // `wills()` would show one: both resolve to the same `Input`.
         assert_eq!(queue.batch.wants.len(), 2, "both wants are staged");
 
         // The channel's utxo moves: the queue replaces its utxo set in place, as a refresh does.
@@ -2316,9 +2080,7 @@ mod tests {
         assert_eq!(queue.batch.wants.len(), 1);
     }
 
-    /// The queue is a long-lived service: a refresh replaces what the chain showed and
-    /// nothing it holds on its own account. A batch that is in flight stays in flight, so a
-    /// verdict that arrives later still finds it.
+    /// A refresh leaves in-flight batches alone, so a later verdict still finds them.
     #[test]
     fn replacing_utxos_leaves_staged_picked_and_in_flight_state_alone() {
         let mut queue = Queue::new(network_parameters(), BuildConfig::default());
@@ -2393,9 +2155,7 @@ mod tests {
         assert!(queue.channels().contains_key(&input));
     }
 
-    /// A staged `Close` has no concrete `Will` until `pick` supplies bounds, so `wills()` does
-    /// not show it, but it is still an intent against its channel's input and must be
-    /// droppable by that input: a dead tx is recovered from by dropping what spent it.
+    /// A staged `Close` (absent from `wills()`) is still droppable by its input.
     #[test]
     fn drop_intent_finds_a_close_that_wills_cannot_show() {
         let validator_address: Address<kind::Any> =
@@ -2420,10 +2180,7 @@ mod tests {
         assert!(!queue.has_staged());
     }
 
-    /// `drop_intent` (the stale-input recovery path `console::submit`
-    /// uses after a `MissingInput`-shaped chain rejection) must find a
-    /// `ById` want by whatever input it *currently* resolves to, not
-    /// just a `ByInput` one.
+    /// `drop_intent` finds a `ById` want by the input it currently resolves to.
     #[test]
     fn drop_intent_finds_a_by_id_want_by_its_current_resolution() {
         let validator_address: Address<kind::Any> =

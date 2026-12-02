@@ -1,26 +1,18 @@
-//! What the user keeps about a channel that the chain doesn't carry.
-//! One `ChannelMeta` per channel: `channel` says which (its keytag),
-//! `meta` is the dumping ground for everything else -- add a field to
-//! `Extras` (with a serde default) and it is stored, editable and
-//! persisted with no other plumbing.
+//! What the user keeps about a channel that the chain doesn't carry. Add a
+//! field to `Extras` (with a serde default) and it is stored and editable with
+//! no other plumbing.
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "StoredExtras")]
 pub struct Extras {
-    /// This channel's own choice of how to show its tag, overriding the
-    /// global `config::Display::tags_as_text`: `Some(true)` text, `Some(false)`
-    /// hex, `None` follow the global default. `Ctx::channel_set_tag_unicode`
-    /// clears it when a flip lands back on the global value, so only
-    /// channels that really differ keep a record.
+    /// Overrides `config::Display::tags_as_text`; `None` follows it.
+    /// Cleared when a flip lands back on the global value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag_as_text: Option<bool>,
 }
 
-/// `Extras` as stored, old and new. Before the global default existed the
-/// flag was `is_tag_unicode: bool`, written only when `true` (an all-default
-/// record is dropped); that `true` is an override to text, and its absence
-/// means "follow the global default" -- which, the default being hex, shows
-/// the same as before.
+/// `Extras` as stored. Legacy records have `is_tag_unicode: true` (written
+/// only when true), which maps to a text override.
 #[derive(serde::Deserialize)]
 struct StoredExtras {
     #[serde(default)]
@@ -39,12 +31,12 @@ impl From<StoredExtras> for Extras {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChannelMeta {
-    /// The channel's keytag (`iou_key` + `tag`).
+    /// Keytag (`iou_key` + `tag`).
     pub channel: String,
     pub meta: Extras,
 }
 
-/// Every channel with something recorded; anything absent has the defaults.
+/// Absent channels have the defaults.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChannelMetas {
     entries: Vec<ChannelMeta>,
@@ -62,7 +54,7 @@ impl ChannelMetas {
             })
     }
 
-    /// Edits `channel`'s extras in place; an all-default record is dropped.
+    /// An all-default record is dropped.
     pub fn update(&mut self, channel: &str, edit: impl FnOnce(&mut Extras)) {
         let mut entry = self.get(channel);
         edit(&mut entry.meta);
@@ -101,7 +93,6 @@ mod tests {
         assert_eq!(m.get("a").meta.tag_as_text, Some(true));
         assert_eq!(m.get("b").meta.tag_as_text, None);
         assert_eq!(m.get("c").meta.tag_as_text, None);
-        // Written back in the new shape only, and it round-trips.
         let json = serde_json::to_string(&m.get("a").meta).unwrap();
         assert_eq!(json, r#"{"tag_as_text":true}"#);
         assert_eq!(

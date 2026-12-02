@@ -1,12 +1,4 @@
-//! `dto::Catalog` compiled into a `matchit::Router` once, for repeated
-//! lookups by path. Shared, identical logic for both sides of a
-//! channel: a provider resolves this to decide what to charge, a
-//! consumer resolves the exact same way to decide what it expects to
-//! pay. What each side *does* about a path matching nothing here --
-//! a provider's own blanket policy, a consumer seeking the caller's
-//! consent -- is deliberately not this crate's concern: that's a
-//! caller problem, not a shared trait or a generic parameter on this
-//! type.
+//! `dto::Catalog` compiled into a `matchit::Router`.
 
 use matchit::Router;
 
@@ -36,25 +28,17 @@ impl Catalog {
         Ok(Self { router })
     }
 
-    /// `path`'s resolved `ResourceInfo`, or `None` if nothing in the
-    /// catalog matches -- the genuine "out of catalog" signal, not a
-    /// silent default. A provider wanting blanket coverage registers
-    /// its own catch-all entry (see `dto::Catalog`'s own doc comment).
+    /// `None` is "out of catalog", never a silent default.
     pub fn resolve(&self, path: &str) -> Option<&ResourceInfo> {
         self.router.at(path).ok().map(|m| m.value)
     }
 
-    /// The quote for `path`: the most a request against it could
-    /// ever cost, billed in full at spend time. `None` iff `resolve`
-    /// is.
+    /// The quote for `path`. `None` iff `resolve` is.
     pub fn cost(&self, path: &str) -> Option<u64> {
         self.resolve(path).map(|info| info.cost.quote())
     }
 
-    /// Registers (or replaces) one pattern's entry. A mechanical
-    /// primitive over `matchit::Router::insert` -- any policy for
-    /// *when* to call this (e.g. persisting a consented price) is a
-    /// caller concern, not this type's.
+    /// Registers or replaces `pattern`'s entry.
     pub fn insert(
         &mut self,
         pattern: impl Into<String>,
@@ -66,8 +50,6 @@ impl Catalog {
             .map_err(|source| CatalogError::Insert { pattern, source })
     }
 
-    /// The converse of `insert`: removes `pattern`'s entry, if one is
-    /// registered under it, handing back whatever was there.
     pub fn remove(&mut self, pattern: impl Into<String>) -> Option<ResourceInfo> {
         self.router.remove(pattern)
     }

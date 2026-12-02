@@ -74,7 +74,7 @@ This spec draws on the following ADRs:
 - [batching](../adrs/batching.md) - On handling subbits in batch
 - [mutual txs](../adrs/mutual-txs.md) - On handling mutually arranged txs
 - [funds](../adrs/funds.md) - On funds and currency of a subbit
-- [subbit id](../adrs/subbit-id.md) - On handling the subbit id
+- [tag](../adrs/tag.md) - On handling the subbit tag
 - [iou](../adrs/iou.md) - On the definition of an iou
 
 The [glossary](../glossary.md) may also prove a helpful resource.
@@ -109,7 +109,7 @@ flowchart LR
     opened -->|close| closed
     closed -->|settle| settled
     settled -->|end| n1
-    closed -->|expire| n1
+    closed -->|elapse| n1
 ```
 
 Nodes are **stages**; arrows are **steps**.
@@ -133,7 +133,7 @@ There is then a close period during which provider `settle`s with the consumer.
 After this the consumer can `end` the subbit, retrieving all remaining funds.
 
 If the provider fails to settle, they are deemed to have abandoned their
-obligation. Once the close period has expired, the consumer can `expire` the
+obligation. Once the close period has passed, the consumer can `elapse` the
 subbit, again retrieving all remaining funds.
 
 ### Batching
@@ -159,69 +159,14 @@ Mutual txs must include no other inputs from validator address.
 
 ## Datatypes
 
-The following are the definitions of the datatypes Subbit.xyz uses. They are
-expressed in the aiken language.
+The datatypes (`Constants`, `Datum`, `Stage`, `Redeemer`, `Step`, `Cont`, `Eol`, `Asset`) are
+defined in [`aiken/lib/subbit/types.ak`](../../aiken/lib/subbit/types.ak); the IOU message is
+`cbor.serialise((tag, amount))` ([`iou.ak`](../../aiken/lib/subbit/iou.ak)). In short:
 
-```aiken
-type Constants {
-  tag : Tag,
-  currency : Currency,
-  iou : VerificationKey,
-  consumer : VerificationKeyHash,
-  provider : VerificationKeyHash,
-  close_period : Int,
-}
-
-type Datum {
-  own_hash : ScriptHash,
-  stage : Stage,
-}
-
-type Stage {
-  Opened(Constants, OpenParams)
-  Closed(Constants, ClosedParams)
-  Settled(VerificationKeyHash)
-}
-
-type OpenedParams {
-  subbed : Int,
-}
-
-type ClosedParams {
-  subbed : Int,
-  expire_at : Int,
-}
-
-type Redeemer {
-  Batch
-  Main(Steps)
-  Mutual
-}
-
-type Step {
-  StepCont(Cont)
-  StepEol(Eol)
-}
-
-type Steps = List<Step>
-
-type Cont {
-  Add
-  Sub(Iou)
-  Close
-  Settle
-}
-
-type Eol {
-  End
-  Expire
-}
-
-type Iou {
-  Amount : Int,
-  signature : Signature,
-}
-```
+- the datum is `(own_hash, constants, stage)`; the constants persist through every stage;
+- `Stage` is `Opened { subbed }`, `Closed { subbed, elapse_at }` or `Settled`;
+- the redeemer is `Defer`, `Main(steps)` or `Mutual`;
+- `Sub { n, sig }` and `Settle { n, sig }` carry their IOU inline; `Eol` is `End` or `Elapse`.
 
 ## Validator
 
@@ -237,7 +182,7 @@ Unless stated otherwise:
 
 Roughly the validator goes through the following steps:
 
-- batch : If redeemer is "Batch" then find "main" and return
+- defer : If redeemer is "Defer" then find "main" and return
 - main : If redeemer is "Main"
   - recur : Fold over the steps with:
     - yield in : find the next subbit input and parse
@@ -274,16 +219,16 @@ The following statements for the associated encodings:
 - Consumer has signed `extra_signatories |> list.has(constants_in.consumer) `
 - Provider has signed `extra_signatories |> list.has(constants_in.provider) `
 
-### Batch
+### Defer
 
-In a standard tx, all but one of the script inputs is spent with `Batch`. More
+In a standard tx, all but one of the script inputs is spent with `Defer`. More
 precisely, the lexicographical first validator input in the tx inputs must have
-redeemer `Main`, and all the rest are spent with `Batch`.
+redeemer `Main`, and all the rest are spent with `Defer`.
 
-The logic when the redeemer is `Batch`:
+The logic when the redeemer is `Defer`:
 
-- batch.0 : First script input `main_input` is not own input
-- batch.1 : `main_input` datum has correct `own_hash`
+- defer.0 : First script input `main_input` is not own input
+- defer.1 : `main_input` datum has correct `own_hash`
 
 ### Main
 
@@ -342,7 +287,7 @@ fn recur(own_hash, signers, bounds, steps, inputs, outputs) {
 
 A subbit can be spent by mutual consent with no further verification on the
 subbit itself. In such cases, it is spent with the `Mutual` redeemer. To prevent
-exploits, and by the way `Batch` and `Main` interplay, we prevent any other
+exploits, and by the way `Defer` and `Main` interplay, we prevent any other
 subbits spent alongside a `Mutual` spend.
 
 - mutual.0 : Both participants sign
@@ -414,7 +359,7 @@ The step context:
 
 Context : `signers`, `stage_in`, `funds_in`, `stage_out`, `funds_out`
 
-- add.0 : Stage in is opened : `stage_in = Opened(constants, subbed)`
+- add.0 : Stage in is opened : `stage_in = Opened { subbed }`
 - add.1 : Consumer has signed
 - add.2 : Stage out is equal to stage in `stage_out == stage_in`
 - add.3 : Funds increased `funds_in` < `funds_out`
@@ -423,186 +368,72 @@ Context : `signers`, `stage_in`, `funds_in`, `stage_out`, `funds_out`
 
 Context : `signers`, `stage_in`, `funds_in`, `stage_out`, `funds_out`
 
-Redeemer params: `iou`
+Redeemer params: `n`, `sig` (the iou)
 
-- sub.0 : Stage in is opened : `stage_in = Opened(constants, subbed_in)`
+- sub.0 : Stage in is opened : `stage_in = Opened { subbed: subbed_in }`
 - sub.0 : Provider has signed
-- sub.1 : Stage out is opened : `stage_out = Opened(constants_, subbed_out)`
+- sub.1 : Stage out is opened : `stage_out = Opened { subbed: subbed_out }`
 - sub.2 : Funds decrease by `subbed = funds_in - funds_out`
 - sub.3 : Subbed amount is correct `subbed_out == subbed_in + subbed`
-- sub.4 : iou has valid signature
-- sub.5 : iou permits subbed out `iou.amount >= subbed_out`
+- sub.4 : iou has valid signature over `(tag, n)`
+- sub.5 : iou permits subbed out `n >= subbed_out`
 
 #### Close
 
 Context : `signers`, `upper_bound`, `stage_in`, `funds_in`, `stage_out`,
 `funds_out`
 
-- close.0 : Stage in is opened : `stage_in = Opened(constants, subbed)`
+- close.0 : Stage in is opened : `stage_in = Opened { subbed }`
 - close.0 : Consumer has signed
 - close.0 : Stage out is closed :
-  `stage_out = Closed(constants_, subbed_, expire_at)`
-- close.0 : Funds unchanged
-- close.2 : Expire at respects the close period :
-  `expire_at >= upper_bound + close_period`
+  `stage_out = Closed { subbed: subbed_, elapse_at }`
+- close.0 : Funds not decreased `funds_in <= funds_out`
+- close.2 : Elapse at respects the close period :
+  `elapse_at >= upper_bound + close_period`
 
 #### Settle
 
 Context : `signers`, `upper_bound`, `stage_in`, `funds_in`, `stage_out`,
 `funds_out`
 
-Redeemer params: `iou`
+Redeemer params: `n`, `sig` (the iou)
 
-- settle.0 : Stage in is Closed : `stage_in = Closed(constants, subbed, _)`
+- settle.0 : Stage in is Closed : `stage_in = Closed { subbed: subbed_in, .. }`
 - settle.0 : Provider has signed
-- settle.1 : Stage out is opened : `stage_out = Settled(constants.consumer)`
-- settle.2 : Funds decrease by `subbed = funds_in - funds_out`
-- settle.3 : Subbed amount is correct `subbed_out == subbed_in + subbed`
-- settle.4 : iou has valid signature
-- settle.5 : iou permits subbed out `iou.amount >= subbed_out`
+- settle.1 : Stage out is settled : `stage_out = Settled`
+- settle.2 : Funds taken `taken = funds_in - funds_out`
+- settle.3 : iou has valid signature over `(tag, n)`
+- settle.4 : iou permits what is taken `taken <= n - subbed_in`
 
 #### End
 
 Context : `signers`, `stage_in`
 
-- end.0 : Stage in is Settled : `stage_in = Settled(consumer)`
+- end.0 : Stage in is Settled : `stage_in = Settled`
 - end.1 : Consumer has signed
 
-#### Expire
+#### Elapse
 
 Context : `signers`, `lower_bound`, `stage_in`
 
-- expire.0 : Stage in is Closed : `stage_in = Closed(constants, _, expired_at)`
-- expire.1 : Consumer has signed
-- expire.2 : Expire at respects the close period : `expire_at <= lower_bound`
+- elapse.0 : Stage in is Closed : `stage_in = Closed { elapse_at, .. }`
+- elapse.1 : Consumer has signed
+- elapse.2 : The close period has passed : `elapse_at <= lower_bound`
 
 ### Auxiliary functions
 
-#### Yield subbit in
+Defined, with their doc comments, in the validator itself:
 
-We define a function that "yields" the next subbit input. A subbit input is
-identified by its payment credential. The rest of the input is then parsed to
-check correctness, and the values relevant for further computation are extracted
-into a `Subbit` data object.
-
-```aiken
-fn yield_in(
-  own_hash : ScriptHash,
-  inputs: List<Input>
-) -> (Subbit, List<Input>) {
-  when inputs is {
-    [input, ..inputs] -> {
-      let Output { address , datum , value, .. } = output
-      if address.payment_credential == ScriptCredential(own_hash_) {
-        expect InlineDatum(data) = datum
-        expect Datum { stage, .. } : Datum = data
-        let currency = get_currency(stage)
-        expect amount = amount_in(currency, value)
-        (Subbit { stage, amount }, inputs)
-      }
-      yield_in(own_hash, inputs)
-    }
-    [] -> fail @"expect subbit in"
-  }
-}
-```
-
-FIXME :: This design is not the most efficient. We could embed this logic
-somehow into the `do_step` functions. In doing cull redundant logic (for
-example, Eol checks do not require extracting `amount`), as well as reduce the
-constructing/deconstructing across the function boundary. However, in the
-interest of audit-ability and separation of concerns, we stomach this additional
-cost.
-
-#### Amount in
-
-A subbit supports mono-assets. See [funds](../adrs/funds.md). The subbit
-currency is recorded in the constants. On a subbit input, we are permissive
-about the value, ie any unanticipated native assets are ignored.
-
-The amount in function extract the amount of the subbit currency held in the
-value:
-
-```
-fn amount_in(currency: Currency, value: Value) -> Amount {
-  when currency is {
-    Ada -> value |> assets.lovelace_of
-    ByHash(hash) -> {
-      expect [Pair(_name, amount), ..] = value |> assets.tokens()
-      amount
-    }
-    ByClass(hash, name) -> {
-      value |> assets.quantity_of(hash, name)
-    }
-  }
-}
-```
-
-#### Amount out
-
-Continuing outputs value is handled in a stricter manner than subbit inputs. The
-amount out function is similar to the amount in function, but checks the value
-contains no additional assets. This is to prevent token spamming attacks.
-
-```aiken
-fn amount_out(currency: Currency, value: Value) -> Amount {
-  let flat = value |> assets.flatten
-  when currency is {
-    Ada -> {
-      expect [(_,_, amount)] = flat
-      amount
-    }
-    ByHash(hash) -> {
-      expect [_, (hash_, _, amount)] = flat
-      expect hash == hash_
-      amount
-    }
-    }
-    ByClass(hash, name) -> {
-      expect [_, (hash_, name_, amount)] = flat
-      expect and { hash == hash_, name == name_ }
-      amount
-    }
-  }
-}
-```
-
-#### Yield continuing output
-
-For any non-terminal step there is a continuing output. The checks required are
-subtly different to that of subbit in.
-
-Recall that the continuing output must match address, not just payment
-credential. Since the currency should be unchanged, we use the currency value
-from the subbit input. The step logic will verify all the entire constant value
-is unchanged, where relevant.
-
-```aiken
-fn yield_out(
-  own_hash_ : ScriptHash,
-  address_ : Address,
-  currency : Currency,
-  outputs : List<Output>
-) -> (Subbit, List<Output>) {
-  when outputs is {
-    [output, ..outputs] -> {
-      let Output { address , datum , value, script_reference } = output
-      if address_ == address {
-        expect InlineDatum(data) = datum
-        expect Datum { own_hash, stage } : Datum = data
-        expect and {
-          own_hash == own_hash_
-          script_reference == None
-        }
-        let amount = amount_out(currency, value)
-        (Subbit { stage, amount }, outputs)
-      }
-      yield_out(own_hash, inputs)
-    }
-    _ -> fail @"expected output"
-  }
-}
-```
+- **Yield subbit in** (`yield_in`, [`io.ak`](../../aiken/lib/subbit/io.ak)): find the next
+  input whose payment credential is the validator, decode its inline datum, extract the stage
+  and the amount of the subbit's asset.
+- **Yield continuing output** (`yield_out`, `io.ak`): the next output must match the input's
+  whole address (not just payment credential), carry an inline datum with the correct
+  `own_hash` and the same constants, and no reference script.
+- **Amount in** (`amount_in`, [`assets.ak`](../../aiken/lib/subbit/assets.ak)): permissive;
+  unanticipated native assets on an input are ignored.
+- **Amount out** (`amount_out`, `assets.ak`): strict; a continuing output carries lovelace plus
+  exactly the subbit's asset and nothing else, preventing token spamming.
 
 ## Txs
 
@@ -768,9 +599,9 @@ flowchart LR
     m --> o_consumer
 ```
 
-### Expire tx
+### Elapse tx
 
-The consumer expires a closed subbit. The provider is deemed to have abandoned
+The consumer elapses a closed subbit. The provider is deemed to have abandoned
 their obligation, or they had none. This unstages the subbit.
 
 ```mermaid
@@ -788,7 +619,7 @@ flowchart LR
       $currency \n
     "]
 
-    i_subbit -->|Main:Expire| m
+    i_subbit -->|Main:Elapse| m
     m --> o_consumer
 ```
 
@@ -869,9 +700,9 @@ flowchart LR
 
     i_subbit_0 -->|Main:steps| m --> o_subbit_0
     m --> o_provider_0
-    i_subbit_1 -->|Batch| m --> o_subbit_1
-    i_subbit_2 -->|Batch| m --> o_subbit_2
-    i_subbit_3 -->|Batch| m --> o_subbit_3
+    i_subbit_1 -->|Defer| m --> o_subbit_1
+    i_subbit_2 -->|Defer| m --> o_subbit_2
+    i_subbit_3 -->|Defer| m --> o_subbit_3
     m --> o_provider_1
 ```
 
@@ -934,7 +765,7 @@ If it is spent with `Main`, then it finds itself by `own_oref`. However, it then
 fails since it's `own_hash` does not match that derived from its payment
 credential.
 
-If if is spent with `Batch`, then there must be another input from the indicated
+If if is spent with `Defer`, then there must be another input from the indicated
 validator address. If that validator cannot be executed (cos it is not known for
 example) then the funds are stranded. If the validator can be executed then the
 funds can be released.
@@ -955,26 +786,26 @@ safe from themselves.
 The above argument regarding an ill-formed subbit allows us to restrict our
 attention to the case of a tx in which:
 
-- well formed subbit is spent as either `Main` or `Batch`, and
-- ill formed subbit is spent with `Batch`
+- well formed subbit is spent as either `Main` or `Defer`, and
+- ill formed subbit is spent with `Defer`
 
 Regardless of the exact make-up as long as there is a `Main` spent, then the
 well formed subbits will be unaffected. It remains to justify that there is a
 `Main` in the spend.
 
-> ... there are `Batch` spends but no `Main`?
+> ... there are `Defer` spends but no `Main`?
 
 If there is a `Mutual` input, then solo validator input constraint will fail.
 
-It remains to consider the case where there are only `Batch` inputs. One of
+It remains to consider the case where there are only `Defer` inputs. One of
 these must appear first in the inputs. On that invocation either:
 
 - It is well formed. Thus it finds itself as first validator input, and fails
   since it matches on `own_oref`
-- It is ill formed. Every well formed `Batch` input will find this as first
+- It is ill formed. Every well formed `Defer` input will find this as first
   validator input. They will then fail, since the `own_hash` value is incorrect.
 
-In this case one of the `Batch` inputs will find itself b
+In this case one of the `Defer` inputs will find itself b
 
 > ... there is more than one `Main`?
 
@@ -983,7 +814,7 @@ This is possible, and it's not a problem.
 We've already established that regardless of the other inputs, a `Main` must
 appear as a first validator input. This invocation will conduct all the
 verification over all subsequent subbits. Any other invocations will simply be
-re-doing some of this work. The purpose of `Batch` is to reduce the cost, by
+re-doing some of this work. The purpose of `Defer` is to reduce the cost, by
 avoiding this repetition.
 
 ### Weaknesses

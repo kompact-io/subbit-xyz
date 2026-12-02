@@ -1,9 +1,4 @@
-//! reqwest middleware for x402, v2: injects a `PAYMENT-SIGNATURE`
-//! request header (costed via `Stamp::resolve_charge`, see `catalog`)
-//! on the way out, once terms have been learned from a prior
-//! `PAYMENT-REQUIRED` and approved by `TermsPolicy`; applies
-//! whichever of `PAYMENT-RESPONSE`/`PAYMENT-REQUIRED` the reply
-//! carries on the way back. Gated behind `reqwest` + `x402`.
+//! reqwest middleware for x402 v2.
 
 use std::sync::Mutex;
 
@@ -20,16 +15,9 @@ use crate::dialect::x402::{
 };
 use crate::reqwest::{ChargeOutcome, Shared, charge_outcome};
 
-/// `reqwest_middleware::Middleware` that injects a request envelope
-/// (via `dialect::x402::request`, costed by `stamp`'s own catalog,
-/// falling back to `policy: P` on a miss) once `accepted` has been
-/// learned -- itself gated by `terms: T`, see
-/// `dialect::x402::TermsPolicy` -- and applies the response header on
-/// the way back. The very first request against a fresh `Stamp` (or
-/// after terms change) carries no payment at all: there's nothing to
-/// pay under yet, so it goes out bare, and the resulting
-/// `PAYMENT-REQUIRED` challenge is what teaches `accepted` for the
-/// caller's own retry.
+/// Pays only once `accepted` is learned. Until then (fresh stamp, or terms changed)
+/// requests go out bare; the `PAYMENT-REQUIRED` challenge, if `terms` approves it,
+/// teaches `accepted` for the caller's retry.
 pub struct Stamp<P, T> {
     shared: Shared,
     accepted: Mutex<Option<SubbitAccept>>,
@@ -64,18 +52,11 @@ impl<P: MissPolicy + 'static, T: TermsPolicy + 'static> Middleware for Stamp<P, 
         extensions: &mut Extensions,
         next: Next<'_>,
     ) -> MwResult<Response> {
-        // --- inject on request, only once terms are known ---
-        // Requests that start before terms are known each go out bare, and each gets its
-        // own challenge: bare means no ticket and no charge, so nothing is shared between
-        // them but `accepted` (see the reply below).
+        // A bare request has no ticket and no charge; concurrent bare requests share only
+        // `accepted`.
         let accepted = self.accepted.lock().unwrap().clone();
-        // Owns the ticket of a paid request: any early return, or this future being
-        // dropped, settles it as unknown.
         let mut pending = None;
         if let Some(accepted) = accepted {
-            // See `reqwest::vanilla::Stamp::handle`'s own doc comment
-            // on why a rejected miss here is a caller-visible error,
-            // not a panic.
             let charge = {
                 let mut stamp = self.shared.lock();
                 stamp
@@ -88,7 +69,6 @@ impl<P: MissPolicy + 'static, T: TermsPolicy + 'static> Middleware for Stamp<P, 
                 ChargeOutcome::Unpriced => return next.run(req, extensions).await,
                 ChargeOutcome::Priced(cost) => cost,
             };
-            // May wait for an outstanding request.
             let (p, envelope) = self
                 .shared
                 .issue(|stamp| x402::try_request(stamp, cost, accepted.clone()))
@@ -98,13 +78,9 @@ impl<P: MissPolicy + 'static, T: TermsPolicy + 'static> Middleware for Stamp<P, 
                 HeaderValue::from_str(&envelope).map_err(|e| MwError::Middleware(e.into()))?;
             req.headers_mut().insert(PAYMENT_SIGNATURE_HEADER, value);
         }
-        // --- send ---
         let resp = next.run(req, extensions).await?;
 
-        // --- extract on response ---
-        // Both x402 headers are read before the body is consumed:
-        // nothing x402-specific rides in the body, see
-        // `transports-v2/http.md`'s own "Response Body".
+        // Nothing x402-specific rides in the body (x402 `transports-v2/http.md`).
         let status = resp.status();
         let url = resp.url().clone();
         let headers = resp.headers().clone();

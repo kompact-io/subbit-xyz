@@ -1,6 +1,4 @@
-//! Human formatting shared by every UI. Pure: no I/O, no clock. Raw
-//! values stay raw in `--json`/`*Json`; these only build the strings a
-//! person reads, so the CLI and the web app can't format differently.
+//! Human formatting shared by every UI. Pure. Raw values stay raw in JSON.
 
 use crate::Error;
 use crate::settings::assets::AssetClass;
@@ -167,8 +165,6 @@ pub fn short(s: &str) -> String {
         _ => s.to_string(),
     }
 }
-
-// --- Display settings: how numbers and times are shown ---------------------
 
 /// How a number is written (`config::Display::notation`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

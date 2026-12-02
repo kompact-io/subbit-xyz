@@ -1,5 +1,4 @@
-//! Floe DTO -> `cardano_sdk` types. Pure conversion plus the two fetch helpers
-//! built on it.
+//! Floe DTO -> `cardano_sdk` types.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -27,12 +26,10 @@ pub enum OutputError {
     ScriptLang(floe_dto_http::cardano::ScriptLang),
 }
 
-/// Full-fidelity conversion of a Floe `TxOutput`: address, value (incl. native
-/// assets), datum and reference script, byte for byte. Must round-trip `script`
-/// faithfully (generic script discovery depends on it). Bech32 text bridges
-/// `amaru_kernel`'s `Address` and `cardano_sdk`'s own (pallas-backed) one.
-/// `ScriptLang`'s discriminant is the real lang-tag byte; Native/PlutusV4 have
-/// no `PlutusVersion`, so they error rather than silently dropping the script.
+/// Byte-for-byte: script discovery depends on `script` round-tripping.
+/// Bech32 bridges `amaru_kernel`'s `Address` and `cardano_sdk`'s.
+/// `ScriptLang`'s discriminant is the lang-tag byte; Native/PlutusV4 error
+/// rather than silently drop the script.
 pub fn to_output(output: &floe_dto_http::cardano::TxOutput) -> Result<Output, OutputError> {
     let bech32 = output.address.0.to_bech32().ok_or(OutputError::Address)?;
     let address = Address::<kind::Any>::from_str(&bech32).map_err(|_| OutputError::Address)?;
@@ -92,13 +89,11 @@ pub fn to_input_output(utxo: &Utxo) -> Result<(Input, Output), OutputError> {
     Ok((to_input(&utxo.txo_ref), to_output(&utxo.output)?))
 }
 
-/// Newtype-free conversion for a classified rejection's input.
 pub fn out_ref_to_input(r: &OutRef) -> Input {
     Input::new(Hash::<32>::from(r.tx_hash), r.index)
 }
 
-/// Live utxos at `pay_hash` as a spendable map; any that fail to convert are
-/// skipped.
+/// Utxos that fail to convert are skipped.
 pub async fn live_map(
     client: &mut impl Backend,
     pay_hash: [u8; 28],
@@ -111,8 +106,7 @@ pub async fn live_map(
         .collect())
 }
 
-/// Locates a reference script among the live utxos at `host_pay_hash`, by exact
-/// match against the known `script`'s bytes (not by re-hashing Floe's copy).
+/// Matches `script`'s exact bytes, not by re-hashing Floe's copy.
 pub async fn find_ref_script(
     client: &mut impl Backend,
     host_pay_hash: [u8; 28],

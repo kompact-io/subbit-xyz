@@ -1,7 +1,5 @@
-//! Runs the real `subbit-console` binary against a throwaway store. Covers the
-//! behaviour a user (or a script using `--json`) depends on: what is printed
-//! where, how input is parsed, and that secrets never travel as arguments.
-//! Nothing here touches the network.
+//! Runs the real binary against a throwaway store: what is printed where, how
+//! input is parsed, and that secrets never travel as arguments. No network.
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -142,9 +140,8 @@ fn secrets_come_from_stdin_never_arguments() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(s.json(&["keyring", "list"]), serde_json::json!(["k"]));
-    // The old positional form is gone: a key on the command line is rejected.
+    // Key on the command line is rejected.
     assert!(!s.run(&["keyring", "add", "k2", &seed]).status.success());
-    // And empty stdin is an error, not a silent no-op.
     assert!(
         !s.with_stdin(&["keyring", "add", "k3"], "\n")
             .status
@@ -190,7 +187,6 @@ fn tags_are_hex_unless_they_are_not_or_forced() {
             v["keytag"].as_str().unwrap().to_string(),
         )
     };
-    // hex stays hex (shown as hex), plain text is kept as text
     let (shown, key) = tag_of("cafe");
     assert_eq!((shown.as_str(), key.ends_with("cafe")), ("cafe", true));
     assert_eq!(tag_of("my-service").0, "my-service");
@@ -201,7 +197,6 @@ fn tags_are_hex_unless_they_are_not_or_forced() {
         ("cafe", true)
     );
     assert_eq!(tag_of("\\@x").0, "@x");
-    // random default is 8 bytes of hex
     let v = s.json(&[
         "queue",
         "open",

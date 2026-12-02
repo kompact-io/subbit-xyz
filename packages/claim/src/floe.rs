@@ -1,6 +1,4 @@
-//! Claim's Floe calls: `subbit-floe` helpers, with the subbit specifics
-//! (`VALIDATOR`, `MIN_ADA_BUFFER`) supplied from `subbit-tx`. Re-exported so
-//! existing `subbit_claim::floe::*` paths keep working.
+//! `subbit-floe` helpers bound to `subbit-tx`'s `VALIDATOR` and `MIN_ADA_BUFFER`.
 
 use cardano_sdk::{Input, Output};
 use floe_client::Backend;
@@ -11,8 +9,7 @@ use subbit_tx::{Channel, MIN_ADA_BUFFER, VALIDATOR, Variables};
 pub use floe_client::grpc::Client;
 pub use subbit_floe::{ChannelError, OutputError, to_input, to_input_output, to_output};
 
-/// Floe's gRPC address, e.g. `http://127.0.0.1:50051`. The transport is this
-/// service's own choice (gRPC), not `subbit-floe`'s.
+/// Floe's gRPC address.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub endpoint: String,
@@ -39,7 +36,7 @@ pub fn spec() -> ChannelSpec {
     }
 }
 
-/// Every live channel utxo, whatever stake credential it delegates to.
+/// Whatever stake credential.
 pub async fn search_all(client: &mut impl Backend) -> floe_client::Result<Vec<Utxo>> {
     subbit_floe::search_live(client, spec().validator_hash, None).await
 }
@@ -57,7 +54,6 @@ pub fn channel_from_utxo(utxo: &Utxo) -> Result<Channel, ChannelError> {
     Ok(Channel::new(p.constants, Variables::new(p.amount, p.stage)))
 }
 
-/// The subbit validator's reference script among the live utxos at `host_pay_hash`.
 pub async fn find_ref_script(
     client: &mut impl Backend,
     host_pay_hash: [u8; 28],

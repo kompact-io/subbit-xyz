@@ -130,7 +130,6 @@ fn rejected(rejection: Rejection) -> Result<(), Rejected> {
     })
 }
 
-/// The channel input a built tx steps.
 fn steps(lc: &Lifecycle, id: Hash<32>) -> Input {
     let channels = lc.queue().channels();
     lc.tx(&id)
@@ -140,7 +139,7 @@ fn steps(lc: &Lifecycle, id: Hash<32>) -> Input {
         .unwrap()
 }
 
-/// Every input (collateral included) of a built tx.
+/// Collateral included.
 fn inputs_of(lc: &Lifecycle, id: Hash<32>) -> BTreeSet<Input> {
     let tx = lc.tx(&id).unwrap();
     tx.inputs().chain(tx.collaterals()).collect()
@@ -239,8 +238,7 @@ fn new_work_elsewhere_does_not_rebuild_next_in_line() {
     assert_eq!(next(&mut lc, s(0)), Some(a));
 }
 
-/// Decision 1: a fresher IOU (here: any different want) for one of next in line's channels
-/// scraps it, and the rebuild carries the new one.
+/// A fresher want for one of next in line's channels scraps it; the rebuild carries it.
 #[test]
 fn a_fresher_want_for_its_channel_scraps_next_in_line() {
     let mut lc = lifecycle(1, Config::default());
@@ -343,9 +341,8 @@ fn a_landed_tx_goes_final_at_depth() {
     );
 }
 
-/// A landing reports the block's height and what the tx takes out of it, read off the tx as
-/// built: its size is the one `Built` reported (unsigned here), its fee the body's, and its
-/// redeemers' execution units.
+/// A landing reports height and footprint: `Built`'s size (unsigned here), the body's fee,
+/// the redeemers' ex-units.
 #[test]
 fn in_block_carries_height_and_footprint() {
     let mut lc = lifecycle(
@@ -509,9 +506,7 @@ fn an_orphan_that_landed_after_all_goes_final() {
     );
 }
 
-/// Endurance, 27 Nov: a tx under congestion neither landed nor died for minutes; the `Mule`
-/// timed it out and forgot it, stranding its 41 steps. Now nothing forgets a tx the chain has
-/// not settled: it stays followed (and rechecked) however long it takes.
+/// Nothing forgets a tx the chain has not settled: forgetting one strands its steps.
 #[test]
 fn a_slow_tx_is_never_timed_out_or_stranded() {
     let mut lc = lifecycle(1, Config::default());
@@ -529,8 +524,7 @@ fn a_slow_tx_is_never_timed_out_or_stranded() {
     );
 }
 
-/// Endurance, 27 Nov: one error in a list of resolutions left the rest unread. Every sent tx
-/// is read from each sighting, whatever the others did.
+/// Every sent tx is read from each sighting, whatever the others did.
 #[test]
 fn one_sighting_settles_every_tx_it_shows() {
     let mut lc = lifecycle(2, Config::default());
@@ -552,9 +546,8 @@ fn one_sighting_settles_every_tx_it_shows() {
     assert!(lc.is_settled());
 }
 
-/// Endurance, 27 Nov: the node measured a signed tx well over its ceiling, and the old back-off
-/// stepped down one byte per retry. The limit shrinks by the reported gap, the work is picked
-/// again under it, and acceptance restores the configured limit.
+/// The limit shrinks by the reported gap (not a byte per retry), work is repicked under it,
+/// and acceptance restores the configured limit.
 #[test]
 fn a_node_size_rejection_shrinks_the_limit_by_the_gap() {
     // Room for a few `Add`s per tx under the configured limit.

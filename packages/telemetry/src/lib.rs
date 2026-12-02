@@ -2,8 +2,7 @@
 //! subscriber, lock-free counters, a Prometheus text renderer, and the
 //! health/metrics routers. See `docs/design/observability.md`.
 //!
-//! Nothing here is specific to any service, and nothing here depends
-//! on one: `subbit-index` must stay free of `subbit-gate`.
+//! Depends on no service: `subbit-index` must stay free of `subbit-gate`.
 
 use std::{
     fmt::Display,
@@ -11,32 +10,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod line;
+
 #[cfg(feature = "http")]
 pub use http::*;
 
-// ---------------------------------------------------------------------------
-// Tracing
-// ---------------------------------------------------------------------------
+// --- Tracing ---
 
 /// Install the process-wide subscriber. `RUST_LOG` sets the filter,
 /// `default` applies when it is unset. `LOG_FORMAT=json` switches the
-/// line format for log shippers. Writes to stderr.
+/// line format for log shippers. Writes to stderr, one line per event:
+/// `<stamp> <type> <json>`, coloured on a terminal (unless `NO_COLOR`), or
+/// one JSON object. See [`line`].
 pub fn init_tracing(default: &str) {
+    use std::io::IsTerminal;
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into());
-    let builder = tracing_subscriber::fmt()
+    let json = std::env::var("LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json"));
+    let ansi = !json && std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr);
-    if std::env::var("LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json")) {
-        builder.json().init();
-    } else {
-        builder.init();
-    }
+        .with_writer(std::io::stderr)
+        .fmt_fields(line::Fields)
+        .event_format(line::Line { json, ansi })
+        .init();
 }
 
-// ---------------------------------------------------------------------------
-// Counters
-// ---------------------------------------------------------------------------
+// --- Counters ---
 
 /// A counter on its own cache line. The only thing a hot path may
 /// touch: `inc`/`add` are one relaxed `fetch_add`, no lock, no hash.
@@ -96,7 +96,6 @@ impl Heartbeat {
         self.last_millis.store(millis, Ordering::Relaxed);
     }
 
-    /// Time since the last `beat`, `None` if it never happened.
     pub fn age(&self) -> Option<Duration> {
         match self.last_millis.load(Ordering::Relaxed) {
             0 => None,
@@ -118,9 +117,7 @@ impl Heartbeat {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Prometheus text exposition
-// ---------------------------------------------------------------------------
+// --- Prometheus text exposition ---
 
 /// Builds one `/metrics` body. Label values are escaped; names are not
 /// checked, keep them `[a-z_]`.
@@ -207,9 +204,7 @@ impl Render {
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-// ---------------------------------------------------------------------------
-// Process series
-// ---------------------------------------------------------------------------
+// --- Process series ---
 
 #[cfg(target_os = "linux")]
 mod process {
@@ -339,9 +334,7 @@ mod process {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Routers
-// ---------------------------------------------------------------------------
+// --- Routers ---
 
 #[cfg(feature = "http")]
 mod http {
@@ -431,7 +424,6 @@ mod http {
             .into_response()
     }
 
-    /// Bind and serve `router` on `listen` until the process exits.
     pub async fn serve(listen: SocketAddr, router: Router) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(listen).await?;
         tracing::info!(%listen, "telemetry listening");

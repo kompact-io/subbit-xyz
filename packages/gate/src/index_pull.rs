@@ -1,34 +1,16 @@
-//! The gate's side of the index: pull `SearchChannels` deltas into an
-//! in-memory view (`subbit_index_client::Follower`), recompute the
-//! decisions that could have changed, and store them (`Ctx::apply_decisions`).
+//! Pull index deltas into a `Follower` view, recompute decisions that could
+//! have changed, store them (`Ctx::apply_decisions`). Stop-serving rules
+//! live on `Ctx`: a failed tick never beats the heartbeat.
 //!
-//! `Puller::tick` is one pull-and-apply; [`run`] (feature `main`) just
-//! calls it every `poll_interval`. The stop-serving rules live on `Ctx`
-//! (`Ctx::ready`/`Ctx::serving`, fed by the heartbeat `apply_decisions`
-//! beats and by `Ctx::set_index_halted`): a failed tick never beats, so
-//! staleness takes over.
+//! Recomputed per tick, by keytag (one keytag can cover several channels):
+//! - every keytag in `SyncReport::changed`, including removals (an empty
+//!   keytag decides `None`/`[]`);
+//! - when the tip advanced, every keytag with an item younger than
+//!   `finality_depth` at the previous tip: maturity changes decisions with
+//!   no new data. O(provider channels).
 //!
-//! # What gets recomputed
-//!
-//! Decisions are per `Keytag`, and one keytag can cover several index
-//! channels (`index_output::choose_backings`), so the unit is a keytag
-//! and the input is every view channel with that keytag
-//! (`Puller::by_keytag`, kept incrementally, provider-matching channels
-//! only). Per tick:
-//!
-//! - the keytag of every `ConstantsExt` in `SyncReport::changed`
-//!   (including ones removed by truncation: their keytag may now have no
-//!   channels, which decides `None`/`[]`);
-//! - when the ledger tip advanced, the keytag of every channel with an
-//!   item still younger than `finality_depth` at the previously applied
-//!   tip (so it may have crossed, or not yet): maturity
-//!   is local, so those can change decision without any new data. This
-//!   scans `by_keytag` (this provider's channels only, items per line
-//!   already trimmed by the index) once per tick, O(provider channels).
-//!
-//! After any failure (sync error, retained-depth halt, db error) the
-//! change set may have been lost, so the next successful tick recomputes
-//! every keytag it knows of (old and new).
+//! After any failure the change set may be lost, so the next good tick
+//! recomputes every keytag, old and new.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -55,11 +37,9 @@ pub enum TickError {
     Apply(#[from] db::Error),
 }
 
-/// What a successful tick did.
 #[derive(Debug, Default)]
 pub struct Tick {
     pub report: SyncReport,
-    /// The keytags whose decisions were recomputed and written.
     pub recomputed: BTreeSet<Keytag>,
 }
 
@@ -68,9 +48,7 @@ pub struct Puller {
     filter: ProviderFilter,
     follower: Follower,
     max_items: Option<u32>,
-    /// This provider's channels in `follower.view()`, by keytag.
     by_keytag: BTreeMap<Keytag, BTreeSet<ConstantsExt>>,
-    /// Tip height at the last fully applied tick.
     applied_tip_height: Option<u64>,
     /// Recompute everything on the next successful tick.
     dirty: bool,
@@ -191,9 +169,6 @@ impl Puller {
                 }
             }
         }
-        // An item can change the decision only by crossing `finality_depth`
-        // between the last applied tip and this one, so "still young at
-        // the last applied tip" covers both crossing and not-yet.
         if let Some(before) = self.applied_tip_height.filter(|&b| b != tip_height) {
             for (keytag, keys) in &self.by_keytag {
                 let immature =
@@ -211,9 +186,7 @@ impl Puller {
     }
 }
 
-/// Pull forever, one tick per `poll_interval`. Failures are logged and
-/// retried at the same pace; `Ctx` stops serving on its own when they
-/// persist (staleness) or when the index retains too little.
+/// Failures are retried at the same pace; `Ctx` stops serving on its own.
 #[cfg(feature = "main")]
 pub async fn run(
     ctx: Arc<Ctx>,

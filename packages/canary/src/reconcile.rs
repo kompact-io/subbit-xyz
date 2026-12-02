@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 /// Every kind of step a consumer stages. `Sub` and `Settle` are `subbit-claim`'s.
 pub const STEP_KINDS: [&str; 5] = ["Open", "Add", "Close", "End", "Elapse"];
 
-/// What the orchestrator staged versus what landed, by step kind, and how many staged steps
-/// left the queue without showing on chain.
 #[derive(Debug, Default, Clone)]
 pub struct StepCounts {
     staged: BTreeMap<&'static str, u64>,
@@ -29,12 +27,10 @@ impl StepCounts {
         }
     }
 
-    /// `n` staged steps left the queue without showing on chain.
     pub fn dropped(&mut self, n: usize) {
         self.dropped += n as u64;
     }
 
-    /// Staged and landed steps of `kind`.
     pub fn of(&self, kind: &str) -> (u64, u64) {
         let get = |m: &BTreeMap<&str, u64>| m.get(kind).copied().unwrap_or(0);
         (get(&self.staged), get(&self.landed))
@@ -55,8 +51,8 @@ impl StepCounts {
     }
 }
 
-/// Watches the run-wide count of accepted spends for a dead L2 (a gate that stopped accepting
-/// while consumers were still spending). Pure: the orchestrator feeds it once per round.
+/// Dead-L2 detector: a gate that stopped accepting while consumers were still spending.
+/// Pure: the orchestrator feeds it once per round.
 #[derive(Debug, Clone, Default)]
 pub struct FlatGuard {
     /// Rounds without progress that trip the guard; 0 turns it off.
@@ -94,7 +90,6 @@ impl FlatGuard {
         Some(self.flat)
     }
 
-    /// The failure line for the end of the run, if the guard ever tripped.
     pub fn failure(&self) -> Option<String> {
         self.tripped.map(|(first, longest)| {
             format!(

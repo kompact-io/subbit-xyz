@@ -1,8 +1,7 @@
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-/// Leaky bucket rate limiter. All time and all costs are in ms. Rate is
-/// fixed at 1 unit/ms. All math is integer.
+/// Leaky bucket. Time and costs in ms; leaks 1 unit/ms.
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, PartialEq)]
 pub struct Bucket {
     #[n(0)]

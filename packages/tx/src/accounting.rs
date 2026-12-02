@@ -1,20 +1,8 @@
-//! Byte-size accounting for a transaction being assembled
-//! incrementally from staged [`Will`]s and [`Open`]s -- the thing
-//! `tx-builder-proposal.md`'s "drain" step is meant to size a
-//! `Batch` against, in place of a flat headcount cap
-//! (`BuildConfig`'s `max_wills_per_tx`/`max_opens_per_tx`).
-//!
-//! Deliberately scoped to just the *marginal* cost of each included
-//! item: [`Will`]/[`Open::size_estimate`], one [`step::redeemer_witness_overhead`]
-//! per included `Will`, and one [`step::signer_bytes`] +
-//! [`step::vkey_witness_bytes`] per *unique* signer across the whole
-//! batch (named once in `required_signers`, signed once in the
-//! witness set -- never per `Will`). It has no opinion on fuel,
-//! collateral, change, or the fee itself -- those are assembly's
-//! job, not this one's. A caller picks a `max_size` budget (protocol
-//! max tx size, minus whatever margin it reserves for fuel/
-//! collateral/change/fee) and hands it to [`Accounting::try_add_will`]/
-//! [`Accounting::try_add_open`].
+//! Marginal byte size of a batch of [`Will`]s and [`Open`]s: each item's
+//! `size_estimate`, a [`step::redeemer_witness_overhead`] per `Will`, and
+//! [`step::signer_bytes`] + [`step::vkey_witness_bytes`] once per *unique*
+//! signer. Fuel, collateral, change and fee are assembly's; the caller's
+//! `max_size` reserves margin for them.
 
 use std::collections::BTreeSet;
 
@@ -25,10 +13,7 @@ use crate::{
     step::{self, Will},
 };
 
-/// Running total: everything committed by `try_add_will`/
-/// `try_add_open` so far. Cheap to clone -- every `try_add_*` clones
-/// `self`, tries the addition on the clone, and only keeps it if
-/// `size()` still fits.
+/// Cheap to clone: each `try_add_*` tries on a clone and keeps it if it fits.
 #[derive(Debug, Clone, Default)]
 pub struct Accounting {
     will_bytes: usize,
@@ -38,7 +23,6 @@ pub struct Accounting {
 }
 
 impl Accounting {
-    /// Exact marginal byte total for everything committed so far.
     pub fn size(&self) -> usize {
         self.will_bytes
             + self.n_wills * step::redeemer_witness_overhead()
@@ -54,9 +38,7 @@ impl Accounting {
         self.signers.len()
     }
 
-    /// Commits `will` (whose required signer is `signer`) only if
-    /// doing so keeps `size()` at or under `max_size`; leaves `self`
-    /// untouched and returns `false` otherwise.
+    /// `false`, and `self` untouched, if it would exceed `max_size`.
     pub fn try_add_will(&mut self, will: &Will, signer: Hash28, max_size: usize) -> bool {
         let mut next = self.clone();
         next.will_bytes += will.size_estimate();
@@ -69,8 +51,6 @@ impl Accounting {
         true
     }
 
-    /// Commits `open` only if doing so keeps `size()` at or under
-    /// `max_size`.
     pub fn try_add_open(&mut self, open: &Open, max_size: usize) -> bool {
         let mut next = self.clone();
         next.open_bytes += open.size_estimate();

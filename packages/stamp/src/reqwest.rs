@@ -3,24 +3,14 @@ pub mod vanilla;
 #[cfg(feature = "x402")]
 pub mod x402;
 
-/// Shared by every reqwest middleware's `handle`: turns a resolved
-/// [`crate::catalog::Charge`] into either the cost to envelope the
-/// request with, or an early outcome (a caller-visible rejection, or
-/// "send unmetered and skip straight to the reply") the caller
-/// returns directly.
 #[cfg(any(feature = "vanilla", feature = "x402"))]
 pub(crate) enum ChargeOutcome {
-    /// No payment envelope: forward the request as-is.
+    /// Forward as-is, no payment envelope.
     Unpriced,
-    /// Pay this amount.
     Priced(u64),
 }
 
-/// Typed errors this module can raise, kept separate from `anyhow` so
-/// a caller inspecting `reqwest_middleware::Error::Middleware`'s
-/// inner value (via `downcast_ref`) sees a real type -- `anyhow` is
-/// only ever the wire this crosses into `reqwest_middleware`'s own
-/// trait signature, never the error's native shape.
+/// A real type so callers can `downcast_ref` the `Error::Middleware` payload.
 #[cfg(any(feature = "vanilla", feature = "x402"))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -35,9 +25,6 @@ pub(crate) fn charge_outcome(
 ) -> Result<ChargeOutcome, Error> {
     use crate::catalog::Charge;
     match charge {
-        // `policy` had its say and still declined: a caller concern (a
-        // different policy, or a middleware layered in front of this
-        // one), never a panic.
         Charge::Reject => Err(Error::Rejected {
             path: path.to_string(),
         }),
@@ -46,18 +33,16 @@ pub(crate) fn charge_outcome(
     }
 }
 
-/// What both middlewares share: the stamp behind a `Mutex` that is only ever held for a
-/// short sync step, never across a send, and a `Notify` that wakes requests waiting for
-/// an outstanding one to settle.
+/// The `Mutex` is held only for short sync steps, never across a send; `settled` wakes
+/// requests waiting on an outstanding one.
 #[cfg(any(feature = "vanilla", feature = "x402"))]
 pub(crate) struct Shared {
     stamp: std::sync::Mutex<crate::Stamp>,
     settled: tokio::sync::Notify,
 }
 
-/// An outstanding request's claim on the stamp. However it ends, it settles its ticket:
-/// [`Pending::finish`] with the reply, or on drop (a transport error, an early return, a
-/// future cancelled mid-flight) as unknown. Either way waiting requests are woken.
+/// Owns an outstanding ticket: settled by [`Pending::finish`], or as unknown on drop
+/// (transport error, early return, cancellation). Either way waiters are woken.
 #[cfg(any(feature = "vanilla", feature = "x402"))]
 pub(crate) struct Pending<'a> {
     shared: &'a Shared,
@@ -81,10 +66,8 @@ impl Shared {
         self.stamp.into_inner().unwrap()
     }
 
-    /// Builds a request with `build` (one short sync step on the stamp), waiting for an
-    /// outstanding request to settle for as long as the stamp says it must. Waiting is
-    /// cancel safe: nothing is charged until `build` succeeds, and the `Pending` it hands
-    /// back owns the ticket from that same step.
+    /// Retries `build` until the stamp stops saying `Wait`. Cancel safe: nothing is
+    /// charged until `build` succeeds, and the `Pending` owns the ticket from that step.
     pub(crate) async fn issue<T>(
         &self,
         mut build: impl FnMut(
@@ -92,8 +75,7 @@ impl Shared {
         ) -> Result<(crate::stamp::Ticket, T), crate::stamp::Wait>,
     ) -> (Pending<'_>, T) {
         loop {
-            // Register for a wake-up before looking, so a settle between the look and
-            // the wait is not lost.
+            // Register before looking, so a settle in between is not lost.
             let mut notified = std::pin::pin!(self.settled.notified());
             notified.as_mut().enable();
             let attempt = {
@@ -116,13 +98,11 @@ impl Shared {
 
 #[cfg(any(feature = "vanilla", feature = "x402"))]
 impl Pending<'_> {
-    /// Settles the ticket with the reply: `apply` is one short sync step on the stamp.
     pub(crate) fn finish<R>(
         self,
         apply: impl FnOnce(&mut crate::Stamp, crate::stamp::Ticket) -> R,
     ) -> R {
-        // Dropping `self` afterwards settles whatever `apply` left outstanding (a reply
-        // that was not a protocol reply) as unknown, and wakes the waiters.
+        // Dropping `self` afterwards settles anything `apply` left outstanding as unknown.
         let mut stamp = self.shared.lock();
         apply(&mut stamp, self.ticket)
     }
@@ -131,8 +111,8 @@ impl Pending<'_> {
 #[cfg(any(feature = "vanilla", feature = "x402"))]
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        // Settling is idempotent, so this is a no-op after `finish`. A poisoned lock
-        // still gets its ticket settled: leaking it would wedge every waiter.
+        // No-op after `finish` (idempotent). A poisoned lock still settles: leaking the
+        // ticket would wedge every waiter.
         let mut stamp = self
             .shared
             .stamp
@@ -167,8 +147,6 @@ mod tests {
         shared.issue(move |s| s.try_request(cost).map(|(t, _)| (t, ())))
     }
 
-    /// A request over the window waits, and is woken when the one in its way settles,
-    /// here by being dropped without a reply (a transport error).
     #[tokio::test]
     async fn a_waiting_request_wakes_when_a_ticket_drops() {
         let shared = shared(1);
@@ -190,7 +168,6 @@ mod tests {
         assert_eq!(shared.lock().in_flight(), 0);
     }
 
-    /// A waiter whose future is dropped charged nothing, and leaks nothing.
     #[tokio::test]
     async fn a_cancelled_wait_leaves_no_ticket() {
         let shared = shared(1);
@@ -207,7 +184,6 @@ mod tests {
         assert_eq!(shared.lock().in_flight(), 0);
     }
 
-    /// A request that gets its reply settles it through `finish`, and wakes the waiter.
     #[tokio::test]
     async fn finishing_a_ticket_wakes_a_waiter() {
         let shared = shared(1);

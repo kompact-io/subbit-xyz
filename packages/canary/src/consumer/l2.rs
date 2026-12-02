@@ -1,6 +1,5 @@
-//! A consumer's L2 side: one spend loop driven by a `Behaviour`, wrapped in the guards
-//! every behaviour shares. The loop records every outcome in a `Tally` and publishes it
-//! after each one; nothing else about it is visible from outside.
+//! A consumer's L2 side: one spend loop driven by a `Behaviour`, wrapped in shared guards.
+//! Every outcome is recorded in a `Tally` and published.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -14,24 +13,18 @@ use super::any_stamp::{AnyStamp, Dialect, SpendError};
 use super::behaviour::{Action, Behaviour, Ctx};
 use super::tally::{Reject, StopReason, Tally};
 
-/// Run-wide knobs, the same for every consumer.
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
-    /// How long any rejected spend makes the loop wait, on top of whatever the behaviour
-    /// asks. Without it a flat-out behaviour floods gate with 402s while `Open` is still
-    /// clearing finality.
     pub reject_backoff: Duration,
-    /// Consecutive counted failures before the loop gives up for good.
     pub failure_cap: u32,
 }
 
-/// What one rejection means for the loop.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
-    /// Retry later; something else (L1's `Add`, an `Open` still landing) resolves it, so
-    /// it may take arbitrarily long and is never counted against the failure cap.
+    /// Resolved elsewhere (L1's `Add`, an `Open` landing): may take arbitrarily long, so never
+    /// counted against the failure cap.
     Await,
-    /// Retry later, but count it: expected to self-correct on the next attempt.
+    /// Counted: expected to self-correct on the next attempt.
     Failure,
     Stop(StopReason),
 }
@@ -55,31 +48,26 @@ fn classify(reject: Reject, ever_accepted: bool) -> Verdict {
     }
 }
 
-/// One spend's result, with the stamp's own view of its funds as of that reply.
+/// With the stamp's own view of its funds as of that reply.
 pub(crate) struct Outcome {
     pub result: Result<(), Reject>,
     pub committed: u64,
     /// The stamp's `spent`: exact for a consumer with one request in flight, only an upper
     /// bound for a pipelined one (which reads `Flight`'s served costs instead).
     pub spent: u64,
-    /// Requests the stamp had outstanding as this one ended, itself included: what actually
-    /// overlapped, as opposed to what the loop issued.
+    /// Outstanding at the stamp as this one ended, itself included: actual overlap, not what
+    /// the loop issued.
     pub overlap: u64,
 }
 
-/// Whether the loop may issue another request.
 #[derive(Debug, PartialEq, Eq)]
 enum Room {
     Open,
-    /// The window is full: wait for a request to end.
     Full,
-    /// Spent plus what is in flight already reaches the cutoff. Nothing more is issued; if
-    /// the in-flight requests all land the cutoff is met, and if some are rejected there is
-    /// room again.
+    /// Spent plus in flight reaches the cutoff; a rejection frees room again.
     Cutoff,
 }
 
-/// The requests the loop has issued and not yet seen end.
 #[derive(Debug)]
 struct Flight {
     window: usize,
@@ -124,15 +112,11 @@ impl Flight {
     }
 }
 
-/// Runs `behaviour` until a guard stops it, or `closing` goes true (the consumer wants its
-/// L1 `Close`). It keeps up to `window` spends in flight: each `Spend` the behaviour decides
-/// issues one request, and a `Wait` delays the next issue, never one in flight. Once a guard
-/// fires, or `closing` does, nothing more is issued and the requests in flight finish, each
-/// outcome recorded and published, before the loop ends. `publish` sees the context after
-/// every outcome and, last, the reason the loop ended; the first reason to fire is the one
-/// reported.
-///
-/// Outcomes are handled in completion order. `window == 1` is the plain one-at-a-time loop.
+/// Runs until a guard fires or `closing` goes true (the consumer wants its L1 `Close`),
+/// keeping up to `window` spends in flight; a `Wait` delays the next issue, never one in
+/// flight. Once stopping, nothing more is issued and in-flight requests finish, each recorded
+/// and published. `publish` sees the context after every outcome and, last, the first stop
+/// reason to fire. Outcomes are handled in completion order.
 #[allow(clippy::too_many_arguments)]
 async fn run_loop<F, Fut>(
     mut spend: F,
@@ -274,7 +258,7 @@ impl L2 {
         })
     }
 
-    /// Starts the spend loop. A no-op once started.
+    /// No-op once started.
     pub fn start(&mut self) {
         let Some(p) = self.pending.take() else { return };
         let stamp = Arc::clone(&self.stamp);
@@ -316,14 +300,12 @@ impl L2 {
         )));
     }
 
-    /// Whether the loop was ever started.
     pub fn started(&self) -> bool {
         self.task.is_some()
     }
 
-    /// Asks the loop to stop gracefully: the requests in flight finish and the final tally
-    /// is published with `StopReason::Closing`. A no-op if it is not running (or already
-    /// stopped), and idempotent.
+    /// Graceful: in-flight requests finish and the final tally is published with
+    /// `StopReason::Closing`. Idempotent; no-op when not running.
     pub fn close(&self) {
         self.closing.send_replace(true);
     }
@@ -372,7 +354,6 @@ mod tests {
         .build(vec!['i'], rand::rngs::StdRng::seed_from_u64(1))
     }
 
-    /// Runs the loop against scripted outcomes; returns the final tally and stop reason.
     async fn drive(
         script: Vec<Result<u64, Reject>>,
         tuning: Tuning,
@@ -439,13 +420,10 @@ mod tests {
         (tally, stopped, t0.elapsed())
     }
 
-    /// What a pipelined run did, beyond its tally.
     struct Run {
         tally: Tally,
         stopped: Option<StopReason>,
-        /// The most requests actually pending at once.
         max_active: usize,
-        /// When each request was issued, from the start.
         issued_at: Vec<Duration>,
     }
 
@@ -534,7 +512,6 @@ mod tests {
         // A rejection frees what it had in flight: back under the cutoff.
         f.ended(2);
         assert_eq!(f.room(4), Room::Open);
-        // No cutoff, no Cutoff.
         assert_eq!(Flight::new(1, None).room(u64::MAX), Room::Open);
     }
 

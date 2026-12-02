@@ -1,9 +1,5 @@
-//! Shared orchestration for benches that drive the real `subbit-gate`
-//! binary as a separate OS process over real HTTP (`firehose.rs`,
-//! `stamp_overhead.rs`) rather than in-process (`db_throughput.rs`,
-//! `l2_throughput.rs`, `worker_threads.rs` don't need this module).
-//! Pulled out once both benches had copy-pasted the same `Server`
-//! verbatim and started drifting out of sync with each other.
+//! For benches driving the real `subbit-gate` binary as a separate process
+//! over HTTP (`firehose.rs`, `stamp_overhead.rs`).
 
 #![allow(dead_code)] // each bench includes this module and uses a different subset
 
@@ -11,25 +7,23 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
-use subbit_gate::Config;
+use subbit_core::{Hash28, Tag, VerifyingKey};
+use subbit_gate::{Config, config::IndexSource};
+use subbit_index::fake::Fake;
+use subbit_l1_dto::Constants;
+use subbit_l2_dto::Terms;
 use tokio::process::{Child, Command};
 
-/// Locates a workspace binary by walking up from this process's own
-/// `current_exe()` to the nearest `target` path component, then
-/// looking directly under `target/<profile>/`. Every workspace binary
-/// lands there regardless of which package defines it -- but *this*
-/// process's own path isn't reliably a fixed number of parents above
-/// that: a plain `[[bin]]` lands directly in `target/<profile>/`, a
-/// `[[bench]]`/`[[test]]` usually lands under `.../deps/`, and on some
-/// cargo versions a package's own bench/test units land nested under
-/// `.../build/<package>/<hash>/out/` (collides with this very crate's
-/// name, `subbit-gate`, since it also has a `build.rs`) -- so anchor
-/// on the one path component that's always present instead of
-/// counting parent hops. Same technique as `examples/echo/tests`'
-/// `support::sibling_bin`.
+/// How often the gate pulls the fake index: short, so `Server::back` returns soon.
+const INDEX_POLL: Duration = Duration::from_millis(50);
+
+/// Finds `target/<profile>/<name>` by anchoring on the `target` path
+/// component of `current_exe()`: bench/test units sit at varying depths
+/// below it (`deps/`, sometimes `build/<pkg>/<hash>/out/`).
 pub fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let components: Vec<_> = exe.components().collect();
@@ -51,24 +45,15 @@ pub fn sibling_bin(name: &str) -> PathBuf {
     bin
 }
 
-/// Spawns `name`. Falls back to spawning a copy placed in
-/// `scratch_dir` (the bench's own tempdir, already proven traversable
-/// since the caller just wrote the config file there) when the
-/// sibling path itself fails with `PermissionDenied` -- e.g. a build
-/// tree sitting under a locked-down ancestor directory on a shared
-/// host, where the binary's own `+x` bit is irrelevant because the OS
-/// never gets far enough to check it.
+/// On `PermissionDenied` (build tree under a locked-down ancestor dir),
+/// falls back to a copy in `scratch_dir`, known traversable.
 fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path) -> Child {
     let bin = sibling_bin(name);
-    // Diagnostic escape hatch, not the default path: set
-    // `FIREHOSE_GATE_LOG=1` to inherit the spawned server's stdout (its
-    // `tracing` output, normally discarded) for ad hoc profiling runs --
-    // see `results.md`'s profiling section. Off by default so normal
-    // bench runs stay exactly as before.
+    // `FIREHOSE_GATE_LOG=1` keeps the server's tracing output, for profiling.
     let inherit_log = std::env::var("FIREHOSE_GATE_LOG").is_ok_and(|v| v == "1");
     let command = |bin: &Path| {
-        // `FIREHOSE_GATE_TASKSET=<cpu list>` pins the server: `taskset -c <list> <bin>`
-        // (taskset execs, so the child pid is the gate pid).
+        // `FIREHOSE_GATE_TASKSET=<cpu list>` pins the server. taskset execs,
+        // so the child pid is the gate pid.
         let mut cmd = match std::env::var("FIREHOSE_GATE_TASKSET") {
             Ok(list) if !list.is_empty() => {
                 let mut c = Command::new("taskset");
@@ -108,17 +93,19 @@ fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path) -> Child {
     }
 }
 
-/// A real `subbit-gate serve` process, listening on a real loopback
-/// port, backed by a fresh on-disk db in its own tempdir.
+/// A real `subbit-gate serve` on loopback with a fresh db, pulling from an
+/// in-process fake index that [`Server::back`] fills.
 pub struct Server {
     _child: Child,
     pid: u32,
     _dir: tempfile::TempDir,
     addr: SocketAddr,
+    index: Arc<Fake>,
+    terms: Terms,
 }
 
 impl Server {
-    /// OS pid of the gate process (for /proc cpu accounting).
+    /// For /proc cpu accounting.
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -128,6 +115,15 @@ impl Server {
     }
 
     pub async fn spawn(mut config: Config) -> Self {
+        let index = Fake::new();
+        let index_addr = index
+            .serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("serve fake index");
+        config.index = Some(IndexSource {
+            poll_interval: INDEX_POLL,
+            ..IndexSource::new(format!("http://{index_addr}"))
+        });
         let dir = tempfile::tempdir().expect("tempdir");
         config.db.db_path = dir.path().join("db.redb").to_string_lossy().into_owned();
         let addr: SocketAddr = {
@@ -152,6 +148,24 @@ impl Server {
             _child: child,
             _dir: dir,
             addr,
+            index,
+            terms: config.terms,
         }
+    }
+
+    /// Waits until the gate has applied them.
+    pub async fn back(&self, channels: impl IntoIterator<Item = (VerifyingKey, Tag)>, amount: u64) {
+        let point = self.index.open_all(channels.into_iter().map(|(key, tag)| {
+            let constants = Constants::new(
+                tag,
+                self.terms.asset.clone(),
+                key,
+                Hash28::from([0; 28]),
+                self.terms.provider,
+                self.terms.close_period,
+            );
+            (constants, amount, 0)
+        }));
+        self.index.applied(point).await;
     }
 }

@@ -53,7 +53,7 @@ pub fn plutus_version_from_str(s: &str) -> anyhow::Result<PlutusVersion> {
 
 const VALIDATOR_NAME: &str = "subbit.subbit.spend";
 
-/// Get the validator blueprint at compile-time, and make the validator hash available on-demand.
+/// From `plutus.json`, embedded at compile time.
 pub static VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
     let blueprint: BTreeMap<String, serde_json::Value> = serde_json::from_str(include_str!(
         concat!(std::env!("CARGO_MANIFEST_DIR"), "/plutus.json")
@@ -88,7 +88,6 @@ pub static VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
         .and_then(|s| plutus_version_from_str(s).ok())
         .unwrap_or_else(|| panic!("failed to extract plutus version from blueprint"));
 
-    // We should decode hex into Vec<u8>
     let script_bytes = validator
         .get("compiledCode")
         .and_then(|value| value.as_str())

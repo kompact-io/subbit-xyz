@@ -1,18 +1,12 @@
-//! Cooperative close: co-sign and broadcast a transaction the consumer
-//! already built, signed, and sent. Not `subbit-tx`, nothing here
-//! constructs a transaction, the consumer did that; this is parsing,
-//! checking, signing, and submitting a transaction that already
-//! exists.
+//! Cooperative close: check, co-sign and submit a transaction the consumer
+//! already built. Nothing here constructs a transaction.
 
 use crate::Keytag;
 
-/// What cooperatively closing a channel needs: given the consumer's
-/// already-built close transaction, an implementation must verify it
-/// (a single first output paying the provider's unredeemed share, no
-/// stake, no datum, no script; the channel's keytag as an input; and,
-/// the one correctness property this exists to enforce, **none** of
-/// its inputs belonging to the provider's own wallet), then co-sign
-/// and broadcast it.
+/// An implementation must verify the close transaction (first output pays
+/// the provider's unredeemed share, no stake/datum/script; keytag is an
+/// input; and above all **no** input from the provider's own wallet), then
+/// co-sign and broadcast it.
 pub trait MutualService: Send + Sync {
     fn close(&self, keytag: &Keytag, transaction: &[u8]) -> Result<(), MutualError>;
 }
@@ -23,9 +17,7 @@ pub enum MutualError {
     NotSupported,
 }
 
-/// Placeholder `MutualService`: nothing implements cooperative close
-/// yet, so this always errors. `Ctx::from_config` uses this until a
-/// real implementation exists to pass to `Ctx::new` instead.
+/// Placeholder used by `Ctx::from_config`: no implementation exists yet.
 #[derive(Debug, Default)]
 pub struct Unsupported;
 

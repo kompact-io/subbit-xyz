@@ -1,25 +1,16 @@
-//! `Mule`: a decorator over a [`Wallet`] that tracks what it submits.
+//! `Mule`: a [`Wallet`] decorator that tracks what it submits.
 //!
-//! Every submission goes one way. [`submit`](Wallet::submit) tracks the tx and makes
-//! its first attempt with the same function every later attempt uses, so a rejection
+//! The first attempt and every resubmit go through one function, so a rejection
 //! means the same thing whether it came first or fifth:
 //!
-//! - what the backend says is classified once ([`Rejection`]), and becomes an
-//!   [`Outcome`] the [`Tracker`] acts on;
-//! - whether a tx can still land is decided only from what the chain shows (the status
-//!   of its inputs), never from the caller's own view;
+//! - backend replies are classified once ([`Rejection`]) into an [`Outcome`];
+//! - whether a tx can still land is decided only from its inputs' chain status,
+//!   never from the caller's view;
 //! - how long to keep trying is the [`Policy`]'s alone.
 //!
-//! What comes out is a [`Resolution`]: `Landed`, `Dead`, `TimedOut`, or a terminal
-//! rejection the caller must act on by building a different tx. Callers read them from
-//! [`step`](Mule::step), [`await_resolved`](Mule::await_resolved) or
-//! [`take_resolved`](Mule::take_resolved); each is delivered once.
-//!
-//! `utxos` leaves out inputs an unresolved tx already spends, so fuel can't be
-//! double-picked between consecutive submissions.
-//!
-//! Time and sleeping come from a [`Clock`] the caller supplies, so this is the same
-//! code on tokio and in a browser.
+//! Each [`Resolution`] is delivered once, via `step`, `await_resolved` or
+//! `take_resolved`. `utxos` leaves out inputs an unresolved tx spends, so fuel
+//! can't be double-picked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -38,20 +29,17 @@ use super::tracker::{Observation, Outcome, Resolution, Tracker};
 use crate::Wallet;
 use crate::wallet::Classify;
 
-/// What happened during one [`Mule::step`], for the caller to log or count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// An attempt went out and was accepted.
     Resubmitted(Hash<32>),
     /// The backend already has it; the next attempt is pushed out.
     AlreadyKnown(Hash<32>),
-    /// An attempt came back rejected. `rejection` says what, if anything, cures it.
     ResubmitFailed {
         id: Hash<32>,
         rejection: Rejection,
         message: String,
     },
-    /// Nothing was learned this step (the backend errored); state is untouched.
+    /// Backend errored; state is untouched.
     ObserveFailed(String),
 }
 
@@ -61,15 +49,13 @@ pub struct StepReport {
     pub resolved: Vec<(Hash<32>, Resolution)>,
 }
 
-/// `backend` is the `Mule`'s own view of the chain, for watching inputs: give
-/// it its own connection, since the wallet's is busy being `&mut`.
+/// `backend` watches inputs: give it its own connection, the wallet's is `&mut`.
 pub struct Mule<W: Wallet, B: Backend> {
     wallet: W,
     backend: B,
     clock: Clock,
     tracker: Tracker<Transaction<ReadyForSigning>>,
-    /// What a `submit` learned and nobody has read yet: handed on by the next `step`, or
-    /// taken by [`take_resolved`](Self::take_resolved).
+    /// From `submit`, unread: handed on by the next `step` or `take_resolved`.
     undelivered: StepReport,
 }
 
@@ -96,8 +82,8 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         &self.clock
     }
 
-    /// Everything unresolved txs spend. `utxos` already leaves these out of
-    /// fuel; callers staging other inputs (channels) should leave them out too.
+    /// `utxos` already excludes these; callers staging other inputs (channels)
+    /// should exclude them too.
     pub fn in_flight_inputs(&self) -> BTreeSet<Input> {
         self.tracker.inputs()
     }
@@ -106,14 +92,12 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         &self.tracker
     }
 
-    /// Resolutions a `submit` produced that no `step` has handed on yet. A caller that
-    /// builds and submits in a loop reads these after each submit, to react at once.
+    /// Resolutions from `submit` not yet handed on by a `step`.
     pub fn take_resolved(&mut self) -> Vec<(Hash<32>, Resolution)> {
         std::mem::take(&mut self.undelivered.resolved)
     }
 
-    /// The one place an attempt is made and classified: the first submit of a tx, and
-    /// every resubmit after it.
+    /// The one place an attempt is made and classified, first or resubmit.
     async fn attempt(&mut self, id: Hash<32>, at: Duration, report: &mut StepReport) {
         let Some(tx) = self.tracker.get(&id) else {
             return;
@@ -151,7 +135,6 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         report.events.push(event);
     }
 
-    /// Asks the chain about every tracked input and resolves what that settles.
     async fn observe(&mut self, at: Duration, report: &mut StepReport) {
         let inputs = self.tracker.inputs();
         match observe::status(&mut self.backend, &inputs).await {
@@ -169,7 +152,6 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         }
     }
 
-    /// One pass: attempt what's due, then observe if it's time.
     pub async fn step(&mut self) -> StepReport {
         let mut report = std::mem::take(&mut self.undelivered);
         let at = self.clock.now();
@@ -186,9 +168,7 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
         report
     }
 
-    /// Drives [`step`](Self::step), sleeping between, until every tx in
-    /// `ids` has resolved. Returns their resolutions. (With `give_up_after:
-    /// None` and a tx that never resolves, this never returns.)
+    /// With `give_up_after: None` and a tx that never resolves, never returns.
     pub async fn await_resolved(&mut self, ids: &[Hash<32>]) -> Vec<(Hash<32>, Resolution)> {
         let mut pending: BTreeSet<Hash<32>> = ids.iter().copied().collect();
         let mut done = Vec::new();
@@ -253,18 +233,15 @@ impl<W: Wallet, B: Backend> Wallet for Mule<W, B> {
         self.wallet.sign_tx(tx).await
     }
 
-    /// Tracks `tx` and makes its first attempt. Never fails: whatever the backend says is
-    /// recorded, and what it means for the tx comes out as a [`Resolution`].
+    /// Never fails: the backend's answer comes out as a [`Resolution`].
     async fn submit(&mut self, tx: &Transaction<ReadyForSigning>) -> Result<Hash<32>, Self::Error> {
         let id = tx.id();
         let at = self.clock.now();
         let inputs = tx.inputs().chain(tx.collaterals()).collect();
         self.tracker.track(id, tx.clone(), inputs, at);
-        // The first attempt is the same operation as every later one. Its tx is due now.
         let mut report = StepReport::default();
         self.attempt(id, at, &mut report).await;
-        // A `MissingInput` asks to be observed now: that is how a spent input is told
-        // from one that is merely not visible yet.
+        // Observe at once on `MissingInput`: tells a spent input from one not yet visible.
         if self.tracker.observe_due(at) {
             self.observe(at, &mut report).await;
         }

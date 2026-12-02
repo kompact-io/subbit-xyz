@@ -31,7 +31,6 @@ pub struct Keytag(
 );
 
 impl Keytag {
-    /// Build a `Keytag` by concatenating a `VerifyingKey` with `Tag`.
     pub fn new(key: VerifyingKey, tag: Tag) -> Self {
         let key: [u8; 32] = key.into();
         let mut buf = Vec::with_capacity(32 + tag.len());
@@ -40,7 +39,6 @@ impl Keytag {
         Keytag(buf)
     }
 
-    /// Inverse of `new`: split back into the `VerifyingKey` and `Tag`
     pub fn split(self) -> (VerifyingKey, Tag) {
         let mut buf = self.0;
         assert!(buf.len() >= 32, "Keytag shorter than 32 bytes");
@@ -57,7 +55,6 @@ impl fmt::Display for Keytag {
     }
 }
 
-/// Error returned by `Keytag::from_str` for malformed hex input.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum KeytagParseError {
     #[error("hex: {0}")]
@@ -103,10 +100,6 @@ impl From<Keytag> for Vec<u8> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// redb
-// ---------------------------------------------------------------------------
-
 impl RedbValue for Keytag {
     type SelfType<'a> = Keytag;
     type AsBytes<'a> = &'a [u8];
@@ -135,9 +128,7 @@ impl RedbValue for Keytag {
     }
 }
 
-// Byte comparison here matches the derived `Ord` above: `Vec<u8>`'s
-// lexicographic ordering is the same as comparing the raw byte slices,
-// so redb's on-disk sort order agrees with `Keytag`'s own `Ord`.
+// Must agree with the derived `Ord` (lexicographic bytes).
 impl RedbKey for Keytag {
     fn compare(data1: &[u8], data2: &[u8]) -> Ordering {
         data1.cmp(data2)

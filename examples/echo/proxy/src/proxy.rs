@@ -77,14 +77,9 @@ mod with_subbit {
 
     #[derive(Default)]
     pub struct ProxyCtx {
-        /// The consumer's own dialect auth header(s) from the spend
-        /// call, reused unchanged for this same request's refund.
         auth_headers: http::HeaderMap,
-        /// `subbit-gate`'s own reply header(s) to the spend call,
-        /// relayed onto the real response.
         relay_headers: http::HeaderMap,
-        /// The gate's word on whether this route's price depends on what
-        /// is served, so the response must be reported back to it.
+        /// The route's price depends on what is served, so the response is reported back.
         reconcile: bool,
     }
 
@@ -172,8 +167,7 @@ mod with_subbit {
                 )
             {
                 let path = session.req_header().uri.path().to_string();
-                // Fire-and-forget: a failed refund never blocks or fails
-                // the response already being served to the consumer.
+                // Fire-and-forget: a failed refund never fails the response already served.
                 if let subbit_gate_client::Outcome::Ko { status, .. } =
                     client.refund(&path, &report).await
                 {

@@ -1,6 +1,5 @@
-//! Gate's counters and their `/metrics` rendering. See
-//! `docs/design/observability.md` for the overhead budget: anything
-//! `Ctx`'s request path touches here is one relaxed atomic add.
+//! Gate counters and `/metrics` rendering. The request path pays one relaxed
+//! atomic add. See docs/design/observability.md.
 
 use std::{
     sync::Mutex,
@@ -29,8 +28,7 @@ impl Verb {
     }
 }
 
-/// One slot per way a request can end. `outcome` is the coarse class,
-/// `reason` the specific one; both are labels on `requests_total`.
+/// One slot per way a request can end: coarse `outcome`, specific `reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kind(usize);
 
@@ -130,7 +128,6 @@ mod tests {
     #[test]
     fn requests_are_counted_by_outcome_and_rendered() {
         let (_file, ctx) = ctx();
-        // No `subbit` header: no dialect recognises it, a challenge.
         ctx.handle_spend(&HeaderMap::new(), "/x");
         ctx.handle_spend(&HeaderMap::new(), "/x");
         ctx.handle_refund(&HeaderMap::new(), "/x");
@@ -162,9 +159,8 @@ pub struct Metrics {
     spent: Line,
     refunded: Line,
     index_batches: Line,
-    /// Beats on every applied index batch; readiness reads it.
+    /// Readiness reads it.
     pub index_applied: Heartbeat,
-    /// The last channel scan, reused until `scan_interval` passes.
     scan: Mutex<Option<(Instant, ChannelCounts)>>,
 }
 
@@ -211,7 +207,6 @@ impl Metrics {
         self.refunded.add(amount);
     }
 
-    /// Test-only: `(ious, iou_funds, spent, refunded)`.
     #[cfg(test)]
     pub(crate) fn funds_for_test(&self) -> (u64, u64, u64, u64) {
         (
@@ -227,9 +222,8 @@ impl Metrics {
         self.index_applied.beat();
     }
 
-    /// The channel scan is the one expensive gauge: a full table read.
-    /// At most one per `interval`; a scrape inside it reuses the last.
-    /// Runs on the scraping thread, so callers run it off the runtime.
+    /// A full table read, at most once per `interval`. Callers run it off
+    /// the runtime.
     fn channel_counts(&self, db: &Db, interval: Duration) -> Option<ChannelCounts> {
         let mut scan = self.scan.lock().unwrap();
         if let Some((at, counts)) = scan.as_ref()

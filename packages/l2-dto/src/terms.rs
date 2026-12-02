@@ -6,22 +6,16 @@ use subbit_core::{Duration, Hash28};
 
 use crate::{Asset, Catalog, OutputRef};
 
-/// The conventional discovery path a provider serves its own `Terms`
-/// from (`GET {base_url}{WELL_KNOWN_PATH}` -> JSON `Terms`), shared so
-/// a server mounting the route (`subbit-gate`'s own `app.rs`) and a
-/// client fetching it (`subbit-console`'s `ui::wasm::providers_fetch`)
-/// can't drift apart on the literal.
+/// `GET {base_url}{WELL_KNOWN_PATH}` serves JSON `Terms`.
 pub const WELL_KNOWN_PATH: &str = "/.well-known/subbit";
 
 /// Provider terms of service.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Terms {
-    /// Which Cardano network this provider is deployed on.
     #[n(0)]
     pub network: crate::Network,
-    /// The subbit validator's own script hash. Consumer/client should
-    /// ensure this is acceptable before engaging.
+    /// Validator script hash; the consumer must vet it before engaging.
     #[n(1)]
     pub script: Hash28,
     /// Required asset, as appears in `datum.constants.asset`.
@@ -33,22 +27,17 @@ pub struct Terms {
     /// Close period, as appears in `datum.constants.close_period`.
     #[n(4)]
     pub close_period: Duration,
-    /// Block depth a UTxO must reach before the provider treats it as
-    /// settled.
+    /// Blocks before the provider treats a UTxO as settled.
     #[n(5)]
     pub confirmation_depth: u32,
-    /// The minimum amount the first IOU must carry when opening a
-    /// channel. It becomes part of the consumer's spendable balance.
-    /// Prevents dust accounts.
+    /// Minimum first IOU when opening; still spendable by the consumer. Prevents dust
+    /// accounts.
     #[n(6)]
     pub min_iou_amount: u64,
-    /// Resource catalog. Every script/asset must define its own
-    /// catalog. Consumer should consent to the catalog and its cost
-    /// model prior to autonomous engagement; the issuer disengages a
-    /// server that deviates from it, to the consumer's detriment.
+    /// Per script/asset. The consumer consents to it before autonomous engagement.
     #[n(7)]
     pub catalog: Catalog,
-    /// Tx helper: reference script for the validator.
+    /// Tx-building helper.
     #[n(8)]
     pub reference_script: Option<OutputRef>,
 }

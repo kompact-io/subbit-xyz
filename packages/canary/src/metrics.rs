@@ -9,7 +9,6 @@ use crate::consumer::{Dialect, Reject};
 use crate::orchestrator::Totals;
 use crate::reconcile::{STEP_KINDS, StepCounts};
 
-/// How a round's flush ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushOutcome {
     Ok,
@@ -31,9 +30,7 @@ impl FlushOutcome {
 
 #[derive(Default)]
 pub struct Metrics {
-    /// Rounds run so far.
     rounds: Line,
-    /// Not-yet-reaped consumers after the last round.
     live: Line,
     spawned: Line,
     /// By `Dialect::ALL`.
@@ -50,8 +47,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// The run so far: `rounds` run, `live` consumers not yet reaped, and the totals over
-    /// every consumer ever spawned.
+    /// `totals` cover every consumer ever spawned.
     pub fn observe(&self, rounds: u64, live: usize, totals: &Totals, steps: &StepCounts) {
         self.rounds.set(rounds);
         self.live.set(live as u64);

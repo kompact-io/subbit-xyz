@@ -9,9 +9,7 @@ pub use config::Config;
 mod bucket;
 pub use bucket::Bucket;
 
-/// Ties a Config and a clock function together to gate actions against a
-/// Bucket. Doesn't own bucket state, callers own the Bucket (e.g. loaded
-/// from redb inside a write txn) and pass it in per call.
+/// Callers own the `Bucket` (e.g. loaded in a write txn) and pass it in.
 pub struct Limiter {
     capacity: u64,
     actions: action::Config,
@@ -40,14 +38,12 @@ impl Limiter {
         self.actions.cost(action)
     }
 
-    /// Mirrors Bucket::add, attempt `action` against `bucket` at the
-    /// current time. Returns true if admitted.
+    /// True if admitted.
     pub fn add(&self, bucket: &mut Bucket, action: Action) -> bool {
         bucket.add(self.cost(action), self.now())
     }
 
-    /// Mirrors Bucket::sub, credit back `action`'s cost (e.g. on a
-    /// successful, revenue-generating verification).
+    /// Credit back, e.g. after a successful, revenue-generating verify.
     pub fn sub(&self, bucket: &mut Bucket, action: Action) {
         bucket.sub(self.cost(action), self.now())
     }

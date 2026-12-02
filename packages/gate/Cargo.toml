@@ -81,6 +81,7 @@ subbit-stamp = { workspace = true, default-features = false, features = [
   "vanilla",
 ] }
 cryptoxide.workspace = true
+subbit-index = { workspace = true, features = ["server"] }
 
 [[bin]]
 name = "subbit-gate"

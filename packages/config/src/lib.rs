@@ -1,7 +1,5 @@
-//! An opinionated config loader supporting secrets.
-//!
-//! Layered config loading: TOML base, optional TOML overlay, optional env
-//! overrides. Precedence (later wins): `base` < `overlay` < env.
+//! Layered config: TOML base, optional TOML overlay (secrets), optional env overrides.
+//! Later wins: `base` < `overlay` < env.
 
 use std::path::Path;
 
@@ -23,8 +21,7 @@ impl From<figment::Error> for Error {
 pub struct Sources<'a> {
     /// Lowest precedence. Typically checked into version control.
     pub base: &'a Path,
-    /// Merged after `base`; overrides matching keys. Typically a secrets
-    /// file, kept out of version control.
+    /// Overrides matching keys. Typically a secrets file, kept out of version control.
     pub overlay: Option<&'a Path>,
     /// Merged last; overrides both files. Nested keys use `__` as the
     /// separator, e.g. `PREFIX_LIMITER__MAX_REQUESTS` -> `limiter.max_requests`.
@@ -39,9 +36,7 @@ impl<'a> Sources<'a> {
             env_prefix: None,
         }
     }
-    /// Assemble (without extracting) the layered `Figment` for `sources`.
-    /// Exposed separately from `load` so callers can keep merging additional
-    /// providers before extracting.
+    /// Unextracted, so callers can merge more providers first.
     pub fn figment(&self) -> Figment {
         let mut f = Figment::new();
         f = f.merge(Toml::file(self.base));
@@ -54,7 +49,6 @@ impl<'a> Sources<'a> {
         f
     }
 
-    /// Load and extract `T` from `sources`. See [`Sources`] for precedence.
     pub fn load<T: DeserializeOwned>(&self) -> Result<T, Error> {
         Ok(self.figment().extract()?)
     }

@@ -1,14 +1,5 @@
-//! Cross-platform async sleep. `tx::submit`'s retry/backoff loop is
-//! the one place in this crate's core logic that needs to wait between
-//! attempts, and that logic has to work compiled either way (native
-//! `ui::cli`/`subbit-canary`, or wasm `ui::wasm`) without either skin
-//! owning the implementation -- same "same logic engine everywhere"
-//! rule as everything else in this crate (`lib.rs`'s own doc). No new
-//! third-party dependency: native defers to `tokio::time::sleep`
-//! (every native caller here already runs under a tokio runtime);
-//! wasm uses the browser's own `setTimeout`, via `web-sys`/
-//! `wasm-bindgen-futures`, both already crate dependencies for
-//! `ui::wasm`'s other needs.
+//! Cross-platform async sleep for the `Mule`'s [`clock`]: tokio natively,
+//! `setTimeout` on wasm.
 
 use std::time::Duration;
 
@@ -29,8 +20,7 @@ pub(crate) async fn sleep(duration: Duration) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
-/// The `Mule`'s clock in this crate: `web-time`'s monotonic time (a browser's
-/// `std::time::Instant` panics) and this module's own [`sleep`].
+/// `web-time`'s monotonic time (a browser's `std::time::Instant` panics).
 pub(crate) fn clock() -> subbit_wallet::Clock {
     subbit_wallet::Clock::real(|d| Box::pin(sleep(d)))
 }

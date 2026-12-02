@@ -10,19 +10,16 @@ use floe_dto_http::query::ReadUtxosRequest;
 /// What the backend can say about one input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputStatus {
-    /// Present and unspent.
     Live,
-    /// Spent, and by which tx. Positive evidence: this settles landed vs dead.
+    /// Positive evidence: settles landed vs dead.
     SpentBy(Hash<32>),
-    /// Not in the backend's view at all. Weaker evidence than `SpentBy`.
+    /// Weaker evidence than `SpentBy`.
     Unknown,
 }
 
 /// `ReadUtxos` is never paginated; keep each request modest.
 const CHUNK: usize = 200;
 
-/// Status of every input asked about. Give the backend its own connection:
-/// the wallet's is busy being `&mut`.
 pub(super) async fn status<B: Backend>(
     backend: &mut B,
     inputs: &BTreeSet<Input>,

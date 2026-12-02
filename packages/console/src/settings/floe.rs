@@ -1,12 +1,6 @@
-//! Floe I/O glue, generic over `floe_client::Backend` -- never tied to
-//! a transport, so `floe_client::http::json::Client` (wasm, via
-//! `"http-json"`'s wasm32 `gloo-net` substitute) and any future native
-//! transport (same `Client`, via `reqwest`) both just work.
-//!
-//! Just `discover_live`: every live txo at each whitelisted validator
-//! (plan section K). It backs the queue's live-txo cache and submit's
-//! reference-script lookup. Channel lineage is not built here: it is
-//! computed by `Ctx::refresh_lineage` (from `subbit-index`, or from Floe directly).
+//! Floe discovery of live txos at whitelisted validators, generic over
+//! `floe_client::Backend`. Backs the queue's live-txo cache and submit's
+//! ref-script lookup; lineage is `Ctx::refresh_lineage`.
 
 use std::collections::BTreeSet;
 
@@ -14,18 +8,15 @@ use cardano_sdk::Hash;
 use floe_client::Backend;
 use floe_dto_http::query::Utxo;
 
-/// Where the queue's reference script came from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum ReferenceSource {
-    /// A provider's published one (preferred), by label.
+    /// Preferred.
     Provider(String),
-    /// One a wallet of ours holds on-chain.
     SelfHosted,
 }
 
-/// Every live TxO at any whitelisted validator's payment credential
-/// (any stake credential). A Floe-side error for any validator aborts
-/// the fetch.
+/// Every live TxO at any whitelisted validator's payment credential (any
+/// stake credential). A Floe error for any validator aborts the fetch.
 pub async fn discover_live(
     backend: &mut impl Backend,
     validators: &BTreeSet<Hash<28>>,
@@ -49,8 +40,7 @@ mod tests {
     };
     use floe_dto_http::submit::SubmitTxResponse;
 
-    /// Canned per-`pay_hash` responses, one page each -- enough to
-    /// exercise multi-validator merging without a real server.
+    /// Canned per-`pay_hash` responses, one page each.
     struct MockBackend(std::collections::BTreeMap<[u8; 28], SearchUtxosResponse>);
 
     impl Backend for MockBackend {

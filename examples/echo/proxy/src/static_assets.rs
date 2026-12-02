@@ -18,11 +18,8 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// Serves `path` from the embedded bundle if it matches one, bypassing
-/// any metering: these bytes have no catalog entry, and the page has
-/// to load (wasm included) before it has any means to spend at all.
-/// `None` if `path` isn't a static asset, so the caller falls through
-/// to the normal (metered) proxy path.
+/// Unmetered: the page must load (wasm included) before it can spend. `None` falls through
+/// to the metered proxy path.
 pub async fn serve(session: &mut Session, path: &str) -> Option<Result<bool>> {
     let lookup = if path == "/" {
         "index.html"

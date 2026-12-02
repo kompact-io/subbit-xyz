@@ -1,9 +1,5 @@
-//! subbit-console via cli.
-//!
-//! Same engine as the web app (`Ctx`); this file only parses arguments,
-//! does the native I/O (file, HTTP, Floe) and hands every result to
-//! `render::Render`, the only thing here that prints. Every command
-//! takes `--json`.
+//! CLI skin over `Ctx`: parses arguments, does native I/O, and hands every
+//! result to `render::Render`, the only thing here that prints.
 
 mod args;
 mod io;
@@ -19,8 +15,6 @@ use crate::{Ctx, Error, ManualTerms, OpenRequest, SigningKeyHex};
 use args::*;
 use io::*;
 use render::Render;
-
-// --- run --------------------------------------------------------------------
 
 pub fn run() -> Result<(), Error> {
     let cli = Cli::parse();
@@ -466,7 +460,6 @@ fn queue(cmd: QueueCmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Result<(
     Ok(())
 }
 
-/// Prints claim rows, and says on stderr how many couldn't be queued.
 fn report_claims(r: &Render, rows: &[crate::ClaimRow]) -> Result<(), Error> {
     let failed = rows.iter().filter(|c| c.error.is_some()).count();
     if failed > 0 {

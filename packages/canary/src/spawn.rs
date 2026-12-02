@@ -20,9 +20,7 @@ pub struct Config {
     pub mix: BTreeMap<String, u32>,
     /// Mean number of unfinished consumers to hold.
     pub target_live: usize,
-    /// A guess at a consumer's lifetime in rounds, spawn to done. Sets the starting arrival
-    /// rate (`target / lifetime`); the rate then adapts, so a wrong guess only slows
-    /// settling.
+    /// Guessed consumer lifetime in rounds; seeds the arrival rate (see `Spawner::due`).
     pub expected_lifetime_rounds: u64,
     /// Cap on consumers built in one round, bounding one round's `Open` batch.
     pub max_per_round: usize,
@@ -48,7 +46,6 @@ pub struct Spawner {
     deck: Vec<String>,
     deck_rng: StdRng,
     plan_rng: StdRng,
-    /// Consumers per round, adjusted every round.
     rate: f64,
     /// Fractional consumers carried between rounds.
     carry: f64,
@@ -103,18 +100,13 @@ impl Spawner {
         })
     }
 
-    /// No more consumers will ever be built.
     pub fn exhausted(&self) -> bool {
         self.cfg.total.is_some_and(|t| self.spawned >= t)
     }
 
-    /// How many consumers to build this round given how many are unfinished.
-    ///
-    /// The arrival rate starts at `target / lifetime`, which holds `target` live on average
-    /// if the lifetime guess is right (Little's law). It then integrates the error: it
-    /// keeps rising while the population is short and falling while it is over, so a wrong
-    /// guess only slows settling and leaves no bias. Arrivals are spread over rounds, so
-    /// consumers do not all finish together.
+    /// The rate starts at `target / lifetime` (Little's law), then integrates the error, so a
+    /// wrong lifetime guess only slows settling and leaves no bias. Arrivals are spread over
+    /// rounds so consumers do not all finish together.
     pub fn due(&mut self, unfinished: usize) -> usize {
         if self.exhausted() {
             return 0;
@@ -146,8 +138,7 @@ impl Spawner {
         self.deck.pop().expect("mix has a positive weight")
     }
 
-    /// Builds the next consumer. The caller registers the returned seed's signing key with
-    /// the chain.
+    /// The caller registers the returned seed's signing key with the chain.
     pub async fn build(&mut self) -> anyhow::Result<(Consumer, [u8; 32])> {
         let i = self.spawned;
         let name = self.next_persona();

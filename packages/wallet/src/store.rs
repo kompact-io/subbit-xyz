@@ -1,29 +1,12 @@
-//! Persisted wallet material: at most one signing key, at most one
-//! delegation credential (single-address wallet, single optional
-//! delegation -- see `plan-embedded-wallet.md`'s scope note). This is
-//! the *only* thing `Store` holds, which is what makes "export" and
-//! "view" trivial below: there's no larger app blob to carve a subset
-//! out of, unlike e.g. `subbit-console::Store` (which holds a whole
-//! app's worth of data and has to pick this kind of thing back out of
-//! a bigger Export). Serializing this `Store` IS the export.
-//!
-//! `cardano_sdk::LeakableSigningKey` (not a custom hex wrapper) is the
-//! exact, already-existing type for this: a `SigningKey` that opts
-//! into hex-string `serde` deliberately, named to make the risk
-//! explicit at every use site, not a type this crate invents.
+//! Persisted wallet material: at most one signing key and one delegation
+//! credential. Nothing else, so serializing `Store` is the export.
 
 use std::path::Path;
 
 use cardano_sdk::{Credential, LeakableSigningKey};
 
-/// `key`'s raw hex seed, for display/backup. Routes through
-/// `LeakableSigningKey`'s own serde impl (which does the actual
-/// `unsafe` leak internally, already named/audited for exactly this)
-/// rather than any caller duplicating that `unsafe` block themselves.
-/// A free function, not a `Store` method: it operates on a key a
-/// caller already has in hand (e.g. straight out of `Store::
-/// signing_key`, or one `Embedded::new` hasn't been given to yet),
-/// not on `Store` itself.
+/// Raw hex seed, for display/backup. Goes through `LeakableSigningKey`'s
+/// serde impl so no caller duplicates its `unsafe` leak.
 pub fn reveal_hex(key: &LeakableSigningKey) -> String {
     match serde_json::to_value(key) {
         Ok(serde_json::Value::String(hex)) => hex,
@@ -54,22 +37,14 @@ impl Store {
         self.signing_key.is_none()
     }
 
-    /// Clears both fields. Named distinctly from a plain `clear`/
-    /// `Default::default()` to make the intent ("the user asked for
-    /// this key to be gone") explicit at every call site -- see
-    /// `plan-embedded-wallet.md`'s scrubbable requirement. Does not
-    /// (and, short of a `zeroize`-style dependency this crate
-    /// deliberately doesn't take on to keep scope tight, cannot fully)
-    /// guarantee the dropped key's bytes are wiped from memory --
-    /// dropping `self.signing_key`/`self.delegation` is the extent of
-    /// what this method does; persisting the result (`save`/`to_json`)
-    /// is the caller's job, same as every other mutation here.
+    /// Drops both fields; does not wipe the bytes from memory (no `zeroize`).
+    /// Persisting is the caller's job.
     pub fn scrub(&mut self) {
         self.signing_key = None;
         self.delegation = None;
     }
 
-    // --- wasm / browser: plain JSON string, caller owns localStorage ---
+    // Browser: caller owns localStorage.
 
     pub fn to_json(&self) -> Result<String, Error> {
         Ok(serde_json::to_string(self)?)
@@ -78,8 +53,6 @@ impl Store {
     pub fn from_json(json: &str) -> Result<Self, Error> {
         Ok(serde_json::from_str(json)?)
     }
-
-    // --- native: a file, same shape as every other Store in this workspace ---
 
     pub fn load(path: &Path) -> Result<Self, Error> {
         if !path.exists() {

@@ -1,5 +1,4 @@
-//! The CLI's native I/O: the store file, secrets from stdin, Floe, HTTP.
-//! No printing here -- that is `render`'s job alone.
+//! The CLI's native I/O: store file, stdin secrets, Floe, HTTP. No printing.
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -15,13 +14,13 @@ pub(super) type Floe = floe_client::http::json::Client;
 #[cfg(feature = "grpc")]
 pub(super) type Floe = floe_client::grpc::Client;
 
-/// How `ReadTx` calls get concurrent clients: HTTP clients are cheap to clone.
+/// HTTP clients are cheap to clone, so `ReadTx` calls run concurrently.
 #[cfg(not(feature = "grpc"))]
 pub(super) fn fork() -> Option<subbit_index::ingest::Fork<Floe>> {
     Some(Clone::clone)
 }
 
-/// The gRPC client cannot be cloned (upstream), so its `ReadTx` calls are sequential.
+/// The gRPC client can't be cloned (upstream), so its `ReadTx` calls are sequential.
 #[cfg(feature = "grpc")]
 pub(super) fn fork() -> Option<subbit_index::ingest::Fork<Floe>> {
     None
@@ -51,18 +50,16 @@ pub(super) fn save(ctx: &Ctx, path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Where the lineage sync state is kept: next to the store.
 pub(super) fn sync_path(store: &Path) -> std::path::PathBuf {
     store.with_extension("sync")
 }
 
-/// The saved sync state, empty if none (or unreadable: it is only a cache).
+/// Empty if missing or unreadable: it is only a cache.
 pub(super) fn read_sync(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_default()
 }
 
-/// Best effort, atomic: a cache that cannot be written is just a slower
-/// next run.
+/// Best effort: an unwritable cache is just a slower next run.
 pub(super) fn write_sync(path: &Path, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -73,7 +70,6 @@ pub(super) fn write_sync(path: &Path, bytes: &[u8]) {
     }
 }
 
-/// One line from stdin -- how secrets come in.
 pub(super) fn read_secret(r: &Render, what: &str) -> Result<String, Error> {
     if std::io::stdin().is_terminal() {
         r.note(format!("{what}:"));
@@ -85,8 +81,6 @@ pub(super) fn read_secret(r: &Render, what: &str) -> Result<String, Error> {
         s => Ok(s.to_string()),
     }
 }
-
-// --- native I/O -------------------------------------------------------------
 
 pub(super) async fn floe(ctx: &Ctx) -> Result<Floe, Error> {
     Floe::connect(&ctx.config().floe_url)
@@ -106,8 +100,7 @@ pub(super) async fn http_get(url: &str) -> Result<String, Error> {
         .map_err(http)
 }
 
-/// The embedded wallet wrapped in a `Mule`: what it submits is tracked, and
-/// followed to landing under `policy`.
+/// The embedded wallet in a `Mule`, which follows submissions to landing under `policy`.
 pub(super) async fn submitter(ctx: &Ctx, policy: subbit_wallet::Policy) -> Result<Mule, Error> {
     Ok(subbit_wallet::Mule::new(
         embedded(ctx).await?,
@@ -128,7 +121,7 @@ pub(super) async fn embedded(ctx: &Ctx) -> Result<subbit_wallet::Embedded<Floe>,
     .map_err(|e| Error::Wallet(e.to_string()))
 }
 
-/// `--hash`/`--name` pair, or lovelace when neither is given.
+/// Lovelace when neither `--hash` nor `--name` is given.
 pub(super) fn asset_of(
     hash: Option<Hash28>,
     name: Option<String>,
@@ -142,7 +135,6 @@ pub(super) fn asset_of(
     }
 }
 
-/// Entropy for the engine's constructors -- the host supplies it.
 pub(super) fn entropy<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     rand::fill(&mut bytes);
@@ -155,7 +147,6 @@ pub(super) fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Label/value rows, so `--json` gets named fields.
 pub(super) fn rows<K: ToString, V: ToString>(
     name: &str,
     value: &str,

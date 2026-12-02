@@ -1,9 +1,5 @@
-//! `scheme`/`network`/`amount`/`pay_to`/`max_timeout_seconds`/`asset`
-//! are the same shape for every x402 scheme; only `extra` varies.
-//! That means a foreign scheme's entry in `accepts[]` already parses
-//! fine as a [`SubbitAccept`] (its `extra` just lands in
-//! [`SubbitExtra::Unknown`]), so no separate tolerant sum type is
-//! needed at the whole-entry level.
+//! Only `extra` varies between x402 schemes, so a foreign `accepts[]` entry still parses
+//! as a [`SubbitAccept`] with [`SubbitExtra::Unknown`].
 
 use serde::{Deserialize, Serialize};
 use subbit_core::Hash28;
@@ -13,20 +9,12 @@ use crate::{ChannelStatus, Terms};
 
 pub const SCHEME: &str = "batch-settlement";
 
-/// The 402 signal, `accepts` read as [`SubbitAccept`]. Sent twice,
-/// same shape: as the initial challenge, and resent corrective when
-/// a `voucher`/`deposit`'s cumulative amount didn't match the
-/// provider's record.
+/// The initial challenge, and the corrective one, same shape.
 pub type Require = spec::PaymentRequired<SubbitExtra>;
 
-/// One `accepts[]` entry. `scheme`/`pay_to` are always derived,
-/// enforced by `new`.
 pub type SubbitAccept = spec::PaymentRequirements<SubbitExtra>;
 
 impl SubbitAccept {
-    /// Everything here but `amount`/`max_timeout_seconds` (the
-    /// quote's own) and `channel_status` (the channel's current,
-    /// dynamic state) comes straight off `terms`.
     pub fn new(
         terms: &Terms,
         amount: String,
@@ -45,10 +33,7 @@ impl SubbitAccept {
     }
 }
 
-/// x402's own `asset` field wants "token contract address, or ISO
-/// 4217 currency code for fiat" (its spec's own wording), not a
-/// CAIP-19 identifier (`Asset::to_caip19`): this is that simpler,
-/// x402-specific convention instead.
+/// x402 wants a token address or ISO 4217 code here, not CAIP-19.
 fn asset_string(asset: &crate::Asset) -> String {
     match asset {
         crate::Asset::Lovelace => "lovelace".to_string(),
@@ -56,11 +41,7 @@ fn asset_string(asset: &crate::Asset) -> String {
     }
 }
 
-/// Subbit's own `extra`. `Known`'s own `#[serde(tag = "kind")]`
-/// fails to deserialize on a missing or unrecognized `kind` (serde's
-/// ordinary internal-tagging behavior); since that happens inside
-/// this enum's own `#[serde(untagged)]` trial, the failure is caught
-/// here rather than propagating, and `Unknown` is tried next.
+/// A missing or unrecognized `kind` fails `Known` and falls through to `Unknown`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SubbitExtra {
@@ -68,37 +49,23 @@ pub enum SubbitExtra {
     Unknown(serde_json::Value),
 }
 
-/// Recognized `kind`s. One today; a future second kind (e.g. a
-/// sponsored-channel variant) is just another variant here, `Known`
-/// is where the door was left open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum KnownExtra {
     #[serde(rename = "subbit-v1")]
     SubbitV1 {
-        // `paymentFlow` is a protocol-reserved key (x402-specification-v2.md
-        // §6.1), not a scheme-private one like the fields below it, so it
-        // keeps the spec's own camelCase spelling rather than this enum's
-        // snake_case convention. Subbit commits the IOU before the resource
-        // runs and never settles again after, which is `upfront`
-        // (`settle → resource → respond`), not the `authorization` default
-        // a generic client would assume if this were left unset.
+        // Protocol-reserved key (x402 v2 spec §6.1), hence camelCase. Always `upfront`:
+        // the IOU commits before the resource runs, never settling after.
         #[serde(rename = "paymentFlow")]
         payment_flow: String,
-        // `Terms::script`/`::asset` are already covered by
-        // `SubbitAccept`'s own `pay_to`/`asset`, so only the rest of
-        // `Terms`'s channel-open fields are inlined here.
+        // `Terms::script`/`asset` already ride in `pay_to`/`asset`.
         provider: Hash28,
         close_period: subbit_core::Duration,
         confirmation_depth: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         reference_script: Option<crate::OutputRef>,
-        /// The minimum amount the first IOU must carry when opening a
-        /// channel. Provider-wide, not per-script, set once during
-        /// the initial handshake.
         min_iou_amount: u64,
-        /// Present only on a corrective `Require`: the one fact here
-        /// that varies per consumer.
+        /// Only on a corrective `Require`.
         #[serde(skip_serializing_if = "Option::is_none")]
         channel_status: Option<ChannelStatus>,
     },
@@ -212,8 +179,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wrong_kind_with_a_matching_shape_is_still_unknown() {
-        // Same fields `Standard` expects, but `kind` lies about it:
-        // structural match alone must not be enough.
+        // A structural match alone must not be enough.
         let mut json = serde_json::to_value(extra()).unwrap();
         json["kind"] = serde_json::Value::String("sponsored".to_string());
         let extra: SubbitExtra = serde_json::from_value(json).unwrap();
@@ -252,11 +218,7 @@ pub(crate) mod tests {
 
     #[test]
     fn real_world_402_response_from_the_reference_spec() {
-        // Lifted verbatim from x402-foundation/x402's own v2 spec
-        // (`specs/x402-specification-v2.md`, section 5.1.1): `resource`
-        // lives once at the top level, each `accepts[]` entry carries
-        // `amount` (not `maxAmountRequired`) with no per-entry
-        // `resource`/`description`/`mimeType` of its own.
+        // Verbatim from x402's `specs/x402-specification-v2.md` §5.1.1.
         let json = serde_json::json!({
             "x402Version": 2,
             "error": "PAYMENT-SIGNATURE header is required",

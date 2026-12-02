@@ -1,6 +1,5 @@
-//! Thin read-only client for `subbit-gate`'s `GET /v1/a/channels`
-//! (`{channel_id: {is_active, iou}}`). This service never writes
-//! `is_active` -- see `decide`'s doc comment for why.
+//! Read-only client for `subbit-gate`'s `GET /v1/a/channels`. Claim never writes
+//! `is_active`.
 
 use std::collections::BTreeMap;
 
@@ -18,20 +17,17 @@ pub struct Backing {
     pub subbed: u64,
 }
 
-/// Mirrors `subbit_gate::ChannelSummary`'s wire shape, decoded
-/// independently here rather than depending on `subbit-gate` itself.
+/// Mirrors `subbit_gate::ChannelSummary`'s wire shape, to avoid depending on gate.
 #[derive(Debug, Clone, minicbor::Decode)]
 pub struct ChannelSummary {
     #[n(0)]
     pub is_active: bool,
     #[n(1)]
     pub iou: Option<subbit_core::Iou>,
-    /// TxO refs the server has recorded as safe to settle for this
-    /// channel -- see `subbit_gate::index_output`'s own doc.
+    /// See `subbit_gate::index_output`.
     #[n(2)]
     pub safe_to_settle: Vec<OutputReference>,
-    /// `None` means the index's lineage found no open line backing
-    /// this channel -- see `decide`'s own use of this.
+    /// `None`: the index found no open line backing this channel.
     #[n(3)]
     pub backing: Option<Backing>,
 }

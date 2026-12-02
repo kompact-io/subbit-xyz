@@ -1,17 +1,6 @@
-//! Console's own keyring, parallel to -- not shared with, not upstreamed
-//! from -- `subbit-claim`'s `src/keyring.rs`/`subbit-cli`'s
-//! `src/cmd/keyring.rs`. See plan-subbit-console.md section E.
-//!
-//! Each labelled entry carries two independent role flags, `is_consumer`
-//! and `is_iou`: a single ed25519 keypair can legitimately serve as
-//! `Constants.consumer` (hashed to a vkh, Cardano-style) and/or
-//! `Constants.iou_key` (used as-is) for different channels, since both
-//! are the same underlying cryptographic primitive, just used two
-//! different ways (see `docs/adrs/x402.md`'s keytag note, and plan
-//! section E's resolution on why a wallet's own vkh is `consumer`-only,
-//! never `iou_key`). `Keyring::consumers`/`Keyring::iou_keys` are the
-//! "populated by the keyring" half of `crate::Consumers`/`crate::
-//! IouKeys`'s own `effective` views -- see those modules' docs.
+//! Console's keyring. Each entry has independent `is_consumer` (hashed to a
+//! vkh) and `is_iou` (raw key) flags: one ed25519 keypair can serve either
+//! role. `consumers`/`iou_keys` are the keyring half of the `effective` views.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -23,16 +12,13 @@ use subbit_core::{Hash28, VerifyingKey};
 
 use crate::{Consumers, Error, IouKeys};
 
-/// On-disk/wire shape for a held signing key: hex-encoded 32-byte
-/// ed25519 seed, the exact shape `subbit_stamp::account::Config::
-/// signing_key` expects -- a Keyring entry is directly exportable as a
-/// Stamp `Config` once paired with a tag (see plan section E's "Export
-/// to Stamp is insisted on, not optional").
+/// Hex 32-byte ed25519 seed, the shape `subbit_stamp::account::Config::signing_key`
+/// expects, so an entry exports directly to Stamp.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SigningKeyHex(#[serde(with = "hex::serde")] [u8; 32]);
 
 impl SigningKeyHex {
-    /// From entropy the host supplied -- the engine never draws its own.
+    /// The engine never draws its own entropy.
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self(seed)
     }
@@ -46,11 +32,7 @@ impl SigningKeyHex {
         VerifyingKey::from(sk.verifying_key().to_bytes())
     }
 
-    /// This key's `Constants.consumer`-shaped identity: a Cardano-style
-    /// payment-key hash (blake2b-224) of the verifying key, *not* the
-    /// raw verifying key itself -- `cardano_sdk::Hash::<28>::new` hashes
-    /// whatever bytes it's given, the same way `claim`/`session`'s own
-    /// keyrings derive a vkh from a signing key.
+    /// blake2b-224 of the verifying key (a vkh), not the raw key.
     pub fn consumer_hash(&self) -> Hash28 {
         Hash28::from(<[u8; 28]>::from(Hash::<28>::new(self.verifying_key())))
     }
@@ -79,21 +61,13 @@ struct Entry {
     key: SigningKeyHex,
     is_consumer: bool,
     is_iou: bool,
-    /// Flags this key as usable to sign a provider-required `Will`
-    /// (`Sub`/`Settle` -- see `subbit_tx::step::Will::signer`). Console was
-    /// originally consumer-only; this role exists purely so an admin
-    /// caller (`admin.rs`, gated behind the `admin` feature) can stage
-    /// *and* actually sign those, without forcing a provider identity into
-    /// the `is_consumer` namespace it doesn't belong in. `#[serde(default)]`
-    /// so a `Ctx` persisted before this field existed still deserializes
-    /// (as `false`).
+    /// Usable to sign a provider-required `Will` (`Sub`/`Settle`), kept apart
+    /// from `is_consumer`. Defaulted so older stores load.
     #[serde(default)]
     is_provider: bool,
-    /// `key`'s verifying key and consumer hash, derived once. A derivation
-    /// is an ed25519 scalar multiplication, and every lookup by key
-    /// (labels, "is it mine", "can I sign") walks the whole keyring: with
-    /// hundreds of keys and thousands of channels, re-deriving per lookup
-    /// cost minutes per render.
+    /// Derived once: each derivation is a scalar multiplication and every
+    /// lookup walks the keyring; re-deriving cost minutes per render at
+    /// hundreds of keys and thousands of channels.
     #[serde(skip)]
     derived: std::sync::OnceLock<(VerifyingKey, Hash28)>,
 }
@@ -136,9 +110,7 @@ impl Keyring {
             .map(|(label, _)| label)
     }
 
-    /// Checked against by `Consumers::insert`/`IouKeys::insert` so a
-    /// label can't exist as both a keyring-derived and an independent
-    /// entry in the same namespace at once.
+    /// So a label can't be both keyring-derived and independent in one namespace.
     pub fn is_consumer_label(&self, label: &str) -> bool {
         self.entries.get(label).is_some_and(|e| e.is_consumer)
     }
@@ -147,8 +119,7 @@ impl Keyring {
         self.entries.get(label).is_some_and(|e| e.is_iou)
     }
 
-    /// Every `is_consumer`-flagged entry's label + derived vkh -- the
-    /// "populated by the keyring" half of `Consumers::effective`.
+    /// The keyring half of `Consumers::effective`.
     pub fn consumers(&self) -> impl Iterator<Item = (&String, Hash28)> {
         self.entries
             .iter()
@@ -156,12 +127,8 @@ impl Keyring {
             .map(|(label, e)| (label, e.consumer_hash()))
     }
 
-    /// Every `is_iou`-flagged entry's label + verifying key -- the
-    /// "populated by the keyring" half of `IouKeys::effective`.
-    /// Derives (and caches) the keys of up to `max` entries not derived yet;
-    /// returns whether all are. Lets a host spread the one-off cost (an ed25519
-    /// scalar multiplication per entry, hundreds of entries) over idle time
-    /// instead of paying it in the first render.
+    /// Derives (and caches) up to `max` not-yet-derived entries; returns whether
+    /// all are. Lets a host spread the ed25519 cost over idle time.
     pub fn warm(&self, max: usize) -> bool {
         let mut cold = self.entries.values().filter(|e| e.derived.get().is_none());
         for e in cold.by_ref().take(max) {
@@ -178,6 +145,7 @@ impl Keyring {
             .map(|e| e.consumer_hash())
     }
 
+    /// The keyring half of `IouKeys::effective`.
     pub fn iou_keys(&self) -> impl Iterator<Item = (&String, VerifyingKey)> {
         self.entries
             .iter()
@@ -185,13 +153,8 @@ impl Keyring {
             .map(|(label, e)| (label, e.verifying_key()))
     }
 
-    /// Stores an existing signing key under `label`, flagged for the
-    /// `consumer`/`iou_key` roles given. Rejects a label or a key value
-    /// already held here, *and* a flagged role whose derived identity
-    /// already exists as an independent `consumers`/`iou_keys` entry --
-    /// the full "no duplicate keys and/or labels" invariant, checked
-    /// eagerly here rather than left for `Consumers`/`IouKeys` to
-    /// discover later.
+    /// Rejects a label or key already held here, and a flagged role whose
+    /// identity already exists as an independent `consumers`/`iou_keys` entry.
     #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &mut self,
@@ -220,8 +183,7 @@ impl Keyring {
         Ok(())
     }
 
-    /// Test-only: a distinct deterministic key per call. Production keys
-    /// come from host entropy via `Ctx::keyring_generate`.
+    /// Test-only; production keys come from host entropy.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
@@ -258,11 +220,8 @@ impl Keyring {
         self.entries.get(label).map(|e| &e.key)
     }
 
-    /// The held signing key whose derived `consumer_hash()` matches
-    /// `vkh`, if any -- `submit`'s own witness-aggregation step uses
-    /// this to sign a required signatory this console already holds
-    /// locally, without needing the connected submit wallet's key to
-    /// cover it too (see `ui::wasm::submit`'s own doc).
+    /// Lets `submit` sign a required signatory held locally, without the
+    /// connected wallet.
     pub fn signing_key_for_consumer(
         &self,
         vkh: cardano_sdk::Hash<28>,
@@ -274,14 +233,8 @@ impl Keyring {
             .map(|e| cardano_sdk::SigningKey::from(e.key.to_bytes()))
     }
 
-    /// The held signing key whose derived `consumer_hash()` matches
-    /// `vkh`, if any, and is flagged `is_provider` -- `submit`'s own
-    /// witness-aggregation step uses this the same way it uses
-    /// `signing_key_for_consumer`, just for a `Sub`/`Settle` Will's
-    /// provider-required signatory instead of a consumer one. The hash
-    /// itself is the same derivation either way (a vkh is a vkh); only
-    /// the role flag distinguishes which namespace a held key is being
-    /// used as.
+    /// As `signing_key_for_consumer`, but only for keys flagged `is_provider`
+    /// (a `Sub`/`Settle` signatory).
     pub fn signing_key_for_provider(
         &self,
         vkh: cardano_sdk::Hash<28>,
@@ -365,10 +318,8 @@ mod tests {
 
     #[test]
     fn flagged_consumer_colliding_with_an_independent_entry_is_rejected() {
-        // Mint a key via a throwaway keyring, never actually registered
-        // in the real one, just to learn its derived vkh -- then
-        // register that vkh independently, simulating a prior import
-        // that the real keyring's own insert now collides with.
+        // Learn a key's vkh via a throwaway keyring, register it independently,
+        // then the real keyring's insert must collide.
         let key = Keyring::default()
             .generate(
                 "scratch".to_string(),

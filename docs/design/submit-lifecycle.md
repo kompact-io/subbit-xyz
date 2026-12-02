@@ -1,8 +1,8 @@
 # Submit lifecycle
 
 One owner for every tx we build, from staged want to final. Replaces the queue → console
-`drain`/`submit_pass`/`settle` → `Mule` pipeline (see `notes/handoff-submit-lifecycle.md` for
-why: two ledgers of "in flight" kept in step only by the caller replaying every resolution).
+`drain`/`submit_pass`/`settle` → `Mule` pipeline, which had
+two ledgers of "in flight", kept in step only by the caller replaying every resolution.
 
 ## Pieces
 

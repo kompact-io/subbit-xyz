@@ -1,20 +1,14 @@
 use crate::{Iou, Signature, Tag, VerifyingKey};
 
-/// Raw Ed25519 verification: `sig` over `msg`, checked against `key`.
+/// Ed25519 verify accepting exactly what the chain accepts: Plutus's
+/// `verifyEd25519Signature` is libsodium's `crypto_sign_verify_detached`,
+/// which rejects a non-canonical `s`, a small-order or non-canonical key,
+/// and a small-order `R` (cofactorless equation). dalek's `verify_strict`
+/// covers all but the key encoding, which `is_canonical_point` adds.
 ///
-/// Accepts exactly what the chain accepts. Plutus's
-/// `verifyEd25519Signature` (the validator's `verify_ed25519_signature`)
-/// is libsodium's `crypto_sign_verify_detached`, which rejects:
-/// - a non-canonical `s`;
-/// - a small-order or non-canonical key;
-/// - a small-order `R`.
-///
-/// It checks the cofactorless equation. dalek's `verify_strict` does all
-/// of that except the key-encoding check, which `is_canonical_point`
-/// adds. A laxer check (cryptoxide's, or dalek's plain `verify`) accepts
-/// signatures the chain rejects. For example, a consumer who knows its own
-/// secret scalar `a` can sign with `R` = identity and `s = k·a`. The gate
-/// would then serve against an IOU the provider can never claim.
+/// Anything laxer (cryptoxide, dalek `verify`) lets a consumer sign with
+/// `R` = identity, `s = k·a`: the gate would serve against an IOU the
+/// provider can never claim.
 pub fn verify(key: &VerifyingKey, msg: &[u8], sig: &Signature) -> bool {
     let key: &[u8; 32] = key.as_ref();
     if !is_canonical_point(key) {

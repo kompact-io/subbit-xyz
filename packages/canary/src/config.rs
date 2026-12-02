@@ -1,6 +1,5 @@
-//! Canary's own config, loaded through `subbit-config`: a committed scenario as the base,
-//! keys from the secrets overlay, and where to reach the provider and the chain from env.
-//! Everything the provider says (its key, close period, catalog) comes from its terms.
+//! Loaded through `subbit-config`: a committed scenario as base, keys from the secrets
+//! overlay, endpoints from env. Everything the provider says comes from its terms.
 
 use std::collections::BTreeMap;
 
@@ -37,24 +36,20 @@ pub struct TelemetryConfig {
     pub listen: std::net::SocketAddr,
 }
 
-/// What this run does: who turns up, how they behave, and the bounds it runs under.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Scenario {
     /// What kinds of consumer exist: each a distribution over deposit, dialect, adds and
     /// L2 behaviour. Which one a consumer is comes from `[spawn].mix`.
     pub personas: BTreeMap<String, Persona>,
-    /// Who turns up, and how fast.
     pub spawn: crate::spawn::Config,
-    /// Last round in which consumers are spawned. After it, spawning stops and consumers
-    /// finish on their own schedules. Set very large (e.g. `u64::MAX`) for an endurance
-    /// run that only stops when killed.
+    /// Last round in which consumers are spawned; after it they finish on their own schedules.
+    /// `u64::MAX` for an endurance run that only stops when killed.
     pub max_rounds: u64,
     /// Rounds after `max_rounds` that unfinished consumers get to wind down before every
     /// spend loop is killed and what is left is tidied.
     pub drain_grace_rounds: u64,
-    /// A round is one pass of the loop; it takes at least this long (it takes longer when
-    /// its chain step does).
+    /// Minimum round length; longer when its chain step is.
     pub round_secs: u64,
     /// Seconds to wait past the earliest legal `Elapse` before a consumer asks for it.
     pub elapse_margin_secs: u64,
@@ -77,9 +72,8 @@ pub struct Scenario {
     pub failure_cap: u32,
 
     // --- orchestrator round loop ---
-    /// Elapsed time an agent may report active with zero new events (a hung spend, not
-    /// a rejected one) before the orchestrator kills it. Wall time, not a round count --
-    /// see `orchestrator::Limits::agent_stall_timeout`.
+    /// Wall time an agent may report active with no new events (a hung spend, not a rejected
+    /// one) before it is killed.
     pub agent_stall_timeout_secs: u64,
     /// Whole-run bound on the lifecycle loop, against a stuck chain. Also bounds `tidy`.
     pub max_loop_time_secs: u64,
@@ -126,9 +120,8 @@ impl Default for Scenario {
             // Three minutes, like every wait on the chain (`Policy::DEFAULT`): clear of a
             // quiet-but-healthy agent's own pace/backoff, well under chain_step_timeout.
             agent_stall_timeout_secs: 180,
-            // 40 minutes. A guess, not derived: a bounded run takes about `max_rounds` rounds
-            // plus the close period and the `Elapse` margin before everything can end, and each
-            // chain step is bounded by `Policy::DEFAULT`. Re-measure against a real run.
+            // A guess, not derived: roughly `max_rounds` rounds plus close period plus `Elapse`
+            // margin, each chain step bounded by `Policy::DEFAULT`. Re-measure against a real run.
             max_loop_time_secs: 2400,
             // A backstop, not a patience. The `Mule` gives every tx up after
             // `Policy::DEFAULT`'s three minutes and `submit` rebuilds at most a bounded number
@@ -136,8 +129,7 @@ impl Default for Scenario {
             chain_step_timeout_secs: 400,
             l2_flat_rounds: 10,
 
-            // Confirmed live: with no bound here at all, one hung call stalled a run for
-            // ~20min with zero output.
+            // With no bound, one hung call once stalled a run ~20min with zero output.
             discovery_call_timeout_secs: 60,
             // Three minutes, like every other wait on the chain (`Policy::DEFAULT`): reads
             // should not outlast a tx.
@@ -186,7 +178,6 @@ impl Scenario {
         }
     }
 
-    /// The run-wide agent knobs every consumer's `AgentConfig` carries.
     pub fn agent_tuning(&self) -> crate::consumer::AgentTuning {
         crate::consumer::AgentTuning {
             reject_backoff: std::time::Duration::from_secs(self.reject_backoff_secs),

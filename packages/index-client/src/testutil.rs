@@ -1,5 +1,3 @@
-//! Shared test fixtures.
-
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -77,7 +75,6 @@ pub fn channel(n: u8, lines: Vec<Vec<Item>>) -> Channel {
     }
 }
 
-/// Response whose tip is `tip` and retained depth `depth`.
 pub fn resp(
     intersect: Option<Point>,
     items: Vec<Channel>,

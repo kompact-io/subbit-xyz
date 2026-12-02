@@ -9,7 +9,6 @@ use crate::{
     variables,
 };
 
-/// Data obtained from parsing a channel
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Channel {
@@ -19,9 +18,7 @@ pub struct Channel {
     variables: Variables,
 }
 
-/// A channel paired with the error produced while trying to step it.
-/// `try_step` and `try_will` always hand `self` back unchanged on failure,
-/// so callers can inspect the channel that rejected the transition.
+/// The channel, unchanged, with the error that rejected the transition.
 type Failed<T = Channel> = Box<(T, step::Error)>;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -100,7 +97,6 @@ impl Channel {
         &self.constants
     }
 
-    /// Shorthand for `self.constants().keytag()`.
     pub fn keytag(&self) -> String {
         self.constants.keytag()
     }
@@ -109,12 +105,7 @@ impl Channel {
         &self.variables
     }
 
-    /// The buffered amount, expressed as a `Value` in this channel's currency.
-    ///
-    /// Uses `saturating_add` to mirror the `saturating_sub` used when this
-    /// amount was originally derived in `TryFrom<&Output>`, avoiding a
-    /// debug-mode panic / release-mode wraparound in the (unlikely) case
-    /// `amount` is near `u64::MAX`.
+    /// `saturating_add` mirrors the `saturating_sub` in `TryFrom<&Output>`.
     pub fn buffered_value(&self) -> Value<u64> {
         let amount = self.variables().amount();
         if let Asset::Native { hash, name } = self.constants().asset() {
@@ -135,14 +126,8 @@ impl Channel {
         }
     }
 
-    /// Estimated CBOR-encoded byte size of this channel's own output
-    /// (address + value + inline datum) as it would actually appear
-    /// in a transaction -- measured by building the real shape and
-    /// encoding it (network doesn't affect byte length, only the
-    /// address header's network nibble, so any network works here),
-    /// not a hand-picked guess. A native-asset channel's own
-    /// `Constants`/`Value` cost measurably more than lovelace's --
-    /// that's read off directly here, not special-cased.
+    /// CBOR size of this channel's output, measured by encoding the real shape
+    /// (network only changes a nibble, so any network works).
     pub fn size_estimate(&self) -> usize {
         let address = crate::validator::address(
             cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
@@ -174,9 +159,6 @@ impl Channel {
         }
     }
 
-    /// Runs `f` against current state; on success, replaces `variables` in
-    /// place and returns whatever extra value `f` produced. On failure,
-    /// `self` is handed back unchanged.
     fn try_step<F, T>(mut self, f: F) -> Result<(Self, T), Failed>
     where
         F: FnOnce(&Self) -> Result<(Variables, T), step::Error>,
@@ -198,30 +180,18 @@ impl Channel {
         }
     }
 
-    /// Boxes `self` up with `err`, converting `err` into `step::Error`
     fn fail<E: Into<step::Error>>(self, err: E) -> Failed {
         Box::new((self, err.into()))
     }
 
-    /// `bounds` is the single window the resulting tx would be valid in --
-    /// only `Close`/`Elapse` ever look at it (see `Will::needs_upper`/`needs_lower`).
-    /// Neither `Want` carries its own time any more: a `Close`'s `upper`
-    /// (and the `elapse_at` it commits the channel to) and an `Elapse`'s
-    /// `lower` are always *this* `bounds`, verbatim -- there's exactly one
-    /// validity interval per tx, so there's nothing else they could be.
+    /// `bounds` is the tx's one validity window: a `Close`'s `upper` (and the
+    /// `elapse_at` it commits to) and an `Elapse`'s `lower` are taken from it
+    /// verbatim. Only those two look at it.
     ///
-    /// Called with no real `bounds` yet (`propose_ref`/`evict_invalid`,
-    /// staging/cheaply re-checking a want before a `bounds` is even in the
-    /// picture), a `Close`/`Elapse` whose stage otherwise matches comes back
-    /// `Err(step::Error::Bound)` rather than a resolved `Will` -- callers in
-    /// that position treat `Bound` as "not yet decidable", never as
-    /// "invalid". Only `pick_at`, with the caller's real `bounds`, resolves
-    /// these for real: a `Close` always succeeds once an `upper` is given (it
-    /// has no feasibility of its own to fail); an `Elapse` still may not --
-    /// `Variables::elapse` rejects a `lower` that hasn't passed the
-    /// channel's own `elapse_at`. Either way, a `bounds` missing the side a
-    /// picked want needed means that want was never eligible to pick in the
-    /// first place.
+    /// Missing the needed side, a stage-matching `Close`/`Elapse` returns
+    /// `step::Error::Bound`: "not yet decidable", never "invalid" (how
+    /// `propose_ref`/`evict_invalid` treat it). With real bounds a `Close`
+    /// always succeeds; an `Elapse` fails until `lower` passes `elapse_at`.
     pub fn try_will(self, want: Want, bounds: &Bounds) -> Result<Will, Failed> {
         match want {
             Want::Add { amount } => self

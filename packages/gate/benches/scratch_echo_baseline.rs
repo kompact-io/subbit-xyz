@@ -1,10 +1,5 @@
-//! Throwaway baseline: the real, un-tuned `examples/echo/server`
-//! binary (plain axum `POST /echo`, two `tracing::info!` calls, no
-//! crypto, no Db, no business logic at all) driven by the same
-//! concurrent-client shape as `firehose.rs`, as a separate real OS
-//! process over real HTTP. This is the hard ceiling: `subbit-gate`
-//! can never exceed it, since it does strictly more work per request.
-//! Not meant to stay in the tree.
+//! Ceiling: `examples/echo/server` (plain axum, no crypto, no db) under
+//! `firehose.rs`'s client shape. The gate can't exceed it. Throwaway.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},

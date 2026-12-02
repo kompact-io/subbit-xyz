@@ -15,7 +15,6 @@ pub enum StepError {
 }
 
 impl StepError {
-    /// Constructs a Pair variant from any two types that can be converted to a String
     pub fn pair<T, U>(stage: T, step: U) -> Self
     where
         T: ToString,

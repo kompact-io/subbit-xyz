@@ -3,24 +3,18 @@ use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use subbit_l2_dto::{ChannelId, ChannelStatus};
 
-/// A spend the gate accepted, in a dialect-neutral shape: who paid, where
-/// their channel stands now, and whether the application owes the gate a
-/// report of what it served.
-///
-/// CBOR via minicbor; JSON via serde (the `serde` feature).
+/// A spend the gate accepted, dialect-neutral.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Spent {
-    /// Verified by the gate: the application may key on it without
-    /// checking anything itself.
+    /// Verified by the gate; the application may key on it as is.
     #[n(0)]
     pub channel_id: ChannelId,
     #[n(1)]
     pub status: ChannelStatus,
-    /// The route's price depends on what is served (`ByEgress`, `ByClaim`):
-    /// once the response is ready, refund with its `Content-Length` and any
-    /// `SUBBIT_COST`, and the gate returns what the quote overshoots. When
-    /// false the quote stands, and a refund call would return all of it.
+    /// Price depends on what is served (`ByEgress`, `ByClaim`): refund with
+    /// the response's `Content-Length` / `SUBBIT_COST`. When false the quote
+    /// stands, and a refund call would return all of it.
     #[n(2)]
     pub reconcile: bool,
 }

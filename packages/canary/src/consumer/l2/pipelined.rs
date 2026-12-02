@@ -1,11 +1,6 @@
-//! The spend loop, window of four, through the real vanilla stamp middleware (standard
-//! mode) against a stand-in gate that answers in whatever order its delays dictate.
-//!
-//! The stand-in is a terminal middleware, as in `subbit-stamp`'s own `pipelined_vanilla`
-//! test: it keeps the newest IOU, rejects an older one, and charges a spend only if the
-//! runway covers it. What this checks is the canary side: a pipelined consumer really
-//! overlaps its requests, and its tally's `spent` reconciles exactly with what the
-//! stand-in charged.
+//! The spend loop, window of four, through the real vanilla stamp (standard mode) against a
+//! stand-in gate answering in delay order, as in `subbit-stamp`'s `pipelined_vanilla` test.
+//! Checks the consumer really overlaps, and its tally's `spent` reconciles with the charges.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

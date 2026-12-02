@@ -20,3 +20,5 @@ has a separate challenge/discovery step (x402 does; vanilla, today, doesn't).
 re-export of a crate-root type, nothing wrapped. `x402` (`./src/dialect/x402.rs`) is the fuller
 case: its own `require`/`request`/`response` wrap the crate-root types to carry the scheme's own
 fields (`accepted`, `extra`, `extensions`, ...). Start from whichever is the closer fit.
+
+Dialect decision and the x402 binding: [`docs/adrs/x402.md`](../../docs/adrs/x402.md), [`docs/design/x402-batch.md`](../../docs/design/x402-batch.md).

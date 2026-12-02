@@ -1,10 +1,5 @@
-//! x402's `errorReason` is an open string (x402-specification-v2.md
-//! §5.3/§5.4), with a standard vocabulary (§9) plus room for a scheme
-//! to mint its own codes. Ours are all `invalid_batch_settlement_cardano_subbit_`
-//! plus the variant name in snake case.
-//! [`X402Error`] is that encoding for Cardano: a newtype over `Error`
-//! rather than a parallel enum, with `Display`/`FromStr` a faithful
-//! bijection -- one code per `Error` variant, in declaration order.
+//! x402's `errorReason` is an open string (v2 spec §5.3/§5.4, §9) that schemes may
+//! extend. Ours are `PREFIX` + the `Error` variant in snake case, a bijection.
 
 use std::fmt;
 use std::str::FromStr;
@@ -16,14 +11,10 @@ use crate::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct X402Error(pub Error);
 
-/// Every code is `PREFIX` + the variant name in snake case, nothing else, so
-/// a code is predictable from the variant and the other way round.
 const PREFIX: &str = "invalid_batch_settlement_cardano_subbit_";
 
 impl X402Error {
-    /// `Error`'s variants paired with their snake-case suffix, in
-    /// declaration order. The one place the suffixes are written down;
-    /// `Display` and `FromStr` both read it, and the round-trip test walks it.
+    /// The one place the suffixes are written down.
     const ALL: [(Error, &'static str); 11] = [
         (Error::Other, "other"),
         (Error::NoChannel, "no_channel"),
@@ -49,7 +40,6 @@ impl fmt::Display for X402Error {
     }
 }
 
-/// The exact inverse of `Display`.
 impl FromStr for X402Error {
     type Err = ();
 
@@ -81,8 +71,7 @@ pub fn error_reason(err: &Error) -> String {
     X402Error(*err).to_string()
 }
 
-/// The inverse of [`error_reason`]; an unrecognized code falls back
-/// to `Error::Other` rather than `None`.
+/// An unrecognized code is `Error::Other`.
 pub fn core_error(reason: &str) -> Error {
     reason
         .parse::<X402Error>()

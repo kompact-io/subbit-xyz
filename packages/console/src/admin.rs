@@ -1,8 +1,5 @@
-//! Provider-admin actions on top of the same engine every other `Ctx`
-//! method uses -- gated behind the `admin` feature so a consumer-only
-//! build (the default) never links or exposes this surface. Each `ui`
-//! adapter wires its own admin-only widgets behind the same feature,
-//! rather than this crate deciding what a UI shows.
+//! Provider-admin actions (`Sub`/`Settle`/`Claim`), gated at runtime by
+//! `Config::provider_mode`.
 
 use cardano_sdk::Input;
 use subbit_core::{Iou, Signature};
@@ -11,9 +8,7 @@ use subbit_tx::step::Want;
 
 use crate::{Ctx, Error};
 
-/// What `Ctx::sub`/`settle`/`claim` queued, for a UI to report. `step`
-/// is `Want::label()` ("Sub" or "Settle") -- which one `claim` picked,
-/// or which one `sub`/`settle` were told to use directly.
+/// `step` is `Want::label()`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ClaimOutcome {
     pub keytag: String,
@@ -26,17 +21,13 @@ pub struct ClaimOutcome {
 pub struct ClaimRow {
     pub keytag: String,
     pub tx_oref: Option<String>,
-    /// `Sub` or `Settle`.
     pub queued: Option<&'static str>,
     pub error: Option<String>,
 }
 
 impl Ctx {
-    /// Every queue-known channel matching `keytag`, or just `tx_oref`
-    /// directly when given (the only way to target a channel the
-    /// queue doesn't locally know about yet). More than one match is
-    /// possible and legitimate -- e.g. a reopened channel's lineage --
-    /// not an error.
+    /// `tx_oref` if given (targets a channel the queue doesn't know yet), else
+    /// every queue-known channel matching `keytag`; several is legitimate.
     fn resolve(&self, keytag: &str, tx_oref: Option<Input>) -> Vec<Input> {
         match tx_oref {
             Some(input) => vec![input],
@@ -53,11 +44,8 @@ impl Ctx {
         }
     }
 
-    /// `sub`/`settle`'s shared plumbing: stages `want` against exactly
-    /// one resolved channel -- an error if `keytag`/`tx_oref` resolves
-    /// to zero or more than one (ambiguous; pass `tx_oref` directly to
-    /// disambiguate). Unlike `claim`, this never picks Sub vs Settle
-    /// for you.
+    /// Stages `want` against exactly one resolved channel; zero or several is
+    /// an error (pass `tx_oref` to disambiguate).
     fn stage_one(
         &mut self,
         keytag: &str,
@@ -88,9 +76,7 @@ impl Ctx {
         })
     }
 
-    /// Stages a `Sub` want directly (a live, still-`Opened` channel's
-    /// own draw-down) -- no stage check beyond what `queue_propose`
-    /// itself already enforces.
+    /// No stage check beyond `queue_propose`'s.
     pub fn sub(
         &mut self,
         keytag: &str,
@@ -108,9 +94,7 @@ impl Ctx {
         )
     }
 
-    /// Stages a `Settle` want directly (a `Closed` channel's final
-    /// payout) -- no stage check beyond what `queue_propose` itself
-    /// already enforces.
+    /// No stage check beyond `queue_propose`'s.
     pub fn settle(
         &mut self,
         keytag: &str,
@@ -128,8 +112,7 @@ impl Ctx {
         )
     }
 
-    /// `claim`, with each result as a uniform row. Provider mode off is an error
-    /// for the whole call; a channel that can't be claimed is just its own row.
+    /// Provider mode off fails the whole call; an unclaimable channel is just its row.
     pub fn claim_rows(
         &mut self,
         keytag: &str,
@@ -159,10 +142,9 @@ impl Ctx {
             .collect())
     }
 
-    /// `claim_rows` for each `keytag,tx_oref,amount,signature` line (blank
-    /// lines skipped; leave `tx_oref` empty to resolve it from the keytag).
-    /// A malformed line fails the whole call, naming the line, before
-    /// anything is queued from it.
+    /// Lines are `keytag,tx_oref,amount,signature`; blank lines skipped, empty
+    /// `tx_oref` resolved from the keytag. A malformed line fails the whole
+    /// call before anything is queued.
     pub fn claim_lines(&mut self, text: &str) -> Result<Vec<ClaimRow>, Error> {
         self.editable()?;
         let mut rows = Vec::new();
@@ -193,18 +175,9 @@ impl Ctx {
         Ok(rows)
     }
 
-    /// Stages whichever of `Sub`/`Settle` is actually legal, per
-    /// channel, for every channel matching `keytag` (or just `tx_oref`
-    /// directly) -- `Stage::Opened` gets `Sub`, `Stage::Closed` gets
-    /// `Settle`, `Stage::Settled` is skipped as already done. Mirrors
-    /// `subbit_claim::decide`'s own per-channel dispatch (see its
-    /// `Stage::Opened`/`Closed` match), minus its economic thresholds
-    /// and its "don't settle a utxo in a line still backing the
-    /// channel" safety nuance -- that stays `subbit-claim`-only; this
-    /// is an admin forcing it through regardless. More than one match
-    /// (e.g. a reopened channel's lineage) stages a `Will` for each,
-    /// in the same queue -- they land in the same tx once `queue
-    /// build` runs, same as any other multi-channel batch.
+    /// Per matching channel: `Opened` gets `Sub`, `Closed` gets `Settle`,
+    /// `Settled` is skipped. Like `subbit_claim::decide` minus its economic
+    /// thresholds and line-safety check: an admin forcing it through.
     pub fn claim(
         &mut self,
         keytag: &str,
@@ -276,9 +249,7 @@ pub(crate) mod tests {
             .network_id
     }
 
-    /// Every test channel's `iou_key` is this same keypair's public
-    /// half -- `sign` below signs with the matching secret half, so
-    /// `try_verify` (real Ed25519, not stubbed) actually passes.
+    /// Every test channel's `iou_key`; real Ed25519, so `try_verify` passes.
     fn iou_keypair() -> ([u8; 64], VerifyingKey) {
         let (sk, pk) = cryptoxide::ed25519::keypair(&[7u8; 32]);
         (sk, VerifyingKey::from(pk))
@@ -301,12 +272,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A fake-but-real existing-channel `Output`: encodes `channel`'s
-    /// own `datum()` and round-trips it into a `PlutusData`, the
-    /// exact same pair `subbit_tx::queue::Queue`'s own output
-    /// assembly uses for a real
-    /// continuing output -- nothing admin-specific, this is just how
-    /// a channel's utxo is shaped on-chain.
+    /// Shaped as a real channel utxo: datum round-tripped into `PlutusData`.
     fn output_for(channel: &Channel) -> Output {
         let address: Address<kind::Any> = subbit_tx::validator::address(network_id(), None).into();
         let bytes = minicbor::to_vec(channel.datum()).expect("encode datum");
@@ -315,8 +281,6 @@ pub(crate) mod tests {
         Output::new(address, channel.buffered_value()).with_datum(data)
     }
 
-    /// Test-only: a `Queue` seeded directly with `utxos`, skipping the
-    /// Floe-`Utxo`-decoding round trip real callers go through.
     fn queue_from_outputs(utxos: BTreeMap<Input, Output>) -> Queue {
         let mut queue = Queue::new(
             NetworkParameters::for_network("preprod").unwrap(),
@@ -459,10 +423,8 @@ pub(crate) mod tests {
 
     #[test]
     fn claim_stages_every_match_in_the_same_queue() {
-        // Two distinct channels that happen to share a keytag (the
-        // same consumer/iou_key/tag, as a reopened channel's lineage
-        // would) -- `claim` must stage both, each with its own
-        // correctly-picked step, not just the first found.
+        // Two channels sharing a keytag (reopened lineage): both staged, each
+        // with its own step.
         let ctx_input = |i: u8| Input::new(Hash::<32>::from([i; 32]), 0);
         let utxos = BTreeMap::from([
             (
@@ -501,10 +463,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sub_and_settle_never_pick_a_stage_for_you() {
-        // `settle` against a still-Opened channel must fail exactly
-        // like the direct `Want::Settle` path always has (wrong
-        // stage) -- `sub`/`settle` don't inspect stage at all, unlike
-        // `claim`.
+        // Unlike `claim`, `settle` doesn't inspect stage; the queue rejects it.
         let mut ctx = ctx_with_channels(vec![(1, opened(5_000_000))]);
         let err = ctx
             .settle(&keytag(1), None, 1_000, sign(1, 1_000))

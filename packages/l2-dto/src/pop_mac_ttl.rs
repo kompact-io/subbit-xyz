@@ -4,10 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use subbit_core::{Instant, MacSig, Signature, Tag, VerifyingKey, tbs};
 
-/// `key`, `tag`, and an expiry: what a `Pop` or `Mac` proves live
-/// possession of. An `Iou`'s own amount is its freshness proof,
-/// cumulative and strictly increasing; this has no amount, so it
-/// needs an expiry instead.
+/// What a `Pop` or `Mac` proves live possession of. An `Iou`'s rising amount is its
+/// freshness; this has none, so it carries an expiry.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct KeyTagTtl {
@@ -20,16 +18,13 @@ pub struct KeyTagTtl {
 }
 
 impl KeyTagTtl {
-    /// What actually gets signed: not this struct's own encoding, a
-    /// domain-tagged wrapping of it (`tbs::subbit`). `PopTtl`/`MacTtl`'s
-    /// `sig` covers this, not `KeyTagTtl` directly, verify against it
-    /// accordingly.
+    /// The domain-tagged bytes `PopTtl`/`MacTtl` sign, not the bare encoding.
     pub fn tbs(&self) -> Vec<u8> {
         tbs::subbit(self)
     }
 }
 
-/// Proof of possession: an Ed25519 signature over a `KeyTagTtl`.
+/// Proof of possession (Ed25519).
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PopTtl {
@@ -39,9 +34,7 @@ pub struct PopTtl {
     pub sig: Signature,
 }
 
-/// A server-issued session shortcut: a cheap MAC over a `KeyTagTtl`,
-/// handed to a `Pop`-authenticated caller so its *next* request can skip
-/// the heavier Ed25519 proof.
+/// Server-issued after a `Pop`, so later requests skip the Ed25519 check.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MacTtl {
@@ -51,17 +44,9 @@ pub struct MacTtl {
     pub sig: MacSig,
 }
 
-/// Proof this key is live: either a `PopTtl` or a `MacTtl`.
-///
-/// `key` here is the same `iou_key` that signs an `Iou`'s cumulative
-/// amount elsewhere in this protocol, a different message shape
-/// (`tag` + `amount`, not `key` + `tag` + `ttl`). Reusing one key to
-/// sign more than one payload shape is standard here, but it means
-/// the shapes must stay unambiguous: a valid `Iou` signature must
-/// never pass as a valid `Pop`, or the reverse. `PopTtl`/`MacTtl`
-/// stay concrete, fixed structs rather than instantiations of a
-/// shared generic, so that scrutiny happens once here rather than
-/// wherever a future shape gets parameterised.
+/// The `iou_key` also signs IOUs, so an `Iou` signature must never pass as a `Pop` or
+/// the reverse. `PopTtl`/`MacTtl` stay concrete structs, not a shared generic, so that
+/// scrutiny happens once, here.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum PopMacTtl {

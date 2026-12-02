@@ -1,5 +1,4 @@
-//! The claim poller's counters, health signal and `/metrics` body.
-//! See `docs/design/observability.md`.
+//! See docs/design/observability.md.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -10,15 +9,14 @@ use serde::Deserialize;
 use subbit_telemetry::{Heartbeat, Line, Render};
 use subbit_tx::lifecycle::Landed;
 
-/// How many landed txs `/landed` remembers: the most recent, oldest dropped first. At a
-/// batch every few seconds that is many hours, longer than any scraper's gap.
+/// Landed txs `/landed` remembers. Many hours of batches, longer than any scraper's gap.
 pub const LANDED_RING: usize = 20_000;
 
 #[derive(Default)]
 pub struct Metrics {
     ticks_ok: Line,
     ticks_err: Line,
-    /// Last tick's duration, millis. A gauge, not a histogram.
+    /// Last tick's duration, millis.
     tick_millis: Line,
     proposed_sub: Line,
     proposed_settle: Line,
@@ -32,7 +30,7 @@ pub struct Metrics {
     pending: Line,
     /// Channels of ours in Floe's view after the last tick.
     channels: Line,
-    /// Landings (a rollback does not take one back: see `rolled_back`).
+    /// Not decremented on rollback.
     landed_txs: Line,
     landed_bytes: Line,
     landed_steps: Line,
@@ -41,9 +39,9 @@ pub struct Metrics {
     rolled_back: Line,
     /// Floe's tip at the lifecycle's last sighting.
     tip: Line,
-    /// The latest landings, for `/landed`. A rolled-back one is removed.
+    /// For `/landed`; rolled-back ones are removed.
     recent: Mutex<VecDeque<Landed>>,
-    /// Beats on every tick that ran to the end, claims or not.
+    /// Beats on every completed tick.
     pub last_ok: Heartbeat,
 }
 
@@ -87,7 +85,6 @@ impl Metrics {
         }
     }
 
-    /// A tx of ours was seen in a block.
     pub fn in_block(&self, landed: Landed) {
         let f = landed.footprint;
         self.landed_txs.inc();
@@ -102,7 +99,6 @@ impl Metrics {
         recent.push_back(landed);
     }
 
-    /// The block holding `id` was rolled back: it is no longer landed.
     pub fn rolled_back(&self, id: Hash<32>) {
         self.rolled_back.inc();
         self.recent
@@ -115,7 +111,7 @@ impl Metrics {
         self.tip.set(height);
     }
 
-    /// The remembered landings at `since_height` or above, oldest first.
+    /// Oldest first.
     pub fn landed_since(&self, since_height: u64) -> Vec<Landed> {
         self.recent
             .lock()
@@ -245,9 +241,8 @@ impl Metrics {
     }
 }
 
-/// `GET /landed?since_height=N`: the remembered landings at height `N` or above, as JSON
-/// [`Landed`] records (`{"id","height","size","steps","mem","fee"}`), oldest first. Private,
-/// like `/metrics`: mount it on the telemetry listener.
+/// `GET /landed?since_height=N`: JSON [`Landed`] records, oldest first. Private, like
+/// `/metrics`: mount it on the telemetry listener.
 pub fn landed_router(metrics: Arc<Metrics>) -> axum::Router {
     #[derive(Deserialize)]
     struct Since {

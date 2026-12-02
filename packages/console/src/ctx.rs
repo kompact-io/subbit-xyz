@@ -1,6 +1,5 @@
-//! `Ctx`: the full application model every UI sits on. Methods take/
-//! return already-typed domain values, never raw hex/JSON -- parsing
-//! is each UI's own job.
+//! `Ctx`: the application model every UI sits on. Takes and returns typed
+//! values; parsing is each UI's job.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -25,8 +24,8 @@ use crate::{
 
 /// A stored lifecycle, or the bare `Queue` older stores hold.
 fn lifecycle_or_queue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Lifecycle, D::Error> {
-    // Through a `Value`, not an untagged enum: the queue's own (de)serializers do not survive
-    // serde's buffering of an untagged enum. (Stores are JSON.)
+    // Via a `Value`, not an untagged enum: the queue's (de)serializers don't
+    // survive serde's untagged buffering.
     use serde::Deserialize;
     let value = serde_json::Value::deserialize(d)?;
     match serde_json::from_value::<Lifecycle>(value.clone()) {
@@ -38,20 +37,17 @@ fn lifecycle_or_queue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Lifecycl
     }
 }
 
-/// What `Ctx::stage_open` needs, by label.
 pub struct OpenRequest {
     pub tag: Tag,
-    /// Provider label (its `Terms` must be known).
+    /// Its `Terms` must be known.
     pub provider: String,
-    /// Label of the iou key.
     pub iou: String,
     pub consumer: Hash28,
     pub amount: u64,
-    /// Whether the user gave the tag as text (see `crate::parse_tag`).
+    /// See `crate::parse_tag`.
     pub is_tag_unicode: bool,
 }
 
-/// One provider, for display.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProviderRow {
     pub label: String,
@@ -61,7 +57,7 @@ pub struct ProviderRow {
     pub fetched_text: Option<String>,
 }
 
-/// One staged Open, for display (raw values alongside their text).
+/// Raw values alongside their text.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OpenRow {
     pub keytag: String,
@@ -75,17 +71,14 @@ pub struct OpenRow {
 /// One queued action on an existing channel, for display.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ActionRow {
-    /// The channel it targets: its keytag, or the utxo if the channel is gone.
+    /// Its keytag, or the utxo if the channel is gone.
     pub channel: String,
-    /// `Add`, `Close`, `Elapse`, `End`, `Sub` or `Settle`.
     pub action: &'static str,
-    /// The amount involved, where there is one.
     pub amount_text: Option<String>,
-    /// Whether the target channel is still known (a refresh can drop it).
+    /// A refresh can drop it.
     pub live: bool,
 }
 
-/// The staged queue, as one view.
 /// A submitted tx not yet seen on chain.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct InFlightRow {
@@ -93,18 +86,16 @@ pub struct InFlightRow {
     pub tx_url: Option<String>,
 }
 
+/// Everything staged and in flight, in one view.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QueueView {
     pub opens: BTreeMap<String, Open>,
-    /// `opens`, flattened for display.
     pub open_rows: Vec<OpenRow>,
-    /// Queued actions on existing channels (Add, Close, Elapse, End, Sub, Settle).
+    /// Add, Close, Elapse, End, Sub, Settle.
     pub actions: Vec<ActionRow>,
-    /// Tx ids built and submitted, not yet confirmed.
+    /// Built and submitted, not yet confirmed.
     pub in_flight: Vec<Hash<32>>,
-    /// `in_flight`, each with a link to it in the chosen explorer.
     pub in_flight_rows: Vec<InFlightRow>,
-    /// Whether anything is staged to submit.
     pub ready: bool,
 }
 
@@ -114,8 +105,7 @@ pub struct Ctx {
     consumers: Consumers,
     iou_keys: IouKeys,
     providers: Providers,
-    /// The queue and every tx built from it. Stores saved before the lifecycle hold a bare
-    /// `Queue` under `queue`.
+    /// Pre-lifecycle stores hold a bare `Queue` under `queue`.
     #[serde(default, alias = "queue", deserialize_with = "lifecycle_or_queue")]
     lifecycle: Lifecycle,
     #[serde(default)]
@@ -128,50 +118,40 @@ pub struct Ctx {
     assets: crate::Assets,
     #[serde(default)]
     metas: crate::channels::meta::ChannelMetas,
-    /// Live txos of the last Floe fetch -- session-only, never persisted.
+    /// Last Floe fetch. Session-only.
     #[serde(skip)]
     live: Option<Vec<Utxo>>,
-    /// The incremental view `lineage()` reads, whichever the source: synced
-    /// from `subbit-index` in index mode, or from `local` in Floe mode.
-    /// Not part of the store: a host carries it across reloads with
+    /// What `lineage()` reads, in either mode. Not stored: hosts carry it via
     /// `sync_state_export`/`sync_state_import`.
     #[serde(skip)]
     follower: subbit_index_client::Follower,
-    /// Floe mode: the in-process `IndexState` ticked from Floe (the index
-    /// server's own cache, run locally). Carried like `follower`.
+    /// Floe mode: the in-process `IndexState`. Carried like `follower`.
     #[serde(skip)]
     local: crate::refresh::LocalIndex,
-    /// Bumped whenever the lineage source changes, so a refresh begun before
-    /// the change cannot land after it.
+    /// Bumped on lineage source change, so an earlier refresh can't land after.
     #[serde(skip)]
     sync_epoch: u64,
-    /// A `RefreshJob` is out and not yet finished.
     #[serde(skip)]
     refreshing: bool,
     /// A submit works on a copy of the queue (`submit_begin`).
     #[serde(skip)]
     submitting: bool,
-    /// Landings and rollbacks `submit` saw, oldest first, until a host takes them
-    /// ([`Ctx::take_landed`]). Session-only.
+    /// Landings and rollbacks `submit` saw, until [`Ctx::take_landed`]. Session-only.
     #[serde(skip)]
     landed: Vec<Landing>,
 }
 
-/// One of our txs seen in a block, or the block holding one rolled back: what `submit`
-/// collects for a host that keeps its own record of what landed (canary's block-fill
-/// telemetry). A rollback retracts the landing with the same id.
+/// One of our txs landing, or its block rolling back (same id), for a host
+/// keeping its own record (canary telemetry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Landing {
     Landed(subbit_tx::lifecycle::Landed),
     RolledBack(Hash<32>),
 }
 
-/// Where `Ctx::lineage` is computed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum LineageSource {
-    /// A `subbit-index` server at `config.index_url`.
     Index,
-    /// Floe directly, reconstructed locally.
     Floe,
 }
 
@@ -198,9 +178,7 @@ impl Ctx {
         )
     }
 
-    /// Mints a key from `seed` -- 32 bytes of entropy the *host* supplies
-    /// (OS rng, `crypto.getRandomValues`, a fixed value in tests). The
-    /// engine never draws randomness itself.
+    /// `seed`: host-supplied entropy; the engine never draws its own.
     pub fn keyring_generate(
         &mut self,
         label: String,
@@ -282,7 +260,6 @@ impl Ctx {
         self.providers.iter().collect()
     }
 
-    /// The provider book for display, with how stale each entry's terms are.
     pub fn providers_rows(&self) -> Vec<ProviderRow> {
         let now = (crate::time::now().as_millis() / 1000) as u64;
         self.providers
@@ -305,7 +282,7 @@ impl Ctx {
         crate::reconcile(constants, matches)
     }
 
-    // --- Whitelisted validators (plan section J/K) ----------------------
+    // --- Whitelisted validators ------------------------------------------
 
     pub fn whitelist_add(&mut self, script_hash: Hash<28>) {
         self.whitelist.add(script_hash);
@@ -319,19 +296,19 @@ impl Ctx {
         self.whitelist.hashes()
     }
 
-    // --- Queue (plan section I) ----------------------------------------
+    // --- Queue -----------------------------------------------------------
 
-    /// Changes the queue through the lifecycle (which checks what is built against it). What
-    /// the lifecycle reports is logged and dropped.
+    /// Through the lifecycle, which checks what is built against it; its
+    /// reports are logged and dropped.
     fn edit<R>(&mut self, f: impl FnOnce(&mut Queue) -> R) -> R {
         let (r, events) = self.lifecycle.edit(f);
         for event in events {
-            tracing::debug!(?event, "lifecycle");
+            tracing::debug!(event = %event.log(), "lifecycle");
         }
         r
     }
 
-    /// Everything `submit` saw land (or roll back) since the last call, oldest first.
+    /// Since the last call, oldest first.
     pub fn take_landed(&mut self) -> Vec<Landing> {
         std::mem::take(&mut self.landed)
     }
@@ -340,17 +317,15 @@ impl Ctx {
         self.landed.extend(landings);
     }
 
-    /// Floe's tip at the lifecycle's last sighting (0 before the first).
+    /// 0 before the first sighting.
     pub fn lifecycle_tip(&self) -> u64 {
         self.lifecycle.tip()
     }
 
-    /// The lifecycle, for the driver (`submit`).
     pub(crate) fn lifecycle_mut(&mut self) -> &mut Lifecycle {
         &mut self.lifecycle
     }
 
-    /// Applies the configured `max_in_flight` and `finality_depth` to the lifecycle.
     pub(crate) fn apply_lifecycle_config(&mut self) {
         let mut config = *self.lifecycle.config();
         config.max_in_flight = self.config.max_in_flight;
@@ -368,8 +343,7 @@ impl Ctx {
         self.apply_lifecycle_config();
     }
 
-    /// Hands the queue the chain's current utxos. The queue is long-lived and owns replacing
-    /// them (see `Queue::replace_utxos`); this never rebuilds it.
+    /// The queue is long-lived and owns replacing them (`Queue::replace_utxos`).
     pub fn queue_refresh_txos(&mut self, network: &str, utxos: impl IntoIterator<Item = Utxo>) {
         let network_parameters =
             subbit_tx::NetworkParameters::for_network(network).unwrap_or_else(|_| {
@@ -437,10 +411,8 @@ impl Ctx {
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
-    /// Pairs `want` to whichever channel's utxo currently backs
-    /// `keytag` (`iou_key`+`tag` identity, see `Constants::keytag`),
-    /// re-resolved fresh on every `queue_pick` -- and carried across
-    /// a `queue_refresh_txos` -- rather than frozen to one input.
+    /// Bound to whichever utxo backs `keytag` at each `queue_pick`, not frozen
+    /// to one input.
     pub fn queue_propose_by_id(
         &mut self,
         keytag: impl Into<String>,
@@ -450,9 +422,8 @@ impl Ctx {
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
-    /// Queues `want` on the channel `keytag`. A channel takes one action
-    /// per transaction, so an action already queued for it is replaced;
-    /// that earlier action's name is returned so a UI can say so.
+    /// A channel takes one action per tx, so an already-queued one is
+    /// replaced; its name is returned.
     pub fn queue_want(&mut self, keytag: &str, want: Want) -> Result<Option<&'static str>, Error> {
         self.editable()?;
         let replaced = self
@@ -478,14 +449,12 @@ impl Ctx {
         self.edit(|q| q.evict_invalid())
     }
 
-    /// See `Queue::pending_keytags`.
     pub fn queue_pending_keytags(&self) -> std::collections::BTreeSet<String> {
         self.lifecycle.queue().pending_keytags()
     }
 
-    /// Unlike `queue_wills().is_empty()`, this doesn't require resolving
-    /// every staged want against a real `Bounds` -- a staged `Close`/
-    /// `Elapse` (unresolvable before a real `pick`) still counts.
+    /// Unlike `queue_wills().is_empty()`, needs no `Bounds`: a staged
+    /// `Close`/`Elapse` counts.
     pub fn queue_has_staged(&self) -> bool {
         self.lifecycle.queue().has_staged()
     }
@@ -524,8 +493,6 @@ impl Ctx {
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
-    /// As `queue_set_reference_utxo`, for one already in typed form (found among the
-    /// wallet's own utxos rather than a Floe snapshot).
     pub fn queue_set_reference_utxo_typed(
         &mut self,
         input: Input,
@@ -535,11 +502,9 @@ impl Ctx {
             .map_err(|e| Error::Queue(e.to_string()))
     }
 
-    /// Points the queue at a reference script among `utxos`, the wallet's own.
-    ///
-    /// `upload_reference_script` puts one at the wallet's own address by default, which
-    /// the search over the validator's address (`resolve_reference`) never
-    /// sees. `Err` if none of `utxos` carries the validator.
+    /// `upload_reference_script` puts one at the wallet's address, which
+    /// `resolve_reference`'s validator-address search never sees. `Err` if
+    /// none of `utxos` carries the validator.
     pub fn resolve_reference_among(
         &mut self,
         utxos: &BTreeMap<Input, Output>,
@@ -597,7 +562,7 @@ impl Ctx {
         self.edit(|q| q.settings_mut().set_build_config(config));
     }
 
-    /// Whether any tx is built and not yet final (next in line or sent).
+    /// Built and not yet final (next in line or sent).
     pub fn queue_in_flight(&self) -> bool {
         !self.lifecycle.is_settled()
     }
@@ -622,23 +587,20 @@ impl Ctx {
         Ok(())
     }
 
-    /// Where lineage is pulled from. The held view is dropped: it belongs
-    /// to the old index.
+    /// The held view is dropped: it belongs to the old index.
     pub fn config_set_index(&mut self, url: String) {
         self.config.index_url = url.trim().to_string();
         self.sync_reset();
     }
 
-    /// Forgets everything synced (view, points, the local Floe cache) and
-    /// orphans any refresh still running.
+    /// Also orphans any refresh still running.
     fn sync_reset(&mut self) {
         self.follower = subbit_index_client::Follower::new();
         self.local.clear();
         self.sync_epoch += 1;
     }
 
-    /// Where `lineage()` comes from: the index server when an index URL is
-    /// set, else Floe directly.
+    /// The index server when an index URL is set, else Floe directly.
     pub fn lineage_source(&self) -> LineageSource {
         if self.config.index_url.trim().is_empty() {
             LineageSource::Floe
@@ -651,13 +613,11 @@ impl Ctx {
         self.config.provider_mode = on;
     }
 
-    /// The global default for showing tags: text, best effort (`true`),
-    /// or exact hex. Channels with their own choice keep it.
+    /// Channels with their own choice keep it.
     pub fn config_set_tags_as_text(&mut self, on: bool) {
         self.config.display.tags_as_text = on;
     }
 
-    /// How things are shown (`config::Display`), all at once.
     pub fn config_set_display(&mut self, display: crate::Display) {
         self.config.display = display;
     }
@@ -670,7 +630,7 @@ impl Ctx {
         }
     }
 
-    // --- Asset classes (symbol + decimals, display only) -----------------
+    // --- Asset classes ---------------------------------------------------
 
     pub fn assets_set(
         &mut self,
@@ -689,18 +649,15 @@ impl Ctx {
         self.assets.remove(asset)
     }
 
-    /// The saved classes (built-in fallbacks excluded).
     pub fn assets_saved(&self) -> &[crate::AssetClass] {
         self.assets.saved()
     }
 
-    /// What a person typed for an amount of `asset`, as base units
-    /// (see `fmt::parse_amount` for the accepted forms).
+    /// See `fmt::parse_amount` for accepted forms.
     pub fn parse_amount(&self, asset: &subbit_core::Asset, input: &str) -> Result<u64, Error> {
         crate::fmt::parse_amount(&self.assets.class(asset), input)
     }
 
-    /// `parse_amount` in the asset a provider's terms ask for (an Open's amount).
     pub fn parse_open_amount(&self, provider: &str, input: &str) -> Result<u64, Error> {
         let (_, entry) = self
             .providers
@@ -715,7 +672,6 @@ impl Ctx {
         self.parse_amount(&terms.asset, input)
     }
 
-    /// `parse_amount` in a known channel's asset (an Add's amount).
     pub fn parse_channel_amount(&self, keytag: &str, input: &str) -> Result<u64, Error> {
         let channel = self
             .lifecycle
@@ -727,14 +683,12 @@ impl Ctx {
         self.parse_amount(channel.constants().asset(), input)
     }
 
-    /// `n` of `asset` as a person reads it, e.g. `10.5 usd`.
+    /// e.g. `10.5 usd`.
     pub fn amount_text(&self, asset: &subbit_core::Asset, n: u64) -> String {
         crate::fmt::amount(&self.assets.class(asset), n)
     }
 
-    /// `n` of `asset` for reading in a view, per the display settings
-    /// (precision, notation), e.g. `10.5 usd`. Not for anything parsed back:
-    /// that is `amount_text`, which is exact.
+    /// Per display settings, for reading only; `amount_text` is exact.
     pub fn amount_display(&self, asset: &subbit_core::Asset, n: u64) -> String {
         let class = self.assets.class(asset);
         let d = &self.config.display;
@@ -745,7 +699,7 @@ impl Ctx {
         )
     }
 
-    /// `asset` named for a person: its symbol, then what it is on chain.
+    /// Its symbol, then what it is on chain.
     pub fn asset_text(&self, asset: &subbit_core::Asset) -> String {
         let symbol = self.assets.class(asset).symbol;
         match asset {
@@ -756,14 +710,13 @@ impl Ctx {
         }
     }
 
-    // --- Per-channel extras ---------------------------------------------
+    // --- Per-channel extras -----------------------------------------------
 
     pub fn channel_meta(&self, keytag: &str) -> crate::ChannelMeta {
         self.metas.get(keytag)
     }
 
-    /// Whether `keytag`'s tag is shown as text: its own choice if it made
-    /// one, else the global `config::Display::tags_as_text`.
+    /// Its own choice, else the global `config::Display::tags_as_text`.
     pub fn tag_as_text(&self, keytag: &str) -> bool {
         self.metas
             .get(keytag)
@@ -772,27 +725,20 @@ impl Ctx {
             .unwrap_or(self.config.display.tags_as_text)
     }
 
-    /// Whether `keytag` is shown differently from the global default.
     pub fn tag_overridden(&self, keytag: &str) -> bool {
         self.tag_as_text(keytag) != self.config.display.tags_as_text
     }
 
-    /// Show this channel's tag as text (`true`) or hex. Choosing what the
-    /// global default already shows clears the channel's override (and with
-    /// it, its record), so it follows the default from then on.
+    /// Choosing what the global default shows clears the override.
     pub fn channel_set_tag_unicode(&mut self, keytag: &str, on: bool) {
         let global = self.config.display.tags_as_text;
         self.metas
             .update(keytag, |e| e.tag_as_text = (on != global).then_some(on));
     }
 
-    /// One channel in full -- every line, every txo -- for a details view
-    /// (`LineageView::detail`). `id` is a `ChannelRow::id`.
-    ///
-    /// Numbers and times follow `config::Display`; `tz_offset_min` is the
-    /// viewer's minutes east of UTC, for absolute times. `display` overrides
-    /// display settings for this view only (a partial `config::Display` as
-    /// JSON, e.g. `{"time":"absolute","group_repeats":false}`); nothing is stored.
+    /// `id` is a `ChannelRow::id`. `tz_offset_min`: viewer's minutes east of
+    /// UTC. `display`: partial `config::Display` JSON overriding settings for
+    /// this view only (e.g. `{"time":"absolute"}`); nothing stored.
     pub fn channel_detail(
         &self,
         id: &str,
@@ -824,8 +770,7 @@ impl Ctx {
         Ok(detail)
     }
 
-    /// The channels whose keytag is `keytag`, as rows: usually one, but the
-    /// same keytag can recur under another consumer, provider or close period.
+    /// Usually one; a keytag can recur under another consumer, provider or close period.
     pub fn channels_with_keytag(
         &self,
         keytag: &str,
@@ -840,8 +785,7 @@ impl Ctx {
             .collect())
     }
 
-    /// The display settings with `overrides` (a partial `config::Display`,
-    /// JSON) laid over them, without storing anything.
+    /// `overrides`: partial `config::Display` JSON; nothing stored.
     fn display_with(&self, overrides: Option<&str>) -> Result<crate::Display, Error> {
         let Some(overrides) = overrides.filter(|o| !o.trim().is_empty()) else {
             return Ok(self.config.display.clone());
@@ -857,9 +801,8 @@ impl Ctx {
         serde_json::from_value(base).map_err(bad)
     }
 
-    /// A slot's start in unix ms, for this network. Every channel txo is
-    /// after Shelley, where a slot is a second, so it is `slot + offset`
-    /// seconds, the offset read off the network's own `posix_to_slot`.
+    /// Unix ms. Channel txos are post-Shelley (1s slots), so `slot + offset`,
+    /// the offset from the network's `posix_to_slot`.
     fn slot_clock(&self) -> Result<impl Fn(u64) -> u64, Error> {
         let network = cardano_sdk::Network::try_from(self.config.network.as_str())
             .map_err(|e| Error::Network(e.to_string()))?;
@@ -871,10 +814,8 @@ impl Ctx {
 
     // --- Floe + index snapshots ----------------------------------------
 
-    /// The Floe fetch the queue is built from: the live txos at every
-    /// whitelisted validator, kept as this session's snapshot and loaded
-    /// into the queue. Returns the live txo count. (Lineage is separate:
-    /// `refresh_lineage`.)
+    /// The live txos at every whitelisted validator, loaded into the queue.
+    /// Returns the count. Lineage is `refresh_lineage`.
     pub async fn refresh(
         &mut self,
         backend: &mut impl floe_client::Backend,
@@ -893,11 +834,9 @@ impl Ctx {
         Ok(n)
     }
 
-    /// Starts a refresh: copies out what the fetching needs, so the `Ctx`
-    /// is not borrowed while it runs. Run the job (`RefreshJob::run`), then
-    /// hand it back to `refresh_finish`, always, even if the run failed.
-    /// `live` also refetches Floe's live set (the queue's source), not just
-    /// the lineage. One refresh at a time.
+    /// Copies out what the fetch needs so the `Ctx` isn't borrowed while it
+    /// runs. Always hand the job back to `refresh_finish`, even on failure.
+    /// `live` also refetches the live set. One at a time.
     pub fn refresh_begin(&mut self, live: bool) -> Result<crate::RefreshJob, Error> {
         if self.refreshing {
             return Err(Error::RefreshBusy);
@@ -924,11 +863,9 @@ impl Ctx {
         })
     }
 
-    /// Folds a finished job in. The live set (if fetched) loads into the
-    /// queue and the lineage follower is replaced, with whatever progress a
-    /// failed run made kept. Returns the live txo count (`0` for a
-    /// lineage-only refresh), or the run's error. A job begun before the
-    /// source was changed is dropped (`Error::RefreshStale`).
+    /// Live set (if fetched) into the queue, follower replaced, a failed run's
+    /// progress kept. Returns the live txo count (`0` lineage-only). A job
+    /// begun before a source change is dropped (`Error::RefreshStale`).
     pub fn refresh_finish(&mut self, job: crate::RefreshJob) -> Result<usize, Error> {
         self.refreshing = false;
         if job.epoch != self.sync_epoch {
@@ -948,19 +885,9 @@ impl Ctx {
         }
     }
 
-    /// Both fetches every UI refresh needs: Floe's live set (queue), then
-    /// the lineage from the active source (`lineage_source`). Returns the
-    /// live txo count. The live half is applied even if the lineage fetch
-    /// fails. `fork` makes Floe-mode `ReadTx` calls concurrent (see
-    /// `RefreshJob::run`).
-    ///
-    /// Index mode pulls channel changes from the configured `subbit-index`
-    /// into the follower: a delta when it holds a view, a full sync
-    /// otherwise or after `Gone`. Floe mode runs the index's own ingest
-    /// locally (`subbit_index::ingest::tick`): the first refresh fetches the
-    /// history and resolves each end-marker's spending tx (8 `ReadTx` in
-    /// flight at once); later ones fetch only what changed since a point a
-    /// few blocks behind the tip, and resolve only newly spent channels.
+    /// Floe's live set (queue), then lineage from `lineage_source`. Returns the
+    /// live txo count; the live half applies even if lineage fails. See the
+    /// `refresh` module doc for the two lineage modes.
     pub async fn refresh_all<B: floe_client::Backend>(
         &mut self,
         backend: &mut B,
@@ -971,7 +898,7 @@ impl Ctx {
         self.refresh_finish(job)
     }
 
-    /// `refresh_all` without the live set: lineage only.
+    /// Lineage only.
     pub async fn refresh_lineage<B: floe_client::Backend>(
         &mut self,
         backend: &mut B,
@@ -983,11 +910,7 @@ impl Ctx {
         Ok(self.follower.view().len())
     }
 
-    /// The sync state as bytes, to keep across reloads (`sync_state_import`):
-    /// the follower (index mode) or the local Floe cache (Floe mode), tagged
-    /// with what it is the state of. Empty before anything has synced.
-    /// Compact CBOR; its size is dominated by one entry per channel at the
-    /// validator, not by anything of ours.
+    /// For `sync_state_import` across reloads. Empty before anything has synced.
     pub fn sync_state_export(&self) -> Vec<u8> {
         crate::refresh::export_state(
             self.lineage_source() == LineageSource::Index,
@@ -997,11 +920,9 @@ impl Ctx {
         )
     }
 
-    /// Resumes from `sync_state_export` bytes. Returns whether they were
-    /// used: bytes for another source, URL or network, or that do not decode
-    /// (or are stale in any way), are ignored and the next refresh starts
-    /// from scratch. Call it before the first refresh; it replaces whatever
-    /// was synced.
+    /// Call before the first refresh; replaces whatever was synced. Returns
+    /// whether the bytes were used (another source/URL/network, undecodable
+    /// or stale: ignored, next refresh starts from scratch).
     pub fn sync_state_import(&mut self, bytes: &[u8]) -> bool {
         if self.refreshing {
             return false;
@@ -1021,10 +942,8 @@ impl Ctx {
         true
     }
 
-    /// What a sync service (`crate::Syncer`, e.g. in a Web Worker) needs to
-    /// keep this console's view in step: the source, and the Floe endpoint
-    /// and validators for the live set. Cheap; a host sends it with every
-    /// refresh, and the service drops its state when the key changes.
+    /// For a `crate::Syncer` (e.g. in a Web Worker). Cheap; a host sends it
+    /// with every refresh and the service drops its state when the key changes.
     pub fn sync_config(&self) -> crate::SyncConfig {
         crate::SyncConfig {
             key: self.sync_key(),
@@ -1037,12 +956,9 @@ impl Ctx {
         }
     }
 
-    /// Folds in one `crate::Batch` from a sync service (as bytes): view
-    /// changes into the mirrored follower `lineage()` reads, and a live set
-    /// (if any) into the queue. Short and synchronous, whatever the size of
-    /// the sync. Returns `false`, changing nothing, for a batch synced for
-    /// another source, URL or network (one still in flight from before a
-    /// settings change).
+    /// View changes into the follower, live set into the queue; short and
+    /// synchronous. `false` (no change) for a batch synced for another key
+    /// (in flight from before a settings change).
     pub fn sync_merge(&mut self, bytes: &[u8]) -> Result<bool, Error> {
         let batch: crate::Batch =
             minicbor::decode(bytes).map_err(|e| Error::Index(format!("sync batch: {e}")))?;
@@ -1059,12 +975,9 @@ impl Ctx {
         Ok(true)
     }
 
-    /// A submitted tx is tracked as in flight until the submit that sent it
-    /// sees it land. If that submit never finishes (the page closed, the
-    /// wait failed), nothing else clears it, and the queue is saved. So:
-    /// any in-flight tx that made a channel txo the index now knows has
-    /// landed, whoever saw it. Not during a submit: that one follows its own.
-    /// Returns how many were cleared.
+    /// Clears in-flight txs whose channel txo the index now knows: if the
+    /// submit that sent one never finished (page closed), nothing else would.
+    /// Not during a submit. Returns how many were cleared.
     pub fn finalize_seen_in_flight(&mut self) -> usize {
         if self.submitting || self.lifecycle.is_settled() {
             return 0;
@@ -1086,28 +999,25 @@ impl Ctx {
             .collect();
         for id in &ids {
             if let Some(e) = self.lifecycle.finalize_seen(*id) {
-                tracing::debug!(?e, "lifecycle");
+                tracing::debug!(event = %e.log(), "lifecycle");
             }
         }
         ids.len()
     }
 
-    /// Stops tracking an in-flight tx without waiting for it (one that
-    /// will never be seen, e.g. an end with no channel txo after it).
+    /// Without waiting (e.g. an end with no channel txo after it is never seen).
     pub fn queue_forget_in_flight(&mut self, id: Hash<32>) -> Result<bool, Error> {
         self.editable()?;
         let event = self.lifecycle.finalize_seen(id);
         if let Some(e) = &event {
-            tracing::debug!(?e, "lifecycle");
+            tracing::debug!(event = %e.log(), "lifecycle");
         }
         Ok(event.is_some())
     }
 
-    /// Starts a submit without borrowing this `Ctx` across it: returns a
-    /// working copy (everything a submit reads and writes; not the synced
-    /// view) for `sync_and_submit` to run on, and refuses queue edits here
-    /// (`Error::SubmitBusy`, see `editable`) until `submit_finish` folds the
-    /// copy back. One submit at a time.
+    /// Returns a working copy (not the synced view) for `sync_and_submit`, so
+    /// this `Ctx` isn't borrowed across it; queue edits are refused
+    /// (`Error::SubmitBusy`) until `submit_finish`. One at a time.
     pub fn submit_begin(&mut self) -> Result<Ctx, Error> {
         self.editable()?;
         self.submitting = true;
@@ -1132,8 +1042,7 @@ impl Ctx {
         })
     }
 
-    /// Ends a submit: the working copy's queue (picks, in-flight txs,
-    /// rollbacks) and live set replace this one's, whether it succeeded or not.
+    /// The working copy's queue and live set replace this one's, success or not.
     pub fn submit_finish(&mut self, work: Ctx) {
         self.submitting = false;
         self.lifecycle = work.lifecycle;
@@ -1141,8 +1050,7 @@ impl Ctx {
         self.landed.extend(work.landed);
     }
 
-    /// `Err(SubmitBusy)` while a submit holds a copy of the queue: a host
-    /// checks it before any queue edit.
+    /// `Err(SubmitBusy)` while a submit holds a copy of the queue.
     pub fn editable(&self) -> Result<(), Error> {
         if self.submitting {
             Err(Error::SubmitBusy)
@@ -1151,19 +1059,17 @@ impl Ctx {
         }
     }
 
-    /// `Keyring::warm`: derive up to `max` more keyring keys ahead of need;
-    /// true once all are.
+    /// See `Keyring::warm`.
     pub fn warm_keys(&self, max: usize) -> bool {
         self.keyring.warm(max)
     }
 
-    /// Whether `lineage()` has anything to show (a sync or a merge landed).
+    /// A sync or merge has landed.
     pub fn sync_has_view(&self) -> bool {
         self.follower.ledger_tip().is_some()
     }
 
-    /// What the synced state is the state of: the index URL, or the Floe
-    /// URL and network.
+    /// The index URL, or the Floe URL and network.
     fn sync_key(&self) -> String {
         match self.lineage_source() {
             LineageSource::Index => self.config.index_url.trim().to_string(),
@@ -1173,10 +1079,8 @@ impl Ctx {
         }
     }
 
-    /// Full lineage as of the last refresh. The index serves every
-    /// well-formed channel at the validator; nothing is filtered here, as
-    /// the view groups by `Constants` and flags what is ours via `Brief`.
-    /// Reads the follower in place: nothing of the synced view is cloned.
+    /// Nothing filtered: the view groups by `Constants` and flags ours via
+    /// `Brief`. Reads the follower in place, cloning nothing.
     pub fn lineage(
         &self,
         default_confirmation_depth: u32,
@@ -1207,7 +1111,7 @@ impl Ctx {
         Ok(view)
     }
 
-    /// A line's state for the table, per `config::Display::state`.
+    /// Per `config::Display::state`.
     fn state_cells(
         &self,
         stage: &subbit_index_dto_http::Stagish,
@@ -1248,8 +1152,7 @@ impl Ctx {
         }
     }
 
-    /// Points the queue at a reference script live in the last snapshot:
-    /// a known provider's published one first, else one we host ourselves.
+    /// From the last snapshot: a known provider's published one first, else our own.
     pub fn resolve_reference(&mut self) -> Result<crate::ReferenceSource, Error> {
         let live: Vec<Utxo> = self.live.clone().ok_or(Error::NotFetched)?;
         let candidates: Vec<(String, subbit_l2_dto::Terms)> = self
@@ -1285,7 +1188,7 @@ impl Ctx {
 
     // --- Providers: ingest / manual ---------------------------------------
 
-    /// `<base_url>/.well-known/...` -- what a host GETs for `providers_ingest`.
+    /// What a host GETs for `providers_ingest`.
     pub fn providers_terms_url(base_url: &str) -> String {
         format!(
             "{}{}",
@@ -1294,7 +1197,6 @@ impl Ctx {
         )
     }
 
-    /// Saves a provider from the raw body a host fetched.
     pub fn providers_ingest(
         &mut self,
         label: String,
@@ -1337,8 +1239,7 @@ impl Ctx {
             .ok_or_else(|| Error::LabelNotFound(label.to_string()))
     }
 
-    /// Who an `Open` is for: the consumer under `label`, else (no label)
-    /// the embedded wallet's own key.
+    /// The consumer under `label`, else the embedded wallet's key.
     pub fn resolve_consumer(&self, label: Option<&str>) -> Result<Hash28, Error> {
         match label {
             Some(l) => self.consumer_by_label(l),
@@ -1348,13 +1249,12 @@ impl Ctx {
         }
     }
 
-    /// A tag for a new channel, from host-supplied entropy.
     pub fn new_tag(entropy: [u8; 8]) -> Tag {
         Tag::from(entropy.to_vec())
     }
 
-    /// Queues an `Open` from a provider's `Terms` (asset, provider key,
-    /// close period all come from there). Returns the new channel's keytag.
+    /// Asset, provider key and close period come from the provider's `Terms`.
+    /// Returns the new channel's keytag.
     pub fn queue_open(&mut self, req: OpenRequest) -> Result<String, Error> {
         self.editable()?;
         let entry = self
@@ -1391,8 +1291,7 @@ impl Ctx {
         Ok(keytag)
     }
 
-    /// What a queued want is shown as targeting: its channel's keytag,
-    /// or the raw reference if that channel is gone.
+    /// The channel's keytag, or the raw reference if the channel is gone.
     fn want_target(&self, r: &subbit_tx::queue::Ref) -> String {
         use subbit_tx::queue::Ref;
         let channels = self.lifecycle.queue().channels();
@@ -1404,7 +1303,7 @@ impl Ctx {
         }
     }
 
-    /// Drops every queued action targeting `channel` (an `ActionRow::channel`).
+    /// `channel` is an `ActionRow::channel`.
     pub fn queue_drop_action(&mut self, channel: &str) -> usize {
         let refs: Vec<_> = self
             .lifecycle
@@ -1448,7 +1347,6 @@ impl Ctx {
             .collect()
     }
 
-    /// Everything staged and in flight, in one view.
     pub fn queue_view(&self) -> QueueView {
         let open_rows = self
             .lifecycle
@@ -1490,29 +1388,16 @@ impl Ctx {
         }
     }
 
-    // --- Embedded wallet (plan-embedded-wallet.md) -----------------------
+    // --- Embedded wallet --------------------------------------------------
     //
-    // No `Embedded`/`Backend` here -- constructing a real embedded
-    // wallet needs a live Floe connection, which `Ctx` never holds (same
-    // I/O-free rule as everywhere else in this module). `wasm.rs` builds
-    // the actual `subbit_wallet::Embedded` at submit time, using
-    // `wallet_signing_key`/`wallet_delegation` below.
+    // No `Embedded` here: it needs a live Floe connection; the skins build it
+    // from `wallet_signing_key`/`wallet_delegation`.
 
     pub fn wallet_view(&self) -> WalletView {
         crate::settings::wallet::view(&self.wallet)
     }
 
-    /// Mints a fresh key, stores it, and returns it once -- the caller
-    /// must offer this for backup immediately, since it is never
-    /// retrievable again except via `wallet_reveal` (which is this
-    /// exact value, just re-derivable later, not a one-time secret --
-    /// unlike `Keyring::generate`'s own contract, a wallet has only one
-    /// key, so there's nothing wrong with being able to look at it
-    /// again). Returns the serializable key itself, not a pre-formatted
-    /// string -- same reasoning as `keyring_generate` returning
-    /// `SigningKeyHex` rather than a string: encoding is the caller's
-    /// decision (`wasm.rs`'s `walletGenerate` picks hex, via
-    /// `subbit_wallet::reveal_hex`).
+    /// The caller must offer it for backup now; `wallet_reveal` can show it again.
     pub fn wallet_generate(&mut self, seed: [u8; 32]) -> cardano_sdk::LeakableSigningKey {
         crate::settings::wallet::generate(&mut self.wallet, seed)
     }
@@ -1529,22 +1414,17 @@ impl Ctx {
         crate::settings::wallet::clear_delegation(&mut self.wallet);
     }
 
-    /// Clears both the key and the delegation. See `subbit_wallet::
-    /// Store::scrub`'s own doc for exactly what this does and doesn't
-    /// guarantee.
+    /// See `subbit_wallet::Store::scrub` for what this does and doesn't guarantee.
     pub fn wallet_scrub(&mut self) {
         crate::settings::wallet::scrub(&mut self.wallet);
     }
 
-    /// The held signing key, for backup -- `None` if no key is
-    /// configured. Same "return the serializable value, not a string"
-    /// reasoning as `wallet_generate`.
+    /// For backup; `None` if no key is configured.
     pub fn wallet_reveal(&self) -> Option<cardano_sdk::LeakableSigningKey> {
         crate::settings::wallet::reveal(&self.wallet)
     }
 
-    /// This wallet's address on `network` -- `None` if no key is
-    /// configured yet.
+    /// `None` if no key is configured.
     pub fn wallet_address(&self, network: NetworkId) -> Option<Address<kind::Any>> {
         crate::settings::wallet::address(&self.wallet, network)
     }
@@ -1592,8 +1472,7 @@ impl Ctx {
 mod tests {
     use super::*;
 
-    /// The wallet's own address, where `upload_reference_script` puts the validator by
-    /// default: a plain output carrying the script.
+    /// At the wallet's own address (where `upload_reference_script` puts it by default).
     fn own_utxos(with_script: bool) -> BTreeMap<Input, Output> {
         let address: cardano_sdk::Address<cardano_sdk::address::kind::Any> =
             cardano_sdk::Address::new(
@@ -1602,7 +1481,7 @@ mod tests {
             )
             .into();
         let mut utxos = BTreeMap::new();
-        // An ordinary output, which must never be mistaken for the script.
+        // Must never be mistaken for the script.
         utxos.insert(
             Input::new(Hash::<32>::from([1u8; 32]), 0),
             Output::to(address.clone()),
@@ -1776,10 +1655,9 @@ mod tests {
             })
             .unwrap()
         };
-        // Opened as hex under a hex default: nothing to record.
+        // Hex under a hex default: nothing to record.
         let a = open(&mut ctx, "aa", false);
         assert_eq!(ctx.channel_meta(&a).meta.tag_as_text, None);
-        // Opened as text: an override.
         let b = open(&mut ctx, "bb", true);
         assert_eq!(ctx.channel_meta(&b).meta.tag_as_text, Some(true));
         assert!(ctx.tag_overridden(&b) && !ctx.tag_overridden(&a));
@@ -1800,16 +1678,15 @@ mod tests {
         };
         assert_eq!(texts(&ctx), vec!["aa", "bb"]);
 
-        // Flipping a channel away from the default records an override ...
+        // Flipping away from the default records an override ...
         ctx.channel_set_tag_unicode(&a, false);
         assert_eq!(ctx.channel_meta(&a).meta.tag_as_text, Some(false));
         assert!(ctx.tag_overridden(&a));
         assert_eq!(texts(&ctx), vec![hex::encode("aa"), "bb".into()]);
-        // ... and flipping it back to the default clears it.
+        // ... and flipping back clears it.
         ctx.channel_set_tag_unicode(&a, true);
         assert_eq!(ctx.channel_meta(&a).meta.tag_as_text, None);
 
-        // The global default persists with the store.
         let restored: Ctx = serde_json::from_str(&serde_json::to_string(&ctx).unwrap()).unwrap();
         assert!(restored.config().display.tags_as_text);
     }
@@ -1878,8 +1755,7 @@ mod tests {
 
     #[test]
     fn old_store_text_flag_still_means_text() {
-        // A store from before the global default: `is_tag_unicode: true`,
-        // and no `display` in its config.
+        // A pre-global-default store: `is_tag_unicode: true`, no `display`.
         let mut json = serde_json::to_value(Ctx::default()).unwrap();
         json["metas"] = serde_json::json!({
             "entries": [{ "channel": "kt", "meta": { "is_tag_unicode": true } }]
@@ -1955,8 +1831,7 @@ mod tests {
         assert!(ctx.warm_keys(0));
     }
 
-    /// A store saved before the lifecycle holds a bare `Queue` under `queue`: it loads, wants
-    /// and all.
+    /// A pre-lifecycle store (bare `Queue` under `queue`) loads, wants and all.
     #[test]
     fn an_old_store_with_a_bare_queue_still_loads() {
         use crate::admin::tests::{ctx_with_channels, keytag, opened};

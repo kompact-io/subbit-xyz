@@ -24,7 +24,7 @@ use l1::L1;
 use l2::L2;
 use lifecycle::Lifecycle;
 
-/// This consumer's on-chain identity, derived from its seed.
+/// Derived from the consumer's seed.
 pub struct Identity {
     pub tag: Tag,
     pub vkh: Hash28,
@@ -54,8 +54,7 @@ pub struct Settings {
     pub dialect: Dialect,
 }
 
-/// Run-wide terms every consumer's `Open` is built against: the provider's own, read from
-/// its gate.
+/// The provider's own terms, read from its gate; every `Open` is built against them.
 #[derive(Debug, Clone, Copy)]
 pub struct Terms {
     pub provider: Hash28,
@@ -63,8 +62,7 @@ pub struct Terms {
 }
 
 impl Terms {
-    /// Fetches the gate's `GET /v1/terms` and accepts them only if canary can open channels
-    /// under them: the validator canary was built with, its own network, and lovelace.
+    /// Accepted only if canary can open under them: its own validator, network, and lovelace.
     pub async fn fetch(gate_url: &str, network: subbit_l2_dto::Network) -> anyhow::Result<Self> {
         let url = format!("{gate_url}/v1/terms");
         let terms: subbit_l2_dto::Terms = reqwest::get(&url)
@@ -104,10 +102,8 @@ impl Terms {
     }
 }
 
-/// What a consumer asks of this round's chain step.
 #[derive(Debug)]
 pub enum Request {
-    /// Open this consumer's own channel.
     Open(OpenSpec),
     Want(Want),
 }
@@ -118,19 +114,14 @@ pub struct OpenSpec {
     pub deposit: u64,
 }
 
-/// What the chain shows for one consumer this round. The orchestrator has already
-/// dropped anything wall-clock-gated from the `Can`s, so a consumer needs no clock.
+/// `Can`s arrive already clock-gated by the orchestrator, so a consumer needs no clock.
 #[derive(Debug, Clone, Copy)]
 pub enum View<'a> {
     NoChannel,
-    Channel {
-        can: &'a [Can],
-        /// Everything ever paid into the channel: on-chain `amount` plus `subbed`.
-        funded: u64,
-    },
+    Channel { can: &'a [Can], funded: u64 },
 }
 
-/// Wall-time stall bookkeeping for the spend loop (see `Consumer::tick`).
+/// See `Consumer::tick`.
 struct Stall {
     last_events: u64,
     last_progress: std::time::Instant,
@@ -138,9 +129,8 @@ struct Stall {
     killed: bool,
 }
 
-/// One simulated user, owning its whole life: its on-chain `Lifecycle` and its off-chain
-/// spend loop (`L2`). The orchestrator builds it when due, stages what `run` asks for, and
-/// winds it down. It knows time only as rounds.
+/// One simulated user: its on-chain `Lifecycle` and off-chain spend loop (`L2`). Knows time
+/// only as rounds.
 pub struct Consumer {
     life: Lifecycle,
     l2: L2,
@@ -148,8 +138,7 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    /// A consumer about to open its channel. Connects its L2 stamp; spends nothing until
-    /// its channel is seen.
+    /// Connects its L2 stamp; spends nothing until its channel is seen.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         index: usize,
@@ -192,9 +181,8 @@ impl Consumer {
         &self.life.settings
     }
 
-    /// This consumer's request, given what the chain shows for it. Spending starts the
-    /// round its channel is first seen. Only asked while nothing of its is in the chain
-    /// queue: being asked again means its last step disappeared.
+    /// Spending starts the round its channel is first seen. Only asked while nothing of its is
+    /// queued, so being asked again means its last step disappeared (stale or rolled back).
     pub fn run(&mut self, view: View<'_>) -> Option<Request> {
         let was_live = self.life.is_live();
         let spend = l1::Spend {
@@ -212,24 +200,20 @@ impl Consumer {
         request
     }
 
-    /// Channel concluded: nothing more to ask of the chain.
     pub fn is_concluded(&self) -> bool {
         self.life.is_concluded()
     }
 
-    /// What the L2 loop has observed so far.
     pub fn tally(&self) -> Tally {
         self.l2.tally()
     }
 
-    /// Whether the L2 loop is running and has not been told to close.
     pub fn spending(&self) -> bool {
         self.l2.spending()
     }
 
-    /// Once per round: reports a stopped loop once, and kills one that is running but has
-    /// produced no event for `stall_timeout` of wall time (a hung spend, not a rejected
-    /// one -- the failure cap covers rejections).
+    /// Once per round: reports a stopped loop once, and kills one with no event for
+    /// `stall_timeout` (a hung spend; the failure cap covers rejections).
     pub fn tick(&mut self, stall_timeout: std::time::Duration) {
         // The loop has not started while the channel is still opening: nothing to watch.
         if !self.life.is_live() && !self.life.is_concluded() {
@@ -265,10 +249,8 @@ impl Consumer {
 }
 
 impl Consumer {
-    /// Kills the spend loop and makes sure the consumer has reported exactly one `ended`:
-    /// its stop reason if the loop published one, else that it was killed (`why`), else that
-    /// it never ran. A consumer reaped or drained before its loop published a stop reason
-    /// would otherwise report nothing, because the abort pre-empts the loop's last publish.
+    /// Kills the spend loop and ensures exactly one `ended` is reported: the loop's stop reason,
+    /// else `why`, else that it never ran (the abort pre-empts the loop's last publish).
     pub fn finish(&mut self, why: &str) {
         self.l2.kill();
         self.report_end(why);

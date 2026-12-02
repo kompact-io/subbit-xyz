@@ -1,6 +1,5 @@
-//! Spawns consumers when they are due, runs the round loop that stages their requests,
-//! and winds them down. A consumer owns its own behaviour; this only brings it up, asks
-//! what it wants each round, and submits it.
+//! Spawns consumers when due, runs the round loop that stages their requests, and winds
+//! them down. Consumers own their behaviour; this only asks what each wants and submits it.
 
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant as StdInstant};
@@ -16,38 +15,25 @@ use crate::metrics::{FlushOutcome, Metrics};
 use crate::reconcile::{FlatGuard, StepCounts};
 use crate::spawn::Spawner;
 
-/// Every bound/cadence the round loop runs under. Values and their rationale live with
-/// their defaults in `config::Config`.
+/// Values and rationale live with their defaults in `config::Scenario`.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Last round in which consumers are spawned. After it spawning stops and consumers
-    /// finish on their own schedules.
     pub max_rounds: u64,
-    /// Rounds past `max_rounds` before every spend loop is killed and what is left is
-    /// tidied.
     pub drain_grace_rounds: u64,
-    /// A round takes at least this long.
     pub round: StdDuration,
-    /// How far past the earliest legal `Elapse` to wait before a consumer is offered it.
     pub elapse_margin: Duration,
-    /// Wall time a spend loop may report no event before it is killed.
     pub agent_stall_timeout: StdDuration,
-    /// Whole-run bound on the loop, against a stuck chain.
     pub max_loop_time: StdDuration,
-    /// Bound on a single chain step (a batched `Open`, or one round's `flush`).
     pub chain_step_timeout: StdDuration,
-    /// Rounds of no accepted spends, with a consumer spending, that fail the run (0 = off).
     pub l2_flat_rounds: u64,
 }
 
-/// Off-chain totals for one dialect.
 #[derive(Clone, Default)]
 struct Group {
     consumers: usize,
     tally: Tally,
 }
 
-/// Off-chain totals by dialect over a set of consumers.
 #[derive(Clone, Default)]
 pub struct Totals {
     vanilla: Group,
@@ -55,17 +41,14 @@ pub struct Totals {
 }
 
 impl Totals {
-    /// Accepted spends of the consumers folded in.
     fn ious(&self) -> u64 {
         self.vanilla.tally.ious + self.x402.tally.ious
     }
 
-    /// Consumers folded in.
     pub fn consumers(&self) -> usize {
         self.vanilla.consumers + self.x402.consumers
     }
 
-    /// What `dialect`'s consumers observed.
     pub fn tally(&self, dialect: Dialect) -> &Tally {
         match dialect {
             Dialect::Vanilla => &self.vanilla.tally,
@@ -85,21 +68,17 @@ impl Totals {
 
 pub struct Orchestrator {
     chain: Chain,
-    /// Not-yet-reaped consumers.
     consumers: Vec<Consumer>,
     retired: Totals,
     limits: Limits,
-    /// The provider whose terms this run follows.
     provider: Hash28,
-    /// What was staged against what landed, by step kind.
     steps: StepCounts,
-    /// Dead-L2 detector (see `reconcile::FlatGuard`).
+    /// See `reconcile::FlatGuard`.
     flat: FlatGuard,
     metrics: Arc<Metrics>,
 }
 
-/// Everything ever paid into a channel: its on-chain `amount` plus what has been subbed
-/// out of it. Only an `Add` raises it.
+/// On-chain `amount` plus everything subbed out: only an `Add` raises it.
 fn funded(variables: &subbit_tx::Variables) -> u64 {
     use subbit_l1_dto::Stage;
     let subbed = match variables.stage() {
@@ -109,8 +88,6 @@ fn funded(variables: &subbit_tx::Variables) -> u64 {
     variables.amount().saturating_add(subbed)
 }
 
-/// What the step counts read off one live channel row: its `funded` and whether it is
-/// closed.
 type Seen = (u64, bool);
 
 fn seen(variables: &subbit_tx::Variables) -> Seen {
@@ -119,7 +96,6 @@ fn seen(variables: &subbit_tx::Variables) -> Seen {
     (funded(variables), closed)
 }
 
-/// `keytag`'s live channel rows in `index`, as the step counts read them.
 fn seen_of(
     index: &std::collections::HashMap<String, Vec<&subbit_console::Status>>,
     keytag: &str,
@@ -130,9 +106,8 @@ fn seen_of(
         .unwrap_or_default()
 }
 
-/// Whether a step of `kind` shows on chain, from the consumer's live channel rows before
-/// and after the flush. Leaving the queue is not enough: a step dropped as stale (its
-/// channel moved, or its tx died) leaves it too, and the consumer is asked again.
+/// Leaving the queue is not enough: a step dropped as stale (channel moved, tx died)
+/// leaves it too, and the consumer is asked again.
 fn took_effect(kind: &str, before: &[Seen], after: &[Seen]) -> bool {
     let top = |rows: &[Seen]| rows.iter().map(|r| r.0).max();
     match kind {
@@ -145,8 +120,7 @@ fn took_effect(kind: &str, before: &[Seen], after: &[Seen]) -> bool {
     }
 }
 
-/// The `Can`s a consumer may act on now: an `Elapse` is withheld until it is legal, so a
-/// consumer never needs a clock.
+/// Withholds an `Elapse` until it is legal, so a consumer never needs a clock.
 fn offered(can: &[Can], now: subbit_core::Instant, margin: Duration) -> Vec<Can> {
     can.iter()
         .filter(|c| !matches!(c, Can::Elapse { after } if now <= *after + margin))
@@ -168,7 +142,6 @@ impl Orchestrator {
         }
     }
 
-    /// Spawns consumers as they come due, runs them all to completion, then tidies up.
     pub async fn run(&mut self, spawner: Spawner, require_claim_win: bool) -> anyhow::Result<()> {
         let elapsed = self.run_until_done(spawner).await?;
         // Whatever outlived the drain grace has its channel taken to its end.
@@ -193,7 +166,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Builds whatever the spawner says is due, registering each with the chain.
     async fn spawn_due(&mut self, spawner: &mut Spawner) -> anyhow::Result<()> {
         let unfinished = self.consumers.iter().filter(|c| !c.is_concluded()).count();
         for _ in 0..spawner.due(unfinished) {
@@ -207,7 +179,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Writes the run so far, `rounds` rounds in, to the metrics.
     fn observe(&self, rounds: u64) {
         let mut totals = self.retired.clone();
         for consumer in &self.consumers {
@@ -217,13 +188,11 @@ impl Orchestrator {
             .observe(rounds, self.consumers.len(), &totals, &self.steps);
     }
 
-    /// Drops the record of what the chain saw land since the last call, so it does not grow
-    /// for the length of the run. Nothing reads it.
+    /// Nothing reads it; drained so it does not grow for the length of the run.
     fn drain_landed(&mut self) {
         self.chain.take_landed();
     }
 
-    /// Drops concluded consumers, folding their off-chain totals into `retired`.
     fn reap(&mut self) {
         let mut i = 0;
         while i < self.consumers.len() {
@@ -237,19 +206,15 @@ impl Orchestrator {
         }
     }
 
-    /// One pass per round: wait out the round's remaining time, refresh, spawn what is due,
-    /// ask every consumer for its request against the chain's view of it, stage them all,
-    /// flush once, then tick and reap. Spawning stops after `limits.max_rounds`; consumers
-    /// then finish on their own, and anything left `drain_grace_rounds` later has its
-    /// spend loop killed and its channel tidied. Returns how many `Elapse`s consumers staged.
+    /// Spawning stops after `limits.max_rounds`; anything left `drain_grace_rounds` later has
+    /// its spend loop killed and its channel tidied. Returns how many `Elapse`s were staged.
     async fn run_until_done(&mut self, mut spawner: Spawner) -> anyhow::Result<u64> {
         let limits = self.limits;
         let start = StdInstant::now();
         let mut round = 0u64;
         let mut elapse_staged = 0u64;
         let mut next_round_at: Option<tokio::time::Instant> = None;
-        // Staged steps not yet judged landed or dropped: (keytag, kind, the channel as
-        // seen when the step was staged).
+        // (keytag, kind, the channel as seen when staged), not yet judged landed or dropped.
         let mut awaiting: Vec<(String, &'static str, Vec<Seen>)> = Vec::new();
 
         loop {
@@ -259,7 +224,6 @@ impl Orchestrator {
                 limits.max_loop_time
             );
 
-            // A round lasts at least `limits.round`, from when the previous one began.
             if let Some(at) = next_round_at {
                 tokio::time::sleep_until(at).await;
             }
@@ -279,17 +243,12 @@ impl Orchestrator {
             let index = Chain::index(&dashboard);
             let rows_of = |keytag: &str| index.get(keytag).map(Vec::as_slice).unwrap_or(&[]);
 
-            // Every consumer decides for itself: an `Open` when it has no channel yet, a
-            // `Want` against each channel it has. A consumer with a step still in the queue
-            // (left over from an earlier flush: unpicked, rolled back, or in flight) is
+            // A consumer with a step still in the queue (unpicked, rolled back, or in flight) is
             // skipped: the queue resubmits it, and asking again could only duplicate it.
             let pending = self.chain.pending();
 
-            // For the step counts only: a step from an earlier flush is judged once it has
-            // left the queue, against this round's fresh view rather than the refresh at the
-            // end of its flush (Floe's search can trail the landing the wallet saw by a few
-            // seconds). It landed if it shows on chain; otherwise it was dropped as stale,
-            // and its consumer is asked again.
+            // A step is judged once it has left the queue, against this round's fresh view rather
+            // than its flush's refresh: Floe's search can trail the wallet's landing by seconds.
             let (settled, still): (Vec<_>, Vec<_>) = std::mem::take(&mut awaiting)
                 .into_iter()
                 .partition(|(keytag, _, _)| !pending.contains(keytag));
@@ -305,7 +264,6 @@ impl Orchestrator {
 
             let now = crate::time::now();
             let mut wants = Vec::new();
-            // This round's newly staged steps: (keytag, kind).
             let mut staged: Vec<(String, &'static str)> = Vec::new();
             for consumer in self.consumers.iter_mut() {
                 let keytag = consumer.settings().identity.keytag();
@@ -346,10 +304,8 @@ impl Orchestrator {
                 if matches!(&want, Want::Elapse) {
                     elapse_staged += 1;
                 }
-                // A consumer's want is about its channel, not the utxo it saw: staged by
-                // the channel's identity, it follows the channel when a concurrent
-                // `subbit-claim` Sub/Settle moves it, before this flush or while its tx is
-                // in flight (see `Queue::forget_spent`).
+                // Staged by channel identity, not utxo, so it follows the channel when a concurrent
+                // `subbit-claim` Sub/Settle moves it (see `Queue::forget_spent`).
                 if self.chain.want_by_id(keytag.clone(), want) {
                     staged.push((keytag, kind));
                 }
@@ -371,8 +327,8 @@ impl Orchestrator {
                 };
                 self.metrics.flushed(outcome, took);
                 report_flush(round, submitted, opens, carried, outcome, took, error);
-                // A failed submit puts its steps back in the queue and the next flush
-                // retries them, so only a flush with no `Open` in it is fatal.
+                // A failed submit puts its steps back in the queue for the next flush, so only a
+                // flush with no `Open` in it is fatal.
                 match flushed {
                     Err(_) if opens == 0 => anyhow::bail!(
                         "round {round}: flush timed out after {:?} (chain step hung)",
@@ -383,7 +339,6 @@ impl Orchestrator {
                     }
                     _ => {}
                 }
-                // Judged at a later round's refresh (see `awaiting` above).
                 awaiting.extend(
                     staged
                         .iter()
@@ -393,8 +348,8 @@ impl Orchestrator {
             self.drain_landed();
             let chain_elapsed = chain_start.elapsed();
 
-            // Each consumer's spend loop runs on its own, independent of this round's chain
-            // step -- polled here only for reporting and the stall backstop.
+            // Spend loops run independently of the chain step; polled here only for reporting and
+            // the stall backstop.
             let mut live_ious = 0u64;
             let mut spending = false;
             for consumer in self.consumers.iter_mut() {
@@ -402,10 +357,8 @@ impl Orchestrator {
                 spending |= consumer.spending();
                 consumer.tick(limits.agent_stall_timeout);
             }
-            // Finished consumers are in `retired`, so this only ever rises.
             let cumulative_ious = self.retired.ious() + live_ious;
 
-            // Skipped when nothing happened.
             if cumulative_ious > 0 || submitted > 0 || steps_dropped > 0 {
                 tracing::info!(
                     round,
@@ -451,7 +404,6 @@ impl Orchestrator {
     }
 }
 
-/// The `flush` event: a warning unless it went through.
 fn report_flush(
     round: u64,
     steps: usize,

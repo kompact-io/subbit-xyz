@@ -2,16 +2,13 @@ use crate::{Applied, Backend, Error, Follower, Result};
 use std::collections::BTreeSet;
 use subbit_index_dto_http::ConstantsExt;
 
-/// What one [`sync`] call did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
-    /// Union of every `Applied::changed` (and keys dropped by a reset).
+    /// Includes keys dropped by a reset.
     pub changed: BTreeSet<ConstantsExt>,
-    /// Any response truncated the view, or a reset happened.
     pub truncated: bool,
-    /// A `410 Gone` was met and the follower restarted from origin.
+    /// A `410 Gone` restarted the follower from origin.
     pub reset: bool,
-    /// Number of responses applied.
     pub pages: usize,
 }
 
@@ -23,12 +20,9 @@ impl SyncReport {
     }
 }
 
-/// Request/apply repeatedly while the response says `more`.
-///
-/// On `Error::Gone` the follower is reset and the sync continues from
-/// origin, once per call; a second `Gone` is returned. Any other error
-/// is returned as is (the follower keeps what was applied so far). Never
-/// sleeps: the caller schedules ticks and any back-off.
+/// Pages while `more`. On `Gone` the follower resets and continues from
+/// origin, once per call; a second `Gone`, or any other error, is returned
+/// (keeping what was applied). Never sleeps.
 pub async fn sync(
     follower: &mut Follower,
     backend: &mut impl Backend,
@@ -37,9 +31,8 @@ pub async fn sync(
     sync_pages(follower, backend, max_items, |_, _| {}).await
 }
 
-/// [`sync`], calling `on_page` after each response is applied (and after a
-/// reset, with every dropped key in `changed`), so a caller can pass the
-/// view on page by page instead of waiting for the whole sync.
+/// [`sync`], calling `on_page` after each page (and after a reset, with
+/// every dropped key in `changed`).
 pub async fn sync_pages(
     follower: &mut Follower,
     backend: &mut impl Backend,

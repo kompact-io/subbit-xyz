@@ -1,14 +1,13 @@
-//! Classifies a submit error. Floe's typed errors are matched on their
-//! variants; only the node's own rejection reason (`submit_tx::Error::Rejected`)
-//! is read as text, by amaru's wording -- the only place that string-matches a
-//! backend message. `classify_message` is for callers that only hold a
-//! stringified error (a CIP-30 wallet, say).
+//! Classifies a submit error. Floe's typed errors match on variant; only the
+//! node's rejection reason is read as text (amaru's wording) -- the one place
+//! that string-matches a backend message. `classify_message` is for callers
+//! holding only a string (e.g. a CIP-30 wallet).
 
 use std::time::Duration;
 
 use floe_client::{Common, submit_tx};
 
-/// A named input, as it appears in a rejection: `<tx hash>#<index>`.
+/// `<tx hash>#<index>`, as named in a rejection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OutRef {
     pub tx_hash: [u8; 32],
@@ -24,37 +23,32 @@ impl std::fmt::Display for OutRef {
 /// What a failed submit means for the tx. Each case says what, if anything, can cure it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
-    /// The backend already has this exact tx (confirmed live against preprod
-    /// amaru: `Transaction is a duplicate`). Not a failure.
+    /// The backend already has this exact tx (amaru: `Transaction is a duplicate`).
     AlreadyKnown,
     /// A named input is unknown to the backend's validation context: spent, or
     /// (briefly) not yet visible to it. Evidence, not a verdict: only the chain says which.
     MissingInput(OutRef),
     /// The validity interval starts ahead of the chain. Waiting `wait` cures it.
     NotYetValid { wait: Duration },
-    /// Too big, or over the script budget. Only a smaller tx cures it. `bytes` is set when
-    /// the message names the size it measured and the ceiling.
+    /// Too big, or over the script budget. `bytes` is set when the message
+    /// names measured size and ceiling.
     Oversize { bytes: Option<Overrun> },
     /// The backend refused it for a reason resubmitting the same tx cannot change.
     Refused,
-    /// The backend's mempool has no room (amaru: `Mempool is full`). Nothing is wrong with
-    /// the tx: it can go in once a block has made room. Backpressure, not a refusal.
+    /// Mempool full (amaru: `Mempool is full`). Backpressure, not a refusal.
     Busy,
-    /// Nothing was decided (the backend could not be reached or did not answer in time).
-    /// Trying again is the only thing to do.
+    /// Nothing was decided (unreachable or timed out); retry.
     Unavailable,
 }
 
-/// A tx over the byte ceiling, as the node measured it: signed, so its size can exceed
-/// what the builder saw. `supplied / limit` says how much smaller the tx must get.
+/// As the node measured it: signed, so it can exceed what the builder saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overrun {
     pub supplied: u64,
     pub limit: u64,
 }
 
-/// A failed `submit_tx`. The node's rejection is read by its wording; a node
-/// rejection is a decision, so it is never `Unavailable` whatever it says.
+/// A node rejection is a decision, so never `Unavailable` whatever it says.
 pub fn classify(error: &floe_client::Error<submit_tx::Error>) -> Rejection {
     match error {
         floe_client::Error::Op(submit_tx::Error::Rejected { reason }) => {
@@ -68,10 +62,9 @@ pub fn classify(error: &floe_client::Error<submit_tx::Error>) -> Rejection {
     }
 }
 
-/// Any other Floe error, from any RPC, by every variant but `Op` (an `Op` is
-/// a refusal). Floe's typed errors say whether retrying helps; an
-/// out-of-scope error (transport, a proxy's response, an undecodable body)
-/// decided nothing, so it is `Unavailable`.
+/// Any Floe error, from any RPC (an `Op` is a refusal). Out-of-scope errors
+/// (transport, a proxy's response, an undecodable body) decided nothing, so
+/// are `Unavailable`.
 pub fn classify_other<E>(error: &floe_client::Error<E>) -> Rejection {
     match (error, error.common()) {
         (_, Some(Common::NotReady(_) | Common::Internal(_))) => Rejection::Unavailable,
@@ -99,15 +92,12 @@ pub fn classify_message(message: &str) -> Rejection {
     } else if is_transport_failure(message) {
         Rejection::Unavailable
     } else {
-        // Anything unrecognised, from Floe or from a wallet that reports the node's own
-        // wording, is a refusal: failing at once costs a retry, waiting on a tx that will
-        // never land costs minutes.
+        // Unrecognised is a refusal: failing at once costs a retry; waiting on a
+        // tx that never lands costs minutes.
         Rejection::Refused
     }
 }
 
-/// The backend could not be reached, or did not answer in time: nothing was decided about the
-/// tx, so asking again is right.
 fn is_transport_failure(message: &str) -> bool {
     let message = message.to_lowercase();
     [
@@ -153,8 +143,8 @@ fn missing_input(message: &str) -> Option<OutRef> {
     Some(OutRef { tx_hash, index })
 }
 
-/// Two known wordings for the same `MaxTxSizeUTxO` mismatch: `supplied: N, expected: N`
-/// and amaru's own `provided N bytes, maximum N bytes` (confirmed live against preprod).
+/// `MaxTxSizeUTxO` mismatch: `supplied: N, expected: N`, or amaru's
+/// `provided N bytes, maximum N bytes`.
 fn parse_max_tx_size_mismatch(message: &str) -> Option<(u64, u64)> {
     if let (Some(supplied), Some(expected)) = (
         parse_u64_after(message, "supplied: "),
@@ -168,16 +158,14 @@ fn parse_max_tx_size_mismatch(message: &str) -> Option<(u64, u64)> {
     ))
 }
 
-/// The sizes a byte-size rejection names, where the ceiling is below what was supplied.
 fn overrun(message: &str) -> Option<Overrun> {
     parse_max_tx_size_mismatch(message)
         .filter(|(supplied, expected)| expected < supplied)
         .map(|(supplied, limit)| Overrun { supplied, limit })
 }
 
-/// A rejection that shrinking the batch can actually cure: the tx itself was too big, or
-/// its scripts overran the per-tx ExUnits budget. Anything else (validity interval, bad
-/// inputs, script failure) is not fixed by picking less.
+/// Only what shrinking the batch cures: tx size or per-tx ExUnits. Validity,
+/// bad inputs or script failure are not fixed by picking less.
 fn is_size_rejection(message: &str) -> bool {
     parse_max_tx_size_mismatch(message).is_some()
         || message.contains("MaxTxSize")
@@ -185,10 +173,8 @@ fn is_size_rejection(message: &str) -> bool {
         || message.contains("OutOfEx")
 }
 
-/// How long to wait for a validity interval whose lower bound is still ahead of the
-/// chain. `None` if the interval isn't simply early: an upper bound at or below the lower
-/// bound (two wills with disjoint windows), or already behind the chain, can never become
-/// valid by waiting.
+/// `None` unless simply early: upper <= lower (two wills with disjoint
+/// windows) or already behind never becomes valid by waiting.
 fn too_early_wait(message: &str) -> Option<Duration> {
     let current = parse_u64_after(message, "current slot ")?;
     let needed = parse_u64_after(message, "validity interval [")?;
@@ -279,8 +265,7 @@ mod tests {
         }
     }
 
-    /// Observed live: a `Close`'s upper batched with an `Elapse`'s later lower. Waiting
-    /// cannot cure it, so it is a refusal, not a wait.
+    /// Observed live: a `Close`'s upper batched with an `Elapse`'s later lower.
     #[test]
     fn an_interval_waiting_cannot_cure_is_refused() {
         for message in [
@@ -337,7 +322,6 @@ mod tests {
         );
     }
 
-    /// The node decided, so wording that looks like a transport failure is still a refusal.
     #[test]
     fn a_node_rejection_is_never_unavailable() {
         assert_eq!(
@@ -361,7 +345,6 @@ mod tests {
         assert_eq!(classify(&invalid), Rejection::Refused);
     }
 
-    /// Out of scope: nothing was decided, whatever the text says.
     #[test]
     fn an_out_of_scope_error_is_unavailable() {
         let e: floe_client::Error<submit_tx::Error> =
@@ -375,8 +358,6 @@ mod tests {
         assert_eq!(classify_other(&e), Rejection::Unavailable);
     }
 
-    /// A CIP-30 wallet reports the node's own wording, which we do not recognise. Failing at
-    /// once is cheap; waiting minutes on a tx that will never land is not.
     #[test]
     fn unrecognised_wording_is_a_refusal_not_a_retry() {
         assert_eq!(

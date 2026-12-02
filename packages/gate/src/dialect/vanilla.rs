@@ -1,10 +1,4 @@
-//! Vanilla's dialect: CBOR, a single `subbit` header carrying the
-//! crate's shared `Request`/`Response` as base64, both ways. Thin:
-//! vanilla re-exports both types as-is (see the crate root doc
-//! comment), so there's nothing dialect-specific left here beyond the
-//! header name and this wire envelope's own encoding; all of
-//! `Ctx::handle_spend`/`Ctx::handle_refund`'s orchestration (catalog
-//! lookup, the actual spend/refund) lives on `Ctx`, not here.
+//! CBOR `Request`/`Response`, base64 in a single `subbit` header.
 
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use subbit_l2_dto::{
@@ -44,8 +38,6 @@ impl Dialect for Vanilla {
             .ok_or_else(|| wire::invalid_header_wire(REQUEST_HEADER_NAME))
     }
 
-    /// Vanilla has no discovery/challenge step: as plain as `decode`'s
-    /// own failure, nothing beyond the header it expects.
     fn challenge(&self, _quote: Quote) -> Wire {
         wire::missing_header_wire(REQUEST_HEADER_NAME)
     }
@@ -78,11 +70,7 @@ impl Dialect for Vanilla {
         })
     }
 
-    /// No corrective wire *shape* of its own (unlike x402's challenge),
-    /// but `current` still rides in `status.channel` same as a success
-    /// reply -- `Status::channel`'s own doc already covers this case
-    /// ("a failure that still has a channel to report on"), so the
-    /// client can resync instead of repeating a now-stale amount.
+    /// `current` rides in `status.channel`, as on success.
     fn error(&self, err: Error, _quote: Quote, current: Option<ChannelStatus>) -> Wire {
         encode(Response {
             success: false,
@@ -95,13 +83,10 @@ impl Dialect for Vanilla {
     }
 }
 
-/// On success the body is spoken for (by whatever real resource the
-/// caller is metering), so the envelope rides in the `subbit` header,
-/// as a request's did going in. On failure nothing else needs the
-/// body: the envelope goes there instead, as plain CBOR.
+/// Success: the body belongs to the metered resource, so the envelope
+/// rides in the `subbit` header. Failure: plain CBOR in the body.
 fn encode(response: Response) -> Wire {
-    // A failure's status names its cause (`http_status`); the CBOR body still
-    // carries the full typed envelope. A failure with no error is gate's own bug.
+    // A failure with no error is gate's own bug.
     let status_code = if response.success {
         StatusCode::OK
     } else {
@@ -299,8 +284,6 @@ mod tests {
 
     #[test]
     fn spend_accepts_an_iou_payload_too() {
-        // An `Iou` payload needs no separate liveness proof, its own
-        // signature is the authorization.
         let ctx = ctx();
         let (sk, pk) = cryptoxide::ed25519::keypair(&[3u8; 32]);
         let key = VerifyingKey::from(pk);
@@ -324,19 +307,13 @@ mod tests {
 
     #[test]
     fn old_iou_rejection_still_carries_the_real_current_status() {
-        // Regression test: a stale (non-strictly-increasing) `Iou` amount
-        // used to get a bare `OldIou` error with `status.channel: None`
-        // (see `Vanilla::error`'s own doc, and `Ctx::dialect_error`'s --
-        // both used to special-case `InsufficientFunds` only). The client
-        // has no way to resync without this, so it just repeats the same
-        // stale amount forever -- see `plan-canary-l2-oldiou-backoff.md`.
+        // `OldIou` must carry `status.channel`, or the client can't resync.
         let ctx = ctx();
         let (sk, pk) = cryptoxide::ed25519::keypair(&[5u8; 32]);
         let key = VerifyingKey::from(pk);
         let tag = Tag::from(b"t".to_vec());
         ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 100);
 
-        // Same amount already committed -- `delta == 0`, `OldIou`.
         let tbs = subbit_core::TagTbs::new(tag.clone(), 100).to_vec();
         let signature = Signature::from(cryptoxide::ed25519::signature(&tbs, &sk));
         let payload = Request::ById {

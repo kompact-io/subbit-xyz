@@ -1,7 +1,5 @@
-//! The Floe side of getting a tx on chain, in `cardano_sdk` terms: converting
-//! Floe's DTOs ([`convert`]) and reading a submit rejection ([`reject`]).
-//! Tracking, retry and backoff live in `subbit-wallet`'s `Mule`, which
-//! uses these.
+//! The Floe side of getting a tx on chain, in `cardano_sdk` terms. Tracking,
+//! retry and backoff live in `subbit-wallet`'s `Mule`.
 
 mod convert;
 mod reject;

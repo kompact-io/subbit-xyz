@@ -1,7 +1,4 @@
-//! Wire-compatible with `subbit_gate::Keytag` (same raw-bytes-as-CBOR-
-//! bytestring shape: `iou_key` bytes ++ `tag` bytes) -- this crate keeps
-//! its own copy rather than depending on `subbit-gate` itself, the
-//! same way `subbit_index::naive::keytag_of` already does.
+//! Wire-compatible copy of `subbit_gate::Keytag` (CBOR bytes `iou_key ++ tag`).
 
 use subbit_l1_dto::Constants;
 
@@ -19,12 +16,8 @@ impl Keytag {
     }
 }
 
-/// `constants.provider()` matches one of `keyring`'s own held keys. A
-/// shared validator address can carry channels for other providers too,
-/// so this is the filter every caller (this crate's own `main`, and
-/// anyone else driving the same decision logic) must apply before
-/// handing `channels` to `decide::decide` -- never assume every channel
-/// at the address belongs to you.
+/// The validator address is shared with other providers: apply this before
+/// `decide::decide`.
 pub fn is_ours(constants: &Constants, keyring: &Keyring) -> bool {
     let provider: [u8; 28] = (*constants.provider()).into();
     keyring

@@ -238,6 +238,30 @@
               failure_threshold = 90;
             };
           };
+          claim = args:
+            service {
+              bin = "${config.packages.subbit-claim}/bin/subbit-claim";
+              name = "claim";
+              inherit args;
+              prefix = "SUBBIT_CLAIM_";
+              env = {
+                TELEMETRY__LISTEN = addr port.claim-telemetry;
+                SERVER_ENDPOINT = "http://${addr port.gate}/v1/a/channels";
+                FLOE__ENDPOINT = floe;
+              };
+              probe = port.claim-telemetry;
+            };
+          canaryInit = pkgs.writeShellApplication {
+            name = "canary-init";
+            runtimeInputs = [pkgs.jq];
+            text = ''
+              need=$(${(claim "fuel").command})
+              ${(canary "fund").command} \
+                --address "$(jq -er .address <<< "$need")" \
+                --utxos "$(jq -er .utxos <<< "$need")" \
+                --lovelace "$(jq -er .lovelace <<< "$need")"
+            '';
+          };
           # The scenario is `$CANARY_SCENARIO`, a base config path (see `cli.preHook`).
           canary = command: {
             command = lib.concatStringsSep " " [
@@ -308,25 +332,31 @@
                   LISTEN = addr port.gate;
                   METRICS__LISTEN = addr port.gate-metrics;
                   INDEX__URL = "http://${addr port.index}";
-                  DB__DB_PATH = "${state}/gate.redb";
+                  # Per run: canary derives keytags from its seed, so a gate db kept
+                  # across runs would carry an old channel's spent into a new one.
+                  DB__DB_PATH = "${runs}/current/gate.redb";
                 };
                 probe = port.gate;
               }
               // {depends_on.lineage-index.condition = "process_healthy";};
             subbit-claim =
-              service {
-                bin = "${config.packages.subbit-claim}/bin/subbit-claim";
-                name = "claim";
-                args = "run";
-                prefix = "SUBBIT_CLAIM_";
-                env = {
-                  TELEMETRY__LISTEN = addr port.claim-telemetry;
-                  SERVER_ENDPOINT = "http://${addr port.gate}/v1/a/channels";
-                  FLOE__ENDPOINT = floe;
+              claim "run"
+              // {
+                depends_on = {
+                  subbit-gate.condition = "process_healthy";
+                  canary-init.condition = "process_completed_successfully";
                 };
-                probe = port.claim-telemetry;
-              }
-              // {depends_on.subbit-gate.condition = "process_healthy";};
+              };
+            # Tops claim's own wallet up to the fuel it keeps (`subbit-claim fuel`) from
+            # canary's wallet, so claim always has collateral. Needs neither the gate nor
+            # the index.
+            canary-init = {
+              command = "${canaryInit}/bin/canary-init";
+              environment =
+                (claim "fuel").environment
+                // builtins.removeAttrs (canary "fund").environment ["SUBBIT_CANARY_TELEMETRY__LISTEN"];
+              availability.restart = "no";
+            };
             canary = canary "run";
             # Started on demand: `process-compose process start canary-tidy`.
             canary-tidy = canary "tidy" // {disabled = true;};

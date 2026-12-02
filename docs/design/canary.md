@@ -13,8 +13,8 @@ given the gate's URL and the index's URL, reads the provider's terms from the ga
 `subbit-console`'s engine for every chain step. The providers run beside it in the
 `canary-stack` process-compose stack (`stack/README.md`).
 
-It is both an end-to-end check and the L2 throughput benchmark. Measured numbers live in
-[`../canary-results.md`](../canary-results.md) and predate the rewrite described here.
+It is both an end-to-end check and the L2 throughput benchmark. Measured numbers live in the
+repo root's [`results.md`](../../results.md).
 
 Consumers run on the gate's host, so round trips are unrealistically short, and about a
 third of the CPU goes to consumer-side signing. Always run `--release`: debug-mode
@@ -193,8 +193,8 @@ is the only backstop.
 ## Reconciliation
 
 Canary's output is JSON events (one per line, the message is the event name) and Prometheus
-series prefixed `canary_` on its private `/metrics` (`telemetry.listen`). The vocabulary is in
-`notes/plan-canary-consumer-only.md`.
+series prefixed `canary_` on its private `/metrics` (`telemetry.listen`); both are listed under
+[Output](#output).
 
 - At the end of a run, one `steps` event per step kind: how many were staged and how many
   landed (showed on chain). `Open` is re-staged every round until it lands, so its staged
@@ -210,47 +210,44 @@ series prefixed `canary_` on its private `/metrics` (`telemetry.listen`). The vo
 
 Every consumer reports exactly one `consumer` event with `transition=ended`. Its `reason` is the loop's stop reason, or `never_ran`, or `killed` for a consumer reaped (or drained) before its loop published one; those two carry `why`.
 
-## Open items
+A consumer closes once its `Add` budget is spent and its balance is at `add_below`, or as soon
+as its L2 loop stops. It still holds up to `add_below` when it closes; that is refunded at
+`Settle`, not spent. A persona whose deposit is under `add_below` and has no `Add`s closes in the
+first round its channel is seen.
 
-- Re-measure `canary-results.md`; its numbers predate the error-handling rewrite and this
-  one.
-- Not yet run live at length: `spawn.target_live` endurance mode, long-horizon
-  memory/fd growth.
-- The 200-consumer `Close` that never lands after `Open` was put down to amaru's validation
-  context lagging. Unverified, and probably wrong: a 10-minute stall seen in a smoke run was a
-  tx whose input `subbit-claim` had spent, retried unchanged because the submit loop took
-  "still live in our own view" for lag. That path is gone (see the Chain step), so re-run the
-  200 before trusting the old explanation.
-- A consumer closes once its `Add` budget is spent and its balance is at `add_below`, or as
-  soon as its L2 loop stops (cutoff, failure cap). It still holds up to `add_below` when it
-  closes: that is refunded at `Settle`, not spent. A persona whose deposit is under
-  `add_below` and has no `Add`s closes in the first round its channel is seen.
-- The refund interval is a flat guess; a balance-triggered refund was deferred because
-  `Chain` has no balance query.
-- Reaping drops concluded consumers, so `status` can only recognise channels by index.
-- `max_rounds` is the last round in which consumers spawn. With arrival rate `r` per round
-  only about `r * max_rounds` consumers ever spawn, so a `total` larger than that is never
-  reached (a smoke config with `total = 8`, `max_rounds = 5` spawned 5).
+## Output
 
-## Smoke result (2026-11-24)
+### Events
 
-Eight consumers (steady, jitter, bursty; both dialects), 10s rounds, preprod. All channels
-opened, spent and concluded, the claim wallet was swept, and `status` showed none left.
+The message string is the event name; fields are fixed per event. Levels: `error` = the run
+failed, `warn` = an alert, `info` otherwise. Times are seconds (`_s`). Library events (submit,
+Floe, `telemetry listening`) pass through; `RUST_LOG` filters them.
 
-After the two stamp fixes below, consumers and gate agreed on accepted spends (918 = 918)
-and on `spent` (37,500,000 = 37,500,000). Before them, consumers over-counted `spent` by
-6-7M.
+| Event                   | Level                   | Fields                                                                                                                                                                                                       |
+| ----------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `started`               | info                    | `build`, `network`, `provider`, `close_period_s`, `consumers_planned` (when `spawn.total` is set), `main_lovelace`, `main_utxos`, `debug`, `app_store` (when set)                                            |
+| `debug_build`           | warn                    | none (a debug build's throughput means nothing)                                                                                                                                                              |
+| `channels`              | info                    | `total`, `belong`, `opened`, `closed`, `settled`, `unrecognized`                                                                                                                                             |
+| `ref_script_upload`     | info                    | none                                                                                                                                                                                                         |
+| `consumer`              | info                    | `index`, `transition`; `spawned`: `persona`, `dialect`, `deposit`, `adds`, `add_lovelace`, `cutoff`; `ended`: `reason`, `why` (for `killed`/`never_ran`), `ok`, `ko`, `committed`, `spent`, `peak_in_flight` |
+| `stalled`               | warn                    | `index`, `events`, `timeout_s` (the spend loop is killed)                                                                                                                                                    |
+| `round`                 | info                    | `round`, `live`, `spends`, `spends_total`, `steps_submitted`, `steps_dropped`, `elapsed_s` (skipped when nothing happened)                                                                                   |
+| `flush`                 | info, warn unless `ok`  | `round`, `steps`, `opens_queued`, `carried`, `outcome` (`ok` / `failed` / `timeout`), `elapsed_s`, `error`                                                                                                   |
+| `l2_flat`               | warn                    | `round`, `spends_total`, `rounds`                                                                                                                                                                            |
+| `draining`              | info                    | `round`                                                                                                                                                                                                      |
+| `drain_grace_exhausted` | warn                    | `round`                                                                                                                                                                                                      |
+| `tidy`                  | info                    | `staged`, `waiting` (one per pass; `0`/`0` is done)                                                                                                                                                          |
+| `steps`                 | info                    | `kind`, `staged`, `landed` (one per kind, at the end of a run)                                                                                                                                               |
+| `stopped`               | info, error when failed | `reason` (`done` / `interrupted` / `failed`), `rounds`, `consumers`, `spends_total`, `error`                                                                                                                 |
 
-- A rejected request's IOU is committed but not spent: the stamp now hands the charge back on
-  a failure reply, so the next IOU is `committed + 1`.
-- A status-bearing reply resyncs `spent` from the server's IOU (`iou - spendable`), not from
-  the stamp's own `committed`, which runs ahead by any IOU the server rejected.
+### Metrics
 
-By default the stamp assumes one request in flight; a persona with `pipeline` above 1 uses the stamp's windowed mode (see L2 behaviour). A request that got no reply is not refunded.
+Totals include retired consumers; set once per round from the run's monotonic totals, flushes
+as they end. Rates and windows are PromQL, not Rust.
 
-### x402 retry
+- `canary_rounds_total`, `canary_live_consumers` (gauge), `canary_consumers_spawned_total`
+- `canary_spends_total{dialect}`, `canary_rejections_total{kind}`
+- `canary_steps_staged_total{kind}`, `canary_steps_landed_total{kind}`, `canary_steps_dropped_total`
+- `canary_flushes_total{outcome}`, `canary_flush_millis_total`
 
-`AnyStamp::spend` retried every failed first x402 attempt, so each rejection after the
-handshake cost gate two requests and the consumer counted one. It now retries only the very
-first request, which learns the server's terms. A rerun matched gate exactly:
-`insufficient_funds` 61 = 61 and `no_channel` 195 = 195.
+Open work is in [`docs/backlog.md`](../backlog.md#canary).

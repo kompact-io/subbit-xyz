@@ -3,8 +3,6 @@ use subbit_core::{Iou, Signature, cbor, prelude::Vec};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-// Eol ------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "test-utils", derive(proptest_derive::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -50,8 +48,6 @@ impl<'b, C> minicbor::Decode<'b, C> for Eol {
         Ok(result)
     }
 }
-
-// Cont ------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "test-utils", derive(proptest_derive::Arbitrary))]
@@ -133,8 +129,6 @@ where
     }
 }
 
-// Step ------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "test-utils", derive(proptest_derive::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -210,8 +204,6 @@ where
         }
     }
 }
-
-// Redeemer ------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "test-utils", derive(proptest_derive::Arbitrary))]

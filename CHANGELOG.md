@@ -16,7 +16,9 @@ All notable changes to this project will be documented here. Format based on
 
 ### Changed
 
-- Both dialects now answer every spend/refund failure with a flat 402; the typed `Response` body carries the real reason.
+- x402 answers every spend/refund failure with a 402 and a scheme-specific error code; vanilla
+  answers with a status naming the cause (404, 401, 409, 429, ...), its CBOR `Response` body the
+  source of truth.
 - Output yield now selects on payment credential, not just address. This makes
   downstream processes easier.
 - Make constants persist for settled, and make them a sibling of stage in the

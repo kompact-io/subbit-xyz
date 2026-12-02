@@ -29,7 +29,7 @@ impl Arbitrary for SignIou {
     fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
         (any::<[u8; 32]>(), any::<Vec<u8>>(), any::<u64>())
             .prop_map(|(key, tag_bytes, amount)| {
-                let tag = subbit_core::Tag::from(tag_bytes); // swap for your actual constructor
+                let tag = subbit_core::Tag::from(tag_bytes);
                 SignIou { key, tag, amount }
             })
             .boxed()
@@ -178,11 +178,8 @@ proptest! {
         alt_sig_bytes: [u8; SIGNATURE_LENGTH],
     ) {
         let verify = sign_iou.to_verify();
-        // Each alt value is independently generated, so it can land on
-        // the original by chance (most visibly for `Vec<u8>`/`Tag`,
-        // which both shrink toward empty). Reject those: this test is
-        // about corruption actually changing the field, not about the
-        // odds of a random collision.
+        // Alt values are independent, so can collide with the original (most often for
+        // `Vec<u8>`/`Tag`, which shrink toward empty); reject those.
         match field {
             Field::Key => prop_assume!(
                 subbit_core::VerifyingKey::from(ed25519::keypair(&alt_seed).1) != verify.key

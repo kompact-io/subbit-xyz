@@ -1,7 +1,5 @@
-//! Echo client. `init` writes a starter config; `send` posts data to
-//! `{base_url}/echo`. Requests go through `subbit_stamp`'s metering
-//! middleware whenever the config has an `[stamp]` section, and are sent
-//! plain otherwise — same binary, no separate flag to remember.
+//! Echo client. Metered through `subbit_stamp` when the config has a `[subbit]` section,
+//! plain otherwise.
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};

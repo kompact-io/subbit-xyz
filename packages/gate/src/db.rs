@@ -17,10 +17,6 @@ use crate::{Channel, Keytag, buffer::Buffer, channel};
 
 const TABLE: TableDefinition<'static, Keytag, Channel> = TableDefinition::new("values");
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
 #[derive(thiserror::Error, Debug)]
 pub enum BackendError {
     #[error(transparent)]
@@ -47,10 +43,6 @@ pub enum Error {
     Channel(channel::Error),
 }
 
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
 pub struct Config {
     #[n(0)]
@@ -73,17 +65,14 @@ impl Default for Config {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Encode, Decode)]
 pub struct BufferConfig {
-    /// Cumulative pending amount across every buffered channel that
-    /// forces a flush (same units as `ExposureConfig`'s thresholds).
+    /// Cumulative pending amount, all channels, that forces a flush.
     #[n(0)]
     pub max_pending: u64,
-    /// Max time a write may sit buffered, unflushed.
     #[n(1)]
     pub max_buffer_interval: Duration,
 }
 
-/// Amounts are lovelace-scale (the asset's smallest unit), sized so the interval, not the
-/// amount, is what usually triggers a flush.
+/// Sized so the interval, not the amount, usually triggers a flush.
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
@@ -95,21 +84,16 @@ impl Default for BufferConfig {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Encode, Decode)]
 pub struct ExposureConfig {
-    /// Cumulative exposure above which the next `update_exposed` call
-    /// forces a checkpoint.
     #[n(0)]
     pub max_cumulative_exposure: u64,
-    /// Single-write exposure at or under this is never accumulated.
     #[n(1)]
     pub single_write_threshold: u64,
-    /// Max staleness before a checkpoint is forced. Not self-enforcing,
-    /// see `checkpoint()`.
+    /// Checked only on `update_exposed`; see `Db`.
     #[n(2)]
     pub max_checkpoint_interval: Duration,
 }
 
-/// Lovelace-scale like [`BufferConfig`]'s: the interval, not the amount, is what usually
-/// triggers a checkpoint.
+/// The interval, not the amount, usually triggers a checkpoint.
 impl Default for ExposureConfig {
     fn default() -> Self {
         Self {
@@ -120,14 +104,8 @@ impl Default for ExposureConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Db
-// ---------------------------------------------------------------------------
-
-/// Exposure accumulated since the last checkpoint. Atomics, not a
-/// mutex: this is touched on every exposed write. The reset after a
-/// checkpoint races with concurrent adds exactly as the old mutex did
-/// (it was released during the flush); the bound is a heuristic.
+/// Atomics: touched on every exposed write. The post-checkpoint reset
+/// races with concurrent adds; the bound is a heuristic.
 struct Exposure {
     at_risk: AtomicU64,
     start: Instant,
@@ -156,7 +134,6 @@ impl Exposure {
     }
 }
 
-/// Flush outcomes, for `/metrics`. Off the request path.
 #[derive(Default)]
 pub struct Stats {
     pub flushes_none_ok: Line,
@@ -165,7 +142,6 @@ pub struct Stats {
     pub flushes_immediate_err: Line,
 }
 
-/// One full scan of every channel, committed or buffered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChannelCounts {
     pub active_backed: u64,
@@ -197,26 +173,12 @@ impl ChannelCounts {
     }
 }
 
-/// All writes commit at `Durability::None`. Durability is instead
-/// enforced by periodic `Immediate` checkpoints, triggered by:
-///   1. `update_exposed` pushing cumulative exposure over
-///      `max_cumulative_exposure`, or
-///   2. an external caller invoking `checkpoint()` on a timer.
-///
-/// (2) is load-bearing, not optional: a buffered write only forces a
-/// flush on its own via `BufferConfig`'s own thresholds, which bound
-/// staleness, not durability. Without a periodic external call to
-/// `checkpoint()`, a workload that never crosses `max_cumulative_exposure`
-/// can stay non-durable indefinitely.
-///
-/// Every write funnels through `buffer` instead of `redb` directly:
-/// `upsert`/`upsert_batch`/`update`/`update_exposed` all read their
-/// baseline from the pending buffer (falling back to the last
-/// committed `redb` value), merge in memory, and store the result back
-/// into the buffer. `redb`'s write table is only ever touched by a
-/// flush, draining the buffer in one transaction. This is what lets a
-/// channel with many requests in one flush window cost exactly one
-/// `redb` write for that window, not one per request.
+/// Every write merges into `buffer`; only a flush writes `redb`. Flushes
+/// commit at `Durability::None`; an `Immediate` checkpoint is forced by
+/// `update_exposed` when exposure exceeds `max_cumulative_exposure` or the
+/// last checkpoint is older than `max_checkpoint_interval`, or by an
+/// external `checkpoint()`. Without exposed writes or that external call,
+/// state can stay non-durable indefinitely.
 #[derive(Clone)]
 pub struct Db {
     inner: Arc<Database>,
@@ -281,9 +243,7 @@ impl Db {
         self.buffer.is_draining()
     }
 
-    /// Every channel, committed or buffered, folded into counts. One
-    /// read transaction over the whole table: O(channels). For metrics
-    /// only, never on a request.
+    /// O(channels). Metrics only, never on a request.
     pub fn scan_channels(&self) -> Result<ChannelCounts, Error> {
         let mut channels: BTreeMap<Keytag, Channel> = BTreeMap::new();
         {
@@ -304,8 +264,6 @@ impl Db {
         Ok(counts)
     }
 
-    /// Only call site that touches exposure. Every other write path is
-    /// exposure-blind by construction.
     fn note_exposed_write(&self, amount: u64) -> Result<(), BackendError> {
         let at_risk = if amount > self.config.single_write_threshold {
             self.exposure.at_risk.fetch_add(amount, Ordering::Relaxed) + amount
@@ -319,13 +277,8 @@ impl Db {
         Ok(())
     }
 
-    /// Drain the buffer's current generation into one `redb` write
-    /// transaction at `durability`. Runs even when the buffer is empty:
-    /// an `Immediate` flush with nothing to drain is still how an
-    /// earlier `None` commit becomes durable.
-    ///
-    /// On any `?` the `Drained` drops uncommitted and `Buffer` retries
-    /// its entries on the next flush (see `buffer.rs`).
+    /// Runs even when empty: an `Immediate` flush is how earlier `None`
+    /// commits become durable. On error `Buffer` retries the entries.
     fn flush_with(&self, durability: Durability) -> Result<(), BackendError> {
         let result = self.flush_inner(durability);
         let immediate = matches!(durability, Durability::Immediate);
@@ -356,9 +309,7 @@ impl Db {
         Ok(())
     }
 
-    /// Flush if this request's write pushed the buffer past its
-    /// size or time trigger. Always `Durability::None`: durability is
-    /// `note_exposed_write`/`checkpoint`'s job, not this one's.
+    /// Always `Durability::None`; durability is `note_exposed_write`'s job.
     fn maybe_flush(&self) -> Result<(), BackendError> {
         if self.buffer.should_flush(
             self.buffer_config.max_pending,
@@ -369,23 +320,17 @@ impl Db {
         Ok(())
     }
 
-    /// Flush the buffer at `Immediate` durability. Counters reset only
-    /// on success, so a failed checkpoint leaves state such that the
-    /// next write will retry it.
+    /// Counters reset only on success, so the next write retries.
     fn force_checkpoint(&self) -> Result<(), BackendError> {
         self.flush_with(Durability::Immediate)?;
         self.exposure.reset();
         Ok(())
     }
 
-    /// Call on a periodic timer (interval <= `max_checkpoint_interval`).
-    /// This is the only staleness backstop for writes that never push
-    /// `update_exposed`'s cumulative exposure over its own threshold.
     pub fn checkpoint(&self) -> Result<(), Error> {
         Ok(self.force_checkpoint()?)
     }
 
-    /// Every key with committed or buffered state.
     pub fn keys(&self) -> Result<Vec<Keytag>, Error> {
         let mut keys: BTreeSet<Keytag> = self.keys_inner()?.into_iter().collect();
         keys.extend(self.buffer.keys());
@@ -404,11 +349,7 @@ impl Db {
             .collect()
     }
 
-    /// The last committed `redb` value for `key`, or `default` if it
-    /// was never created. Only ever called from inside a
-    /// `Buffer::merge` closure, i.e. with that key's buffer slot
-    /// locked -- see `Buffer::merge`'s own doc comment for why that
-    /// matters.
+    /// Call only inside a `Buffer::merge` closure (see there).
     fn committed_or(&self, key: &Keytag, default: Option<Channel>) -> Result<Channel, Error> {
         match self.get_inner(key).map_err(Error::from)? {
             Some(channel) => Ok(channel),
@@ -481,10 +422,8 @@ impl Db {
         Ok(result)
     }
 
-    /// The one write path with exposure. `f` returns the new state and
-    /// the amount at risk for this specific change (e.g. an applied
-    /// `Iou`), `Db` doesn't infer it from the value itself. Returns
-    /// both. Requires `key` to exist.
+    /// The one write path with exposure; `f` reports the amount at risk.
+    /// Requires `key` to exist.
     pub fn update_exposed<F>(&self, key: &Keytag, f: F) -> Result<(Channel, u64), Error>
     where
         F: FnOnce(Channel) -> Result<(Channel, u64), channel::Error>,
@@ -563,9 +502,6 @@ mod tests {
         let (_file, db) = open(never_checkpoints(), never_flushes());
         db.upsert(channel_with_iou(0, 1_000), &key(1), Ok).unwrap();
 
-        // Two spends in a row, neither flushed: the second must see the
-        // first's buffered result as its baseline, not the committed
-        // pre-spend state, or it would double-charge (or under-charge).
         db.update_exposed(&key(1), apply_spend(30)).unwrap();
         let (after, exposed) = db.update_exposed(&key(1), apply_spend(20)).unwrap();
         assert_eq!(after.spent(), 50);
@@ -582,9 +518,7 @@ mod tests {
         db.checkpoint().unwrap();
         drop(db); // release the file lock so it can be reopened below
 
-        // A fresh `Db` over the same file sees nothing buffered, so this
-        // only passes if `checkpoint` actually drained the buffer into
-        // the committed table rather than just resetting counters.
+        // A fresh `Db` sees nothing buffered: proves the drain reached redb.
         let config = Config {
             db_path: file.path().to_str().unwrap().to_string(),
             exposure: never_checkpoints(),
@@ -602,10 +536,7 @@ mod tests {
         };
         let (_file, db) = open(never_checkpoints(), tiny_buffer);
         db.upsert(channel_with_iou(0, 1_000), &key(1), Ok).unwrap();
-        // This spend's exposure (20) pushes cumulative pending (also 20,
-        // since `update_exposed` feeds the same amount to both) over
-        // `max_pending` (10), triggering a `maybe_flush` with nothing
-        // left buffered afterward.
+        // Exposure 20 also counts as pending 20 > `max_pending` 10.
         db.update_exposed(&key(1), apply_spend(20)).unwrap();
         assert_eq!(db.buffer.keys(), Vec::<Keytag>::new());
     }
@@ -666,11 +597,8 @@ mod tests {
         assert!(matches!(err, Error::NotFound));
     }
 
-    /// Reproduces the race `l2_throughput`'s bench first caught: many
-    /// threads spending against their own channels while flushes keep
-    /// firing concurrently (small `max_pending` so a flush interleaves
-    /// with nearly every spend) must never drop a spend or return
-    /// `NotFound` for a key a flush is mid-drain on.
+    /// Race first caught by `l2_throughput`: no lost spend and no `NotFound`
+    /// for a key mid-drain.
     #[test]
     fn concurrent_spends_across_many_channels_survive_concurrent_flushes() {
         let tiny_buffer = BufferConfig {

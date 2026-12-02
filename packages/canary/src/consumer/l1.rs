@@ -1,35 +1,24 @@
-//! `L1`: one consumer's on-chain `Add`/`Close` decisions. `want` is a pure function of what
-//! the chain shows for its channel and what its own L2 loop has spent: no clock, no memory
-//! of what it asked before. Anything wall-clock-gated (an `Elapse` not yet legal) is
-//! resolved by the orchestrator before the `Can` gets here.
+//! One consumer's on-chain `Add`/`Close` decisions. `want` is a pure function of what the
+//! chain shows and what its L2 loop has spent: no clock, no memory.
 //!
-//! `Add`s are need-driven: the budget (`add_amounts`, sampled at persona time) is drawn down
-//! one `Add` at a time, only when the channel's effective balance -- what has been paid in
-//! (`amount + subbed`) less what L2 has spent -- falls to `add_below`. How much of the budget
-//! is used is read off the chain too: `funded - deposit`. Once it is all used and the balance
-//! is low again, the consumer heads for `Close`.
-//!
-//! A consumer is only asked while it has nothing in the chain queue. So being asked with no
-//! sign of its last step means that step disappeared (dropped as stale, or rolled back), and
-//! asking again is right.
+//! `Add`s are need-driven: the budget (`add_amounts`) is drawn one `Add` at a time, only when
+//! the effective balance (`amount + subbed` less L2's spend) falls to `add_below`. Budget used
+//! is read off the chain as `funded - deposit`; once used up and low again, it heads for
+//! `Close`.
 
 use subbit_tx::step::{Can, Want};
 
-/// What the chain shows for the consumer's channel this round.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Seen<'a> {
     pub can: &'a [Can],
-    /// Everything ever paid into the channel: its on-chain `amount` plus what has been
-    /// subbed out of it. Only an `Add` raises it.
     pub funded: u64,
 }
 
-/// What the consumer's own L2 loop reports.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Spend {
     /// Exactly what has been served so far.
     pub spent: u64,
-    /// The loop has ended for good (cutoff, failures, ...): nothing more will be spent.
+    /// Nothing more will be spent.
     pub stopped: bool,
 }
 

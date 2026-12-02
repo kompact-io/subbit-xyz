@@ -1,5 +1,3 @@
-//! `application/cbor` scheme.
-
 use super::common;
 use crate::{Backend, Error, Result};
 use subbit_index_dto_http::{SEARCH_CHANNELS_PATH, SearchChannelsRequest, SearchChannelsResponse};

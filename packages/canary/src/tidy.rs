@@ -1,7 +1,6 @@
-//! `tidy`: take every channel of a set of consumers with one provider to its end, whatever
-//! state a previous run left it in, with consumer steps only. Close it; once closed, wait
-//! for the provider's claim service to settle it, or for its close period (plus the elapse
-//! margin) to pass; then end or elapse it. There are no consumers and no rounds.
+//! `tidy`: take every channel of some consumers with one provider to its end with consumer
+//! steps only: close, then end once the claim service settles it, or elapse once the close
+//! period plus margin passes. No consumers, no rounds.
 
 use std::time::Instant as StdInstant;
 
@@ -24,9 +23,8 @@ fn step(stage: &Stage, now: Instant, elapse_margin: Duration) -> Option<Want> {
     }
 }
 
-/// Refreshes, stages one step for each channel of `identities` with `provider` that can
-/// take one, flushes, and repeats until none is left; waits a round when nothing can be
-/// staged yet. Errors past `limits.max_loop_time`.
+/// Repeats until no channel is left, waiting a round when nothing can be staged yet. Errors
+/// past `limits.max_loop_time`.
 pub(crate) async fn tidy(
     chain: &mut Chain,
     identities: &[&Identity],

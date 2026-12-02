@@ -1,12 +1,5 @@
-//! `Config::build` resolves config into a live `Stamp`, its catalog
-//! already loaded (`Stamp::set_catalog`) -- shared by `Local` below
-//! and by other native callers (e.g. `examples/echo/client`) that
-//! wire it into a reqwest middleware instead.
-//!
-//! `Local` itself is now a thin wrapper: catalog lookup and miss
-//! handling both live on `Stamp` (see `catalog`), so this module's
-//! own job is just native cache-file I/O plus the vanilla wire
-//! framing (`dialect::vanilla`).
+//! Native config and cache-file I/O. `Config::build` also serves native callers that
+//! wire the `Stamp` into a reqwest middleware.
 
 use std::path::{Path, PathBuf};
 
@@ -27,8 +20,6 @@ pub enum Error {
     EncodeCache(#[from] minicbor::encode::Error<std::convert::Infallible>),
     #[error("bad catalog")]
     Catalog(#[from] CatalogError),
-    /// The configured `policy` rejected a path matching nothing in
-    /// the catalog -- see `catalog::MissPolicy`/`Stamp::resolve_charge`.
     #[error("no cost known for {0}, and the miss policy rejected it")]
     Rejected(String),
     #[error(transparent)]
@@ -73,19 +64,12 @@ impl Default for Config {
 }
 
 impl Config {
-    /// A single `Stamp`, already carrying this config's own catalog
-    /// (see `Stamp::set_catalog`) -- the one place that used to hand
-    /// back a separate `(Stamp, Catalog)` pair for a caller to wire
-    /// up itself.
-    ///
-    /// Requests the persisted cache lists as outstanding are settled as unknown: they
-    /// belong to a process that is gone (see `Stamp::from_parts`).
+    /// Persisted outstanding requests are settled as unknown (see `Stamp::from_parts`).
     pub fn build(&self) -> Result<Stamp, Error> {
         self.build_with(Stamp::from_parts)
     }
 
-    /// As `build`, but keeps outstanding requests, for a driver that sends and receives
-    /// in separate processes (see `Stamp::resume`).
+    /// As `build`, but keeps outstanding requests (see `Stamp::resume`).
     pub fn build_resuming(&self) -> Result<Stamp, Error> {
         self.build_with(Stamp::resume)
     }
@@ -117,11 +101,8 @@ pub struct Status {
     pub auth: PopMacTtl,
 }
 
-/// No-network driver: builds/applies envelopes directly, auto-persisting
-/// the stamp's cache after each, see `auto_write`. A thin wrapper over
-/// `Stamp` itself now that catalog/miss handling both live there --
-/// this type's only remaining job is native cache-file I/O and the
-/// vanilla wire framing.
+/// No-network driver over the vanilla wire; persists the cache after each call when
+/// `auto_write`.
 pub struct Local {
     cache_path: PathBuf,
     stamp: Stamp,
@@ -138,12 +119,8 @@ impl Local {
         })
     }
 
-    /// Builds a request envelope for `path`, resolving its cost
-    /// against the stamp's own catalog and falling back to `policy`
-    /// on a miss (see `Stamp::resolve_charge`). `Charge::Unpriced`
-    /// has no vanilla-wire equivalent to send unmetered through this
-    /// driver (there's no transport here to send a bare request
-    /// over), so it's treated the same as `Reject`.
+    /// `Charge::Unpriced` is treated as `Reject`: there is no transport here to send a
+    /// bare request over.
     pub fn request(&mut self, path: &str, policy: &dyn MissPolicy) -> Result<String, Error> {
         let cost = match self.stamp.resolve_charge(path, policy)? {
             Charge::Priced(cost) => cost,
@@ -178,7 +155,7 @@ impl Local {
         }
     }
 
-    /// Persist the cache now, regardless of `auto_write`.
+    /// Regardless of `auto_write`.
     pub fn write_cache(&self) -> Result<(), Error> {
         write_cache(&self.cache_path, self.stamp.cache())
     }

@@ -34,7 +34,7 @@ impl Variables {
         Ok(Self::new(self.amount + amount, self.stage.clone()))
     }
 
-    /// Returns the new state plus the actual gain applied.
+    /// Also returns the gain actually applied.
     pub fn sub(&self, iou_amount: u64) -> Result<(Self, u64), Error> {
         let Stage::Opened { subbed } = &self.stage else {
             return Err(Error::pair(self.stage.label(), "Sub"));

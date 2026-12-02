@@ -1,12 +1,15 @@
 ---
 title: "Lifecycle"
-status: proposed
+status: accepted
 authors: "@waalge"
 date: 2025-02-07
 tags:
   - base
   - lifecycle
 ---
+
+Amended 2026-12: expire renamed elapse; close period is a datum constant; redeemer
+is `Defer | Main(Steps) | Mutual` with continuing and terminal steps split.
 
 ## Context
 
@@ -84,10 +87,47 @@ flowchart LR
     opened -->|close| closed
     closed -->|settle| settled
     settled -->|end| n1
-    closed -->|expire| n1
+    closed -->|elapse| n1
 ```
 
 Nodes are stages; arrows are steps.
+
+```aiken
+type Stage {
+  Opened { subbed: Amount }
+  Closed { subbed: Amount, elapse_at: Timestamp }
+  Settled
+}
+
+type Redeemer {
+  Defer
+  Main(List<Step>)
+  Mutual
+}
+
+type Step {
+  StepCont(Cont)
+  StepEol(Eol)
+}
+
+type Cont {
+  Add
+  Sub { n: Amount, sig: Signature }
+  Close
+  Settle { n: Amount, sig: Signature }
+}
+
+type Eol {
+  End
+  Elapse
+}
+```
+
+Each step has its own constructor. Continuing steps (`Cont`) and terminal steps
+(`Eol`) are split, so the step alone says whether a continuing output is
+expected. Open spends nothing at the script and has no constructor. `Defer` and
+`Main` are covered in [batching](./batching.md); `Mutual` in
+[mutual txs](./mutual-txs.md).
 
 ### Rationale
 
@@ -108,7 +148,7 @@ performed. An add locks more funds in the subbit as further guarantee of their
 off-chain transacting.
 
 While the subbit is opened, the provider may do a **sub** step. This does not
-change the stage of the subbit. There is no limit to how many add steps can be
+change the stage of the subbit. There is no limit to how many sub steps can be
 performed. A sub removes funds in the subbit, the amount must be attested for by
 the presentation of a valid iou.
 
@@ -116,41 +156,31 @@ Once a consumer no longer wishes to continue the engagement they do a **close**
 step. The subbit is now **closed**. This marks the beginning of the close
 period.
 
-On a close of a subbit, the respond period begins. The length of this period is
-a property of the script, and known by partners on an open.
+The length of the close period is `close_period` in the constants (see
+[constants](./constants.md)), known by partners on an open. The close step
+records `elapse_at` in the closed stage; the tx validity range must end no later
+than `elapse_at - close_period`.
 
 The provider may now do a **settle** step. This is essentially their final sub.
+The subbit is now **settled**.
 
 The consumer can now do the **end** step, unstaging the subbit, and reclaiming
 the remaining funds.
 
-Alternatively, if the provider fails to settle before the close period expires,
+Alternatively, if the provider fails to settle before the close period elapses,
 then the provider is assumed to have abandoned their obligations. In such case,
-the consumer can do an **expire** step. An expire step is a terminal step in
-which the consumer receives all remaining funds.
-
-## Discussion, Counter and Comments
-
-.
-
-### Comments
-
-.
+once the tx validity range starts at or after `elapse_at`, the consumer can do
+an **elapse** step. An elapse step is a terminal step in which the consumer
+receives all remaining funds.
 
 ### Considered Alternatives
 
 We could re-use redeemers without too much issue. For example the redeemer in
 the settle step could sensibly reuse sub. Similarly we could have a single
-redeemer for "close", "end", and "expire", and infer the step details from the
+redeemer for "close", "end", and "elapse", and infer the step details from the
 stage of the subbit.
 
 It is mildly more explicit to reserve a different constructor for each of the
-steps as outlined above. It is barely more expensive, or more complex. There are
-are only 7 "steps"" and only 6 are "continuing" ie correspond to spend redeemers
-and naturally to 6 alternate constructors. Thus the cbor tags will run from
-121-126. If we had more than 7, we many be more inclined to reuse the
-constructors, to avoid reaching for the "overflow" cbor tags.
-
-## Consequences
-
-.
+steps as outlined above. It is barely more expensive, or more complex. Nesting
+under `StepCont`/`StepEol` keeps every type within the compact cbor tags
+(121-127).

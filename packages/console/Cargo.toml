@@ -62,7 +62,7 @@ minicbor = { workspace = true, features = ["alloc", "derive"] }
 # Client` a real transport there (`gloo-net`) -- Cargo unions features
 # across a plain and a target-specific declaration of the same crate.
 floe-client = { workspace = true, default-features = false }
-# Wallet tab (plan-embedded-wallet.md): `subbit_wallet::Store` lives
+# Wallet tab: `subbit_wallet::Store` lives
 # inside `Ctx` itself (`src/ctx.rs` -- no separate `Store` type any
 # more); the `Embedded` backend itself is constructed in `ui::wasm`
 # where a live `Backend` already exists, never inside `Ctx` (which

@@ -1,9 +1,7 @@
 //! Pipelining: tickets, resync under reordering, IOU gating, recovery.
 //!
-//! The simulated server below does what gate does for one channel: it holds the newest
-//! IOU, rejects one that is not strictly newer (`OldIou`), and charges a spend only if
-//! the runway covers it. Requests are processed, and their replies delivered, in an
-//! order the test chooses.
+//! `Server` mimics gate for one channel (newest IOU, `OldIou`, runway check); tests
+//! choose the processing and delivery order.
 
 use std::collections::BTreeMap;
 
@@ -113,8 +111,6 @@ fn ious_in_flight(stamp: &Stamp) -> usize {
         .count()
 }
 
-/// Random interleavings of sending, server processing, reply delivery and lost replies
-/// or requests, over several windows.
 fn simulate(seed: u64, window: usize, steps: usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut stamp = stamp(window);
@@ -156,9 +152,8 @@ fn simulate(seed: u64, window: usize, steps: usize) {
                 }
             }
             _ => {
-                // The reply is lost, or the request never arrives: no protocol reply
-                // either way. (A request that arrives after its ticket settled as unknown
-                // is outside the bound, see `Stamp::settle_unknown`.)
+                // Lost reply or lost request. (A request arriving after its ticket settled
+                // as unknown is outside the bound.)
                 if !sent.is_empty() {
                     let s = sent.remove(rng.below(sent.len()));
                     stamp.settle_unknown(s.ticket);
@@ -175,7 +170,6 @@ fn simulate(seed: u64, window: usize, steps: usize) {
         );
     }
     assert_eq!(server.old_ious, 0, "an IOU arrived out of order");
-    // Drain: deliver everything still out, in a random order.
     while !sent.is_empty() {
         let s = sent.remove(rng.below(sent.len()));
         let reply = s
@@ -185,7 +179,7 @@ fn simulate(seed: u64, window: usize, steps: usize) {
         assert!(stamp.spent() >= server.spent);
     }
     assert_eq!(stamp.in_flight(), 0);
-    // And the stamp makes progress: one more round trip on its own resyncs exactly.
+    // One more lone round trip resyncs exactly.
     let (ticket, request) = stamp
         .try_request(1)
         .expect("nothing in flight, nothing to wait for");
@@ -204,7 +198,6 @@ fn the_resync_bound_holds_under_arbitrary_reordering_and_loss() {
     }
 }
 
-/// Four requests settle in every order; the result does not depend on it.
 #[test]
 fn tickets_settle_independently_in_any_order() {
     fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
@@ -247,12 +240,10 @@ fn tickets_settle_independently_in_any_order() {
         assert_eq!(server.spent, 40);
         finals.push(stamp.spent());
     }
-    // Replies carried statuses from different moments: the stamp only ever errs high,
-    // and by no more than the other requests' costs.
+    // Errs high only, by at most the other requests' costs.
     assert!(finals.iter().all(|&s| (40..=40 + 30).contains(&s)));
 }
 
-/// A refusal hands back its own cost and no one else's, in any order.
 #[test]
 fn a_refusal_hands_back_only_its_own_cost() {
     let mut stamp = stamp(3);
@@ -285,7 +276,6 @@ fn at_most_one_iou_is_outstanding_whatever_the_window() {
         let mut server = Server::default();
         let (mut requests, mut ious) = (0, 0);
         for _round in 0..20 {
-            // Fill the window until the stamp says wait; then the server answers all.
             let mut sent = Vec::new();
             while let Ok((ticket, request)) = stamp.try_request(10) {
                 assert!(ious_in_flight(&stamp) <= 1);
@@ -301,8 +291,7 @@ fn at_most_one_iou_is_outstanding_whatever_the_window() {
             }
         }
         assert_eq!(server.old_ious, 0);
-        // Never below the server, and above it by at most what overlapped: a status written
-        // after other requests were served is read as not yet showing them.
+        // Never below the server, above it by at most what overlapped.
         let slack = (window as u64 - 1) * 10;
         assert!((server.spent..=server.spent + slack).contains(&stamp.spent()));
         // One IOU serves several requests: the pipeline is not ById in disguise.
@@ -360,7 +349,6 @@ fn a_full_window_waits() {
 
 #[test]
 fn a_top_up_is_due_when_less_than_a_window_of_runway_is_left() {
-    // Plenty: bare.
     let mut stamp = stamp(4);
     stamp.set_committed(100);
     let (_, r) = stamp.try_request(10).unwrap(); // 100 >= 0 + 4 * 10
@@ -396,7 +384,6 @@ fn a_transport_error_leaves_spent_and_frees_the_iou_gate() {
     assert!(!stamp.iou_in_flight());
     assert_eq!(stamp.spent(), 10, "the server may have charged it");
     assert!(stamp.needs_resync());
-    // Settling again, or a ticket that was never issued, is harmless.
     stamp.settle_unknown(ticket);
     stamp.settle_unknown(Ticket::default_for_test());
     assert_eq!(stamp.spent(), 10);
@@ -478,11 +465,9 @@ fn a_crash_with_requests_outstanding_recovers() {
     stamp.apply_reply_for(Some(t), reply).unwrap();
     assert!(!stamp.needs_resync());
     assert_eq!(stamp.spent(), server.spent);
-    // The ticket counter did not restart.
     assert!(t.id() >= 3);
 }
 
-/// An IOU that was in flight when the process died does not hold the gate shut.
 #[test]
 fn a_crash_with_an_iou_outstanding_releases_the_iou_gate() {
     let mut stamp = stamp(4);
@@ -558,7 +543,6 @@ fn a_reply_that_does_not_decode_settles_the_ticket_as_unknown() {
 
 #[test]
 fn statuses_are_not_mixed_up_between_ids() {
-    // Sanity for the helpers: the simulated server's statuses verify.
     let mut server = Server::default();
     let mut stamp = stamp(1);
     let (t, req) = stamp.try_request(5).unwrap();

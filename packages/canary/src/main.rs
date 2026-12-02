@@ -38,6 +38,16 @@ enum Command {
     Status,
     /// Take every channel of this run's keys to its end.
     Tidy,
+    /// Top `address` up to `utxos` plain utxos of at least `lovelace` each, from canary's
+    /// wallet (e.g. claim's fuel, as `subbit-claim fuel` states it). Needs no gate.
+    Fund {
+        #[arg(long)]
+        address: cardano_sdk::Address<cardano_sdk::address::kind::Shelley>,
+        #[arg(long)]
+        utxos: usize,
+        #[arg(long)]
+        lovelace: u64,
+    },
 }
 
 #[tokio::main]
@@ -71,7 +81,6 @@ async fn main() -> anyhow::Result<()> {
     result.map(drop)
 }
 
-/// Loads the config and runs `cli.command`, serving `metrics` on `telemetry.listen` meanwhile.
 async fn run(cli: Cli, metrics: Arc<Metrics>) -> anyhow::Result<()> {
     let sources = cli
         .sources
@@ -84,7 +93,7 @@ async fn run(cli: Cli, metrics: Arc<Metrics>) -> anyhow::Result<()> {
     }
 }
 
-/// Serves `/metrics` on `listen` until it fails; never returns without one.
+/// Returns only on failure.
 async fn serve_metrics(
     listen: Option<std::net::SocketAddr>,
     metrics: Arc<Metrics>,
@@ -108,7 +117,6 @@ async fn dispatch(
     let signing_key = config.wallet_skey()?;
     let scenario = config.scenario;
 
-    let terms = Terms::fetch(&config.gate_url, config.network).await?;
     let mut chain = chain::Chain::build(
         config.network,
         config.floe_endpoint,
@@ -116,6 +124,16 @@ async fn dispatch(
         scenario.chain_settings(),
     )
     .await?;
+    if let Command::Fund {
+        address,
+        utxos,
+        lovelace,
+    } = command
+    {
+        chain.fund(address, utxos, lovelace).await?;
+        return Ok(());
+    }
+    let terms = Terms::fetch(&config.gate_url, config.network).await?;
     chain.set_index_url(config.index_url);
     if let Some(path) = &scenario.app_store {
         chain.set_store_mirror(chain::StoreMirror {
@@ -150,6 +168,7 @@ async fn dispatch(
     .await?;
     census.report();
     match command {
+        Command::Fund { .. } => unreachable!("handled before the terms are fetched"),
         Command::Status => Ok(()),
         Command::Tidy => {
             let mut identities = Vec::with_capacity(scenario.scan_consumers);

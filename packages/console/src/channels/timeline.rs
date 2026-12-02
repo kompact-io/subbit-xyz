@@ -1,19 +1,12 @@
-//! A channel's history as a process: the steps that moved it from stage to
-//! stage, newest first, each saying only what changed (`+ 12.3222`,
-//! `- 0.003`) and when. Hashes, heights and slots are kept per step for a
-//! view to show on demand; they are not the point.
-//!
-//! The steps are deduced from consecutive txos of a line: the index only
-//! records what each txo *is* (its stage and amounts), so `Add` is "more
-//! funds, same subbed", `Sub` is "more subbed", `Close` is "now Closed", and
-//! so on. A line whose oldest txo we have is not an `Opened` one was first
-//! seen mid-way: what came before is unknown.
+//! A channel's history as steps, newest first, each saying only what changed.
+//! Steps are deduced from consecutive txos of a line (the index records only
+//! what each txo is): `Add` is more funds, `Sub` more subbed, and so on. A line
+//! whose oldest txo isn't `Opened` was first seen mid-way.
 
 use subbit_index_dto_http::{Item, Stagish};
 
 use crate::channels::lineage::{ConstantsLines, LineView, LineageView};
 
-/// What a step was, with the symbol a view shows for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
@@ -25,9 +18,9 @@ pub enum Step {
     Elapse,
     End,
     Terminate,
-    /// The oldest txo we have is not an `Open`: first seen here.
+    /// The oldest txo we have is not an `Open`.
     Seen,
-    /// Something else changed between two txos (e.g. funds and subbed at once).
+    /// Something else changed (e.g. funds and subbed at once).
     Change,
 }
 
@@ -47,68 +40,53 @@ impl Step {
         }
     }
 
-    /// The steps a line is mostly made of, shown prominently and folded when
-    /// they repeat; the rest are milestones.
+    /// The steps a line is mostly made of: shown prominently, folded when they
+    /// repeat. The rest are milestones.
     pub fn is_flow(self) -> bool {
         matches!(self, Step::Add | Step::Sub)
     }
 }
 
-/// How a timeline is rendered: number and time formatting from the display
-/// settings (`config::Display`), and the chain's clock.
 pub struct Render<'a> {
-    /// An amount of the channel's asset, no symbol (`fmt::number`).
+    /// No symbol.
     pub number: &'a dyn Fn(&subbit_core::Asset, u64) -> String,
-    /// A change between two amounts (`fmt::delta`).
     pub delta: &'a dyn Fn(&subbit_core::Asset, u64, u64) -> String,
-    /// A moment (unix ms) per the time style (`fmt::when`).
+    /// Unix ms, per the time style.
     pub when: &'a dyn Fn(u64) -> String,
-    /// A moment (unix ms) as an absolute date and time (`fmt::datetime`).
     pub datetime: &'a dyn Fn(u64) -> String,
-    /// A slot's start, unix ms.
+    /// Unix ms.
     pub slot_ms: &'a dyn Fn(u64) -> u64,
-    /// The explorer page of a transaction (hex), if one is chosen.
     pub tx_url: &'a dyn Fn(&str) -> Option<String>,
-    /// Fold runs of the same flow step into one entry.
     pub group_repeats: bool,
 }
 
-/// One step of a line.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StepView {
     pub step: Step,
     pub symbol: &'static str,
-    /// Set when this step moved the line to another stage (`"Closed"`, ...):
-    /// a view draws a stage boundary here.
+    /// Set when this step entered another stage: a view draws a boundary.
     pub stage: Option<&'static str>,
-    /// `+ 12.3222` / `- 0.003`, when funds moved.
     pub delta: Option<String>,
-    /// Funds and subbed after the step, where the txo says (`Opened`/`Closed`).
+    /// Only where the txo says (`Opened`/`Closed`).
     pub amount: Option<String>,
     pub subbed: Option<String>,
-    /// When, per the time style, and always absolute.
-    /// `None` when the txo's place on chain is unknown (Floe could not
-    /// place it: height and slot 0); a view says "unknown".
+    /// Both styles. `None` when Floe couldn't place the txo (height and slot 0).
     pub time: Option<String>,
     pub time_abs: Option<String>,
-    /// `k/n` confirmations while not yet final; absent once final.
+    /// `k/n` confirmations; absent once final.
     pub pending: Option<String>,
-    /// A `Close` that is the line's latest step: when the consumer may
-    /// `Elapse` (per the time style).
+    /// When the consumer may `Elapse`; only on a `Close` that is the latest step.
     pub elapse: Option<String>,
-    // -- the details, on demand --
     pub txo: String,
-    /// The txo's transaction in the chosen explorer.
     pub tx_url: Option<String>,
     pub height: Option<u64>,
     pub slot: Option<u64>,
     pub block: Option<String>,
-    /// Funds before and after, base units, for folding runs.
+    /// Base units, for folding runs.
     #[serde(skip)]
     funds: Option<(u64, u64)>,
 }
 
-/// A step, or a run of the same flow step folded together.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
@@ -117,31 +95,29 @@ pub enum Entry {
         step: Step,
         symbol: &'static str,
         count: usize,
-        /// The run's net change, first to last.
+        /// Net change, first to last.
         delta: Option<String>,
-        /// When the newest step of the run happened.
+        /// The newest step's.
         time: Option<String>,
-        /// Some step of the run is not final yet: the newest's `k/n`.
+        /// The newest step's `k/n` if any step of the run isn't final yet.
         pending: Option<String>,
-        /// The steps, newest first.
+        /// Newest first.
         steps: Vec<StepView>,
     },
 }
 
-/// One line: a life of the channel from `Open` to its end.
+/// A life of the channel from `Open` to its end.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Timeline {
     /// 1 for the oldest line we have.
     pub number: usize,
-    /// The stage the line is in now.
     pub stage: &'static str,
-    /// The line's `Open` is among what we have (else earlier history is unknown).
+    /// Else earlier history is unknown.
     pub open_seen: bool,
     /// Newest first.
     pub entries: Vec<Entry>,
 }
 
-/// A channel for a details view: who, what, and every line's timeline.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ChannelDetail {
     /// `ChannelRow::id`.
@@ -153,25 +129,23 @@ pub struct ChannelDetail {
     pub provider_key: String,
     pub iou_key: String,
     pub iou_key_raw: String,
-    /// The tag as text, best effort (`tag::display`), and exactly, in hex.
+    /// Best effort (`tag::display`); exact hex alongside.
     pub tag_utf8: String,
     pub tag_hex: String,
-    /// The asset as a person reads it.
     pub asset_text: String,
     /// Exact, every unit (`fmt::duration_exact`).
     pub close_period: String,
-    /// The stake key the channel delegates to, if any.
     pub delegation: Option<String>,
-    /// What can be staged on the current line now (`Can` names).
+    /// `Can` names for the current line.
     pub can: Vec<&'static str>,
     pub mine: bool,
     pub can_sign: bool,
     pub confirmation_depth: u32,
-    /// Newest line first.
+    /// Newest first.
     pub lines: Vec<Timeline>,
 }
 
-/// The stage as a timeline symbol: the symbol of the step that enters it.
+/// The symbol of the step that enters the stage.
 pub(crate) fn stage_symbol(s: &Stagish) -> &'static str {
     match s {
         Stagish::Opened { .. } => Step::Open.symbol(),
@@ -182,8 +156,7 @@ pub(crate) fn stage_symbol(s: &Stagish) -> &'static str {
     }
 }
 
-/// A line that ended from `Closed`: the consumer elapsed (took the funds
-/// back unsettled) rather than ending a settled channel.
+/// Ended from `Closed`: the consumer elapsed rather than ending a settled channel.
 pub(crate) fn elapsed(items: &[Item]) -> bool {
     matches!(
         items,
@@ -201,8 +174,6 @@ pub(crate) fn elapsed(items: &[Item]) -> bool {
     )
 }
 
-/// The stage a line is in (name, symbol), telling an elapsed end from a
-/// settled one.
 pub(crate) fn line_stage(items: &[Item]) -> (&'static str, &'static str) {
     match items.last() {
         None => ("(empty)", ""),
@@ -221,7 +192,6 @@ pub(crate) fn stage_name(s: &Stagish) -> &'static str {
     }
 }
 
-/// Funds and subbed, where the txo says.
 pub(crate) fn amounts(s: &Stagish) -> Option<(u64, u64)> {
     match *s {
         Stagish::Opened { amount, subbed } | Stagish::Closed { amount, subbed, .. } => {
@@ -231,7 +201,6 @@ pub(crate) fn amounts(s: &Stagish) -> Option<(u64, u64)> {
     }
 }
 
-/// The step that made `item`, given the txo before it in the line.
 fn step_of(prev: Option<&Item>, item: &Item) -> Step {
     let Some(prev) = prev else {
         // An open has nothing subbed yet; anything else was first seen later.
@@ -333,8 +302,7 @@ impl LineView {
             prev = Some(item);
         }
         let open_seen = steps.first().is_some_and(|s| s.step == Step::Open);
-        // When the consumer may elapse only matters while the close is the
-        // latest step: once settled or ended, it is moot.
+        // The elapse time only matters while the close is the latest step.
         let latest = steps.len().saturating_sub(1);
         for s in &mut steps[..latest] {
             s.elapse = None;
@@ -349,7 +317,7 @@ impl LineView {
     }
 }
 
-/// Folds runs (2 or more) of the same flow step, newest first, into `Run`s.
+/// Folds runs (2+) of the same flow step into `Run`s.
 fn fold(steps: Vec<StepView>, asset: &subbit_core::Asset, r: &Render) -> Vec<Entry> {
     if !r.group_repeats {
         return steps
@@ -364,8 +332,7 @@ fn fold(steps: Vec<StepView>, asset: &subbit_core::Asset, r: &Render) -> Vec<Ent
         1 => out.push(Entry::Step(Box::new(run.pop().expect("one")))),
         n => {
             let steps = std::mem::take(run);
-            // Newest first: the run's net change is from just before its
-            // oldest step to after its newest.
+            // Newest first: net change from before the oldest step to after the newest.
             let delta = match (steps.last().and_then(|s| s.funds), steps[0].funds) {
                 (Some((from, _)), Some((_, to))) if from != to => Some((r.delta)(asset, from, to)),
                 _ => None,
@@ -400,8 +367,6 @@ fn fold(steps: Vec<StepView>, asset: &subbit_core::Asset, r: &Render) -> Vec<Ent
 }
 
 impl LineageView {
-    /// The channel whose row id is `id`, as timelines (`Render` says how to
-    /// write numbers and times).
     pub fn timeline_detail(&self, id: &str, r: &Render) -> Option<ChannelDetail> {
         let cl = self.channels.iter().find(|c| c.id() == id)?;
         let c = &cl.constants;

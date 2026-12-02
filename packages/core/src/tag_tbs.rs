@@ -56,9 +56,8 @@ impl<'b, C> minicbor::Decode<'b, C> for TagTbs {
     }
 }
 
-#[cfg(feature = "test-utils")]
+#[cfg(all(test, feature = "test-utils"))]
 mod tests {
-    #[allow(unused_imports)]
     use super::*;
     use proptest::prelude::*;
 

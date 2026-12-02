@@ -1,4 +1,4 @@
-//! Dto for subbit-index
+//! HTTP DTOs for subbit-index.
 
 mod point;
 pub use point::{OutputReference, Point};

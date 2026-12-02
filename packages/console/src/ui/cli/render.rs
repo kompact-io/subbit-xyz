@@ -31,12 +31,10 @@ impl Render {
         Self { json, full, color }
     }
 
-    /// A command's result.
     pub fn out(&self, value: &impl Serialize) -> Result<(), Error> {
         self.out_as(value, value)
     }
 
-    /// `full` under `--json`, `human` otherwise.
     pub fn out_as(&self, full: &impl Serialize, human: &impl Serialize) -> Result<(), Error> {
         if self.json {
             println!("{}", serde_json::to_string_pretty(full)?);
@@ -46,15 +44,13 @@ impl Render {
         Ok(())
     }
 
-    /// Always JSON, whatever `--json` says -- for commands whose output *is* a
-    /// document (`export`).
+    /// Always JSON: for commands whose output is a document (`export`).
     pub fn document(&self, value: &impl Serialize) -> Result<(), Error> {
         println!("{}", serde_json::to_string_pretty(value)?);
         Ok(())
     }
 
-    /// A secret shown once (a fresh or revealed key): bare on stdout so it
-    /// pipes cleanly, `{"<what>": ...}` under `--json`.
+    /// Bare on stdout so it pipes cleanly; `{"<what>": ...}` under `--json`.
     pub fn secret(&self, what: &str, value: &str) -> Result<(), Error> {
         if self.json {
             println!("{}", serde_json::json!({ what: value }));
@@ -64,7 +60,7 @@ impl Render {
         Ok(())
     }
 
-    /// Progress / confirmation, on stderr.
+    /// Stderr.
     pub fn note(&self, msg: impl std::fmt::Display) {
         eprintln!("{} {msg}", self.paint("2", "·"));
     }
@@ -80,8 +76,6 @@ impl Render {
             eprintln!("{} {e}", self.paint("31;1", "error:"));
         }
     }
-
-    // --- human view -------------------------------------------------------
 
     fn paint(&self, code: &str, s: &str) -> String {
         if self.color {
@@ -166,7 +160,7 @@ impl Render {
         out
     }
 
-    /// `key  value` lines, nested values indented beneath their key.
+    /// Nested values indented beneath their key.
     fn fields(&self, m: &Map<String, Value>, depth: usize) -> String {
         let pad = "  ".repeat(depth);
         let width = m.keys().map(|k| k.chars().count()).max().unwrap_or(0);

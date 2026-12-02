@@ -4,8 +4,14 @@ The provider services (`lineage-index`, `subbit-gate`, `subbit-claim`), the `can
 load generator and the observation around them (VictoriaMetrics, `canary-stats`) as one
 process-compose stack, defined in `flake.nix` as `canary-stack`. Every binary is
 Nix-built. The stack starts the index, then the gate once the index is ready, then claim
-once the gate is ready, then canary once all three are. VictoriaMetrics and
-`canary-stats` start at once and depend on nothing. Each process logs JSON lines.
+once the gate is ready and `canary-init` has succeeded, then canary once all three
+providers are. VictoriaMetrics and `canary-stats` start at once and depend on nothing.
+Each process logs JSON lines.
+
+`canary-init` keeps claim fuelled: it asks `subbit-claim fuel` for claim's wallet address
+and the fuel it keeps there (4 plain utxos of 4 ADA), and `canary fund` pays whatever is
+missing from canary's wallet, waiting for it to land. Claim cannot build without
+collateral.
 
 Pinning: the providers run on cpus 0-1, canary on 4-11, and VictoriaMetrics and
 `canary-stats` on 2-3 (where builds go during a run), so the observation never competes
@@ -16,8 +22,10 @@ nix run .#canary-stack                 # with the TUI
 nix run .#canary-stack -- -t=false     # headless
 ```
 
-Run it from the repo root: config paths are relative to it. State (the gate's db,
-VictoriaMetrics' data) lives in `.canary-stack/`.
+Run it from the repo root: config paths are relative to it. VictoriaMetrics' data
+lives in `.canary-stack/`. The gate's db is per run (`<run>/gate.redb`, see Archives): canary
+derives its keytags from its seed, so a db kept across runs would count an old channel's
+spent against a new one with the same keytag.
 
 Everything listens on `127.0.0.1`:
 
@@ -85,8 +93,8 @@ for every `Open` and hosts the validator's reference script.
 - **Provider key.** A 32-byte ed25519 seed. It goes in `claim.secrets.toml` as
   `keyring.keys.provider`, and its key hash goes in `gate.toml` as `terms.provider`.
 - **Gate MAC key.** 32 random bytes, hex, as `mac_key` in `gate.secrets.toml`.
-- **Claim wallet.** Another 32-byte seed, as `wallet_key` in `claim.secrets.toml`. Fund
-  its address by hand: claim pays its own fees and collateral from it.
+- **Claim wallet.** Another 32-byte seed, as `wallet_key` in `claim.secrets.toml`. Claim
+  pays its own fees and collateral from it; in the stack, `canary-init` funds it.
 - **Reference script.** Claim spends channels through the validator's reference script
   and looks it up at `ref_script_host` (`claim.toml`). Claim refuses to start until one
   is there; publish it with `subbit-console reference upload`.

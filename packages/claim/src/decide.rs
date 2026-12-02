@@ -1,6 +1,4 @@
-//! The actual claiming decision, kept as a pure function (no I/O) so
-//! it's unit-testable in isolation -- same separation as
-//! `subbit_index::naive::rows_from_channels`.
+//! The claiming decision, a pure function.
 
 use std::collections::BTreeMap;
 
@@ -22,60 +20,34 @@ fn output_ref(input: &Input) -> OutputReference {
 }
 
 pub struct DecisionConfig {
-    /// Drop this tick's `Sub` candidates entirely unless the sum of their
-    /// claimable deltas clears this. Never applies to a `Settle` -- see
-    /// `decide`'s own doc comment.
+    /// Minimum summed `Sub` delta per tick, else no `Sub` at all.
     pub min_total: u64,
-    /// Drop a channel from this tick's `Sub` candidates if its own
-    /// claimable delta doesn't clear this. Never applies to a `Settle`.
+    /// Minimum `Sub` delta per channel.
     pub min_single: u64,
-    /// See this function's own doc comment.
+    /// See [`decide`].
     pub panic_settle: Duration,
 }
 
-/// Decides what to batch into this tick's transaction. `channels` must
-/// already be filtered to this service's own provider identity;
-/// `summaries` is keyed the same way (`Keytag::of`).
+/// `channels` must already be filtered with `keytag::is_ours`.
 ///
-/// `Closed` channels are the one subtle case: settling early risks
-/// colliding with whatever UTxO the index/server's lineage currently
-/// treats as the live backing. A `Closed` input is confirmed safe to
-/// settle now when either the server reports no open-line backing at
-/// all for this keytag (`summary.backing: None` -- nothing else is
-/// contesting it) or this exact input's own txo ref is in
-/// `summary.safe_to_settle` (the server's lineage traced it to a
-/// legitimately closed line). Failing that, this still falls back to
-/// the older, less-informed rule: the server reports `is_active:
-/// false` (nothing can commit further spend), or less than
-/// `panic_settle` remains before the on-chain `elapse_at` -- the
-/// guarantee that a `Closed` channel still gets settled before the
-/// counterparty could instead claim it via `Elapse`, at the cost of a
-/// possibly-uncaptured last-moment spend inside that window.
+/// Settling a `Closed` channel early risks colliding with the UTxO the index treats as
+/// live backing. It is settled once confirmed safe (`backing: None`, or this input is
+/// in `safe_to_settle`), or else once `is_active` is false or less than `panic_settle`
+/// remains before `elapse_at`: settled before the consumer can `Elapse`, at the cost of
+/// possibly missing a last-moment spend.
 ///
-/// Never produces `Want::End`: `End`'s required signer is the
-/// *consumer* (`Will::signer` only treats `Sub`/`Settle` as provider-
-/// signed -- see `packages/tx/src/step.rs`'s `WillCont::is_provider`),
-/// since `End` reclaims whatever deposit remains back to the consumer,
-/// not the provider. A provider-only key can't sign it, so it isn't
-/// this function's job to propose it.
+/// Never `Want::End`: the consumer signs it (see `WillCont::is_provider` in
+/// `packages/tx/src/step.rs`).
 ///
-/// `min_single`/`min_total` gate `Sub` candidates only. An eligible
-/// `Settle` is always proposed once the channel is actually `Closed` and
-/// safe to settle (this function's own doc above) -- a channel's final
-/// claim isn't optional economic upside the way an in-flight `Sub` is,
-/// it's the one chance to recover whatever's left before `Elapse` can
-/// take it instead, so it bypasses both thresholds regardless of size.
+/// The thresholds gate `Sub` only. A `Settle` is the last chance before `Elapse`, so it
+/// bypasses them whatever its size.
 pub fn decide(
     channels: &BTreeMap<Input, Channel>,
     summaries: &BTreeMap<Keytag, ChannelSummary>,
     cfg: &DecisionConfig,
     now: Instant,
 ) -> Vec<(Input, Want)> {
-    // `economic`: `Sub` candidates whose own claimable delta is what
-    // justifies spending a tick's tx on them -- gated by
-    // `min_single`/`min_total` below. `mandatory`: every eligible
-    // `Settle` (see this function's doc comment), unconditionally --
-    // never gated by either threshold, regardless of its own delta.
+    // `economic`: thresholded `Sub`s. `mandatory`: every eligible `Settle`.
     let mut economic: Vec<(Input, Want, u64)> = Vec::new();
     let mut mandatory: Vec<(Input, Want)> = Vec::new();
 
@@ -148,12 +120,8 @@ mod tests {
         Channel::new(constants, Variables::new(10_000_000, stage))
     }
 
-    /// `backing: Some(..)` (an unrelated placeholder value, not
-    /// `None`) and an empty `safe_to_settle`: this channel is neither
-    /// of the two new "confirmed safe" cases, so tests built on this
-    /// helper exercise only the older `is_active`/`panic_settle`
-    /// fallback -- see `confirmed_safe_from_no_backing_settles_a_closed_channel_immediately`
-    /// and its sibling below for the new rule itself.
+    /// Not confirmed safe (some backing, empty `safe_to_settle`), so only the
+    /// `is_active`/`panic_settle` fallback applies.
     fn summary(is_active: bool, amount: u64) -> ChannelSummary {
         ChannelSummary {
             is_active,
@@ -265,9 +233,7 @@ mod tests {
 
     #[test]
     fn confirmed_safe_from_no_backing_settles_a_closed_channel_immediately() {
-        // Active, plenty of time left -- the old rule alone would
-        // wait (see `closed_active_with_time_left_waits`). No backing
-        // on file for this keytag at all is, by itself, enough.
+        // Would otherwise wait (see `closed_active_with_time_left_waits`).
         let elapse_at = Instant::from_secs(1_000);
         let (channels, mut summaries) = channels_summaries(
             channel(Stage::Closed {
@@ -286,10 +252,7 @@ mod tests {
 
     #[test]
     fn closed_zero_delta_still_settles_to_step_the_stage() {
-        // No outstanding IOU delta since the last Sub (iou amount ==
-        // subbed), well under min_single/min_total -- the settle must
-        // still fire, since its job here is purely the Closed ->
-        // Settled transition, not claiming a gain.
+        // Zero delta: the settle is still needed for the Closed -> Settled step.
         let elapse_at = Instant::from_secs(1_000);
         let (channels, mut summaries) = channels_summaries(
             channel(Stage::Closed {
@@ -313,9 +276,7 @@ mod tests {
 
     #[test]
     fn confirmed_safe_from_safe_to_settle_settles_a_closed_channel_immediately() {
-        // Same setup, but this time there *is* a backing on file
-        // (elsewhere) -- it's specifically this input's own txo ref
-        // showing up in `safe_to_settle` that makes it safe.
+        // Backing exists elsewhere; this input being in `safe_to_settle` suffices.
         let elapse_at = Instant::from_secs(1_000);
         let (channels, mut summaries) = channels_summaries(
             channel(Stage::Closed {
@@ -334,11 +295,6 @@ mod tests {
 
     #[test]
     fn a_settle_ignores_min_total_and_min_single_entirely() {
-        // A large delta that would clear both thresholds on its own, but with
-        // no `Sub` candidate in play to let `economic`'s total ever clear
-        // `min_total` -- under the old "Settle is economic like Sub" rule
-        // this would've been dropped. A channel's final claim must not be
-        // held hostage by a threshold tuned for in-flight `Sub` economics.
         let elapse_at = Instant::from_secs(1_000);
         let (channels, mut summaries) = channels_summaries(
             channel(Stage::Closed {

@@ -1,6 +1,5 @@
-//! Provider-side wrapping of `subbit-cost`'s shared `Catalog`: adds
-//! `actual_cost`, settling a `ByEgress`/`ByClaim` quote against the
-//! real response.
+//! Provider side of `subbit-cost`: `actual_cost` settles a quote against
+//! the real response.
 
 use http::HeaderMap;
 use subbit_gate_dto::COST_HEADER;
@@ -9,14 +8,9 @@ use subbit_l2_dto::Cost;
 pub use subbit_cost::{Catalog, CatalogError as Error, dto::Catalog as CatalogDto};
 pub use subbit_l2_dto::ResourceInfo;
 
-/// What `path` actually cost: `ByEgress` reads the real
-/// `Content-Length` against `path`'s own rule; `ByClaim` reads the
-/// provider's claimed `COST_HEADER` as-is. `None` when
-/// nothing relevant is present, including for `ByRequest` and for a
-/// `path` with no catalog entry at all (a provider's own config
-/// error -- see `Ctx::resource_info`'s doc comment); `Ctx::
-/// refund_amount` treats `None` as nothing served, refunding the
-/// full quote.
+/// `ByEgress` from `Content-Length`, `ByClaim` from `COST_HEADER` as-is.
+/// `None` (also `ByRequest`, or no catalog entry) means nothing served:
+/// `Ctx::refund_amount` refunds the full quote.
 pub fn actual_cost(catalog: &Catalog, path: &str, headers: &HeaderMap) -> Option<u64> {
     match &catalog.resolve(path)?.cost {
         Cost::ByEgress(rule) => {
@@ -86,7 +80,6 @@ mod tests {
             actual_cost(&catalog, "/resource", &content_length(2048)),
             Some(5 + 2 * 2)
         );
-        // a zero-length response still owes the base
         assert_eq!(
             actual_cost(&catalog, "/resource", &content_length(0)),
             Some(5)
@@ -118,7 +111,6 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(COST_HEADER, http::HeaderValue::from_static("7"));
         assert_eq!(actual_cost(&catalog, "/resource", &headers), Some(7));
-        // no claim header at all: nothing to go on.
         assert_eq!(actual_cost(&catalog, "/resource", &HeaderMap::new()), None);
     }
 }

@@ -7,7 +7,7 @@ use crate::Utxos;
 
 pub fn tx(
     protocol_parameters: &ProtocolParameters,
-    // All utxos will be spent
+    // All spent.
     sender_utxos: &Utxos,
     receivers: Vec<(Address<address::kind::Any>, Value<u64>)>,
     // Anything left over is sent to the change address

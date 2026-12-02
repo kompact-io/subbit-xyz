@@ -1,24 +1,8 @@
-//! Reshapes a lineage pulled from the index (`subbit_index_dto_http::Channels`) into
-//! what the Channels tab actually renders. The grouping is
-//! `subbit-index-dto-http`'s own, kept as-is: one entry per `Channels::channels`
-//! item, i.e. one per distinct `(Constants, delegation)` partition --
-//! *not* re-grouped by keytag (`iou_key`+`tag`) first. A keytag
-//! recurring under a different Constants is an anomaly (reuse, or a
-//! mistake), not the common shape to design the primary grouping
-//! around; when it happens, it now just shows up as two separate
-//! `ConstantsLines` entries, each correct on its own, rather than
-//! being folded into one group that has to explain itself.
-//!
-//! Each Constants typically has exactly one `Line` under it -- the
-//! `Vec` is there to *accommodate* the unusual case (parallel lines
-//! from distinct delegation/`stake_hash` partitions), not because
-//! multiple lines are the common shape. Same reasoning one level down:
-//! a `LineView` surfaces at most one `finalized` item and exactly one
-//! `current` item directly (very often the same Txo), rather than
-//! making every caller re-derive "which item actually matters" from a
-//! flat `items` list + a boundary index. `items` (full history) is
-//! still here for the unusual case where there's more than those one
-//! or two items worth showing.
+//! Reshapes the index lineage into what the Channels tab renders. Grouping is
+//! the index's: one entry per `(Constants, delegation)` partition, not per
+//! keytag (a keytag under another Constants is an anomaly and just shows as a
+//! second entry). A `LineView` surfaces `current` and `finalized` directly so
+//! callers needn't re-derive them from `items`.
 
 use std::collections::BTreeMap;
 
@@ -36,23 +20,22 @@ pub struct LineageView {
     pub channels: Vec<ConstantsLines>,
 }
 
-/// A line's state split into the parts a view lays out in columns, each
-/// formatted per `config::Display` (absent when the settings hide it or the
-/// stage has none). The unit is said once, not after every number.
+/// A line's state in columns, per `config::Display` (absent when hidden or the
+/// stage has none). The unit is said once.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct StateCells {
-    /// The stage: its symbol (short) or name (long).
+    /// Symbol (short) or name (long).
     pub stage: String,
     pub funds: Option<String>,
     pub subbed: Option<String>,
-    /// The currency symbol for `funds` and `subbed`.
+    /// For `funds` and `subbed`.
     pub unit: Option<String>,
-    /// While a close is live: when the consumer may elapse.
+    /// While a close is live.
     pub elapse: Option<String>,
 }
 
 impl StateCells {
-    /// The parts on one line, e.g. `Opened 9.7659 · 0.2346 ₳`.
+    /// e.g. `Opened 9.7659 · 0.2346 ₳`.
     pub fn text(&self) -> String {
         let mut out = self.stage.clone();
         let nums: Vec<&str> = [&self.funds, &self.subbed]
@@ -76,76 +59,57 @@ impl StateCells {
     }
 }
 
-/// One line of a channel, as a table cell group: its state now and how
-/// far along it is.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LineRow {
     pub state: String,
-    /// `state` as the display settings say to show it (`LineView::state_text`).
+    /// Per display settings (`LineView::state_text`).
     pub state_text: String,
-    /// The same, in parts (`LineView::cells`).
     pub cells: StateCells,
     pub tone: &'static str,
     pub finality: String,
-    /// Not yet final (`finality` is anything but `"final"`). A UI shows
-    /// only this, and leaves "final" implicit.
+    /// `finality` isn't `"final"`; a UI leaves "final" implicit.
     pub pending: bool,
-    /// What can be staged on this line now (`can` names), empty once done.
+    /// `can` names; empty once done.
     pub actions: Vec<&'static str>,
-    /// Number of txos in the line's history.
     pub items: usize,
-    /// Height of the line's tip (its most recent txo); 0 for an empty line.
+    /// 0 for an empty line.
     pub tip_height: u64,
 }
 
-/// One *channel* for a table -- the same rows in the CLI and the web app.
-/// A channel is one `ConstantsLines` (a distinct `Constants`): the same
-/// keys, tag, provider and close period, however many times it has been
-/// opened, closed and settled since. Each of those is a *line*; `lines`
-/// has them all, newest first, and the channel's own `state`/`actions`/
-/// `finality` are those of the line that matters now -- the live one if
-/// there is one (actions apply to it: a keytag acts on its live txo), else
-/// the most recent. Keys/providers are labels where known, else raw (a UI
-/// shortens hashes itself, `fmt::short`).
+/// One channel (one `Constants`) for a table, same rows in CLI and web. Each
+/// open..end is a line; the row's state/actions are the headline line's: the
+/// live one if any (a keytag acts on its live txo), else the most recent.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ChannelRow {
-    /// Identifies this channel among the rows (a keytag alone is not
-    /// unique: the same keytag can recur under a different consumer or
-    /// provider -- see the module doc).
+    /// A keytag alone isn't unique: it can recur under another Constants.
     pub id: String,
     pub keytag: String,
-    /// Label where known, else the key; `*_key` always the key (what a
-    /// click on the label copies).
+    /// Label where known, else the key; `*_key` always the key (what a click
+    /// copies).
     pub consumer: String,
     pub consumer_key: String,
     pub provider: String,
     pub provider_key: String,
     pub tag: String,
     pub asset: subbit_core::Asset,
-    /// `tag` as the user chose to see it (text, best effort, or hex).
     pub tag_text: String,
-    /// Shown as text (else hex): the channel's own choice or the default.
+    /// The channel's own choice or the default.
     pub is_tag_unicode: bool,
-    /// The channel overrides the global default (`config::Display::tags_as_text`).
+    /// Overrides `config::Display::tags_as_text`.
     pub tag_overridden: bool,
-    /// The headline line's state, tone, finality and actions.
     pub state: String,
-    /// `state` as the display settings say to show it.
     pub state_text: String,
-    /// The same, in parts.
     pub cells: StateCells,
     pub tone: &'static str,
     pub finality: String,
-    /// The headline line is not yet final (see `LineRow::pending`).
+    /// See `LineRow::pending`.
     pub pending: bool,
     pub actions: Vec<&'static str>,
-    /// Every line, newest first; the first is the headline line.
+    /// Newest first; the first is the headline line.
     pub lines: Vec<LineRow>,
     pub mine: bool,
-    /// Whether any participant (consumer, iou key or provider) matches
-    /// something this console knows by label.
     pub known: bool,
-    /// Whether staging is possible here (`Brief::can_sign`).
+    /// `Brief::can_sign`.
     pub can_sign: bool,
 }
 
@@ -164,17 +128,15 @@ impl LineView {
         }
     }
 
-    /// Height of the line's tip (its most recent txo); 0 for an empty line.
+    /// 0 for an empty line.
     fn tip_height(&self) -> u64 {
         self.current.as_ref().map_or(0, |i| i.created_at.height)
     }
 }
 
 impl ConstantsLines {
-    /// Lines newest first (by tip height; a stable sort, so equal heights
-    /// keep `subbit-index-dto-http`'s order), with the headline line first: the live
-    /// one if any (newest live, in the anomalous case of several), else
-    /// simply the newest.
+    /// Newest tip first (stable: ties keep the index's order), with the headline
+    /// line first: the newest live one if any, else the newest.
     pub(crate) fn ordered_lines(&self) -> Vec<&LineView> {
         let mut lines: Vec<&LineView> = self.lines.iter().collect();
         lines.sort_by_key(|l| std::cmp::Reverse(l.tip_height()));
@@ -191,7 +153,6 @@ impl ConstantsLines {
             .collect()
     }
 
-    /// The row identity (`ChannelRow::id`).
     pub(crate) fn id(&self) -> String {
         let c = &self.constants;
         format!(
@@ -264,9 +225,7 @@ impl ConstantsLines {
 }
 
 impl LineageView {
-    /// One row per channel -- never one per line -- ordered for reading:
-    /// channels with something to act on first, then by how recently
-    /// anything happened.
+    /// One row per channel, never per line: actionable first, then most recent.
     pub fn rows(&self) -> Vec<ChannelRow> {
         let mut rows: Vec<ChannelRow> = self.channels.iter().map(ConstantsLines::row).collect();
         rows.sort_by(|a, b| {
@@ -282,45 +241,38 @@ impl LineageView {
     }
 }
 
-/// Which rows a table wants (`LineageView::page`). Every field defaults, so
-/// `{}` is "the first page of known channels".
+/// For `LineageView::page`. Every field defaults: `{}` is the first page of
+/// known channels.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct RowsQuery {
-    /// Include channels where nobody is known (else counted in `hidden`).
+    /// Else counted in `hidden`.
     pub show_unknown: bool,
-    /// Only rows in this state (`RowsPage::tally`'s names); empty for all.
+    /// `RowsPage::tally`'s names; empty for all.
     pub state: String,
     pub mine_only: bool,
-    /// `"pending"` or `"final"` for only those rows; empty for all.
+    /// `"pending"` or `"final"`; empty for all.
     pub finality: String,
-    /// Row order; see `RowSort`.
     pub sort: RowSort,
-    /// Reverse `sort`'s natural order.
     pub reverse: bool,
-    /// How many rows to return (0: all).
+    /// 0: all.
     pub limit: usize,
 }
 
-/// How a table orders its rows. Each has a natural direction, which
-/// `RowsQuery::reverse` flips; ties keep the `Activity` order.
+/// Each has a natural direction, which `RowsQuery::reverse` flips; ties keep
+/// the `Activity` order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowSort {
     /// Something to act on first, then most recent (`LineageView::rows`).
     #[default]
     Activity,
-    /// Most recent tip first.
     Recent,
-    /// By state name (A-Z), pending before final within a state.
+    /// Pending before final within a state.
     State,
-    /// Not-yet-final first, then most recent.
     Finality,
-    /// Consumer label or key, A-Z.
     Consumer,
-    /// Provider label or key, A-Z.
     Provider,
-    /// Tag as shown, A-Z.
     Tag,
 }
 
@@ -341,17 +293,15 @@ impl RowSort {
     }
 }
 
-/// One page of the table, with the counts its filters show.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RowsPage {
     pub tip_height: u64,
-    /// Rows the `show_unknown` filter lets through.
     pub shown: usize,
-    /// Rows hidden for having no known participant (when not shown).
+    /// No known participant (when not shown).
     pub hidden: usize,
-    /// Rows per state name, among `shown`, first-seen order.
+    /// Per state name, among `shown`, first-seen order.
     pub tally: Vec<(String, usize)>,
-    /// Rows not yet final, among `shown`.
+    /// Among `shown`.
     pub pending: usize,
     /// Rows matching every filter; `rows` is the first `limit` of them.
     pub matching: usize,
@@ -366,8 +316,7 @@ fn state_name(state: &str) -> &str {
 }
 
 impl LineageView {
-    /// `rows`, filtered and cut to a page: only the page is serialized,
-    /// however many channels the view holds.
+    /// Only the page is serialized, however many channels the view holds.
     pub fn page(&self, q: &RowsQuery) -> RowsPage {
         let mut all = self.rows();
         if q.sort != RowSort::Activity || q.reverse {
@@ -420,57 +369,39 @@ impl LineageView {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ConstantsLines {
     pub constants: Constants,
-    /// The stake key the channel delegates to, if any.
     pub delegation: Option<subbit_core::Hash28>,
     /// `iou_key`+`tag`: stable across refreshes, what `Want`s stage against.
     pub keytag: String,
-    /// The tag as the user chose to see it (text or hex); see `ChannelMeta`.
+    /// See `ChannelMeta`.
     pub tag_text: String,
     pub is_tag_unicode: bool,
     /// See `ChannelRow::tag_overridden`.
     pub tag_overridden: bool,
-    /// Confirmations before a txo of this channel counts as final.
     pub confirmation_depth: u32,
-    /// Keys/provider resolved to labels where known -- the "at a
-    /// glance" widget this entry renders as.
     pub brief: Brief,
-    /// Typically exactly one. See module doc.
+    /// One per open..end; typically one.
     pub lines: Vec<LineView>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LineView {
-    /// The line's tip -- its most recent item. `None` only for a
-    /// literally empty `Line` (see `Line`'s own doc); every line
-    /// the index actually serves has at
-    /// least one item.
+    /// The tip; `None` only for an empty `Line` (the index never serves one).
     pub current: Option<Item>,
-    /// The most recent item confirmed final per `is_final`, if any --
-    /// very often `current` itself (same Txo: nothing's happened to
-    /// the line since it became final), and never anything later than
-    /// it (finality is monotonic along a line, so there's exactly one
-    /// frontier to report, not one flag per item).
+    /// The most recent item final per `is_final`; often `current`. Finality is
+    /// monotonic along a line, so this is the single frontier.
     pub finalized: Option<Item>,
-    /// Full history, oldest-first (including `current`/`finalized`
-    /// themselves) -- only consulted to render the unusual case where
-    /// a line has more than those one or two items of interest.
+    /// Full history, oldest first, including `current`/`finalized`.
     pub items: Vec<Item>,
-    /// `current`'s own live actions -- `channels::status::consumer_can`'s
-    /// exact same decision (the consumer-relevant subset of
-    /// `Channel::can()`), looked up against `live` by `current`'s own
-    /// txo. `None` whenever `current` isn't live any more (spent, or no
-    /// items at all) -- a frontend renders this directly rather than
-    /// re-deriving "is this still actionable" from `current.stage`
-    /// itself (which, `Stagish` being history-only, can't say).
+    /// `current`'s live actions (`status::consumer_can`); `None` once it isn't
+    /// live. `Stagish` is history-only, so it can't say this itself.
     pub can: Option<Vec<Can>>,
     /// One-line state of `current`, e.g. "Opened -- 5 ₳ funded, 0 ₳ subbed".
     pub label: String,
-    /// The state as the display settings say to show it (`Ctx::lineage`
-    /// fills it in; `label` until then).
+    /// Filled in by `Ctx::lineage` (`label` until then).
     pub state_text: String,
-    /// The same, in parts (`Ctx::lineage` fills it in).
+    /// Filled in by `Ctx::lineage`.
     pub cells: StateCells,
-    /// Names of `can`, e.g. `["Add", "Close"]` -- empty once done.
+    /// Names of `can`; empty once done.
     pub actions: Vec<&'static str>,
     /// `"pending"` while awaiting an action, `"terminal"` once done.
     pub tone: &'static str,
@@ -481,15 +412,7 @@ fn input_of(txo_ref: OutputReference) -> Input {
     Input::new(Hash::<32>::from(txo_ref.tx_hash.to_bytes()), txo_ref.index)
 }
 
-/// `confirmation_depth_of` resolves each distinct `Constants`'
-/// confirmation depth (typically a provider-`Terms` lookup, e.g.
-/// `Ctx::channels_lineage`'s own caller falling back to a UI-chosen
-/// default when no provider match exists); `brief_of` resolves the
-/// same Constants' keys/provider into labels (`crate::channels::brief`
-/// -- needs `Consumers`/`IouKeys`/`Keyring`/`Providers`). Both are
-/// caller-supplied functions rather than this module reaching into
-/// those stores itself, so this stays pure and independently
-/// testable.
+/// Depth and labels come from caller-supplied functions so this stays pure.
 pub fn group<'a>(
     tip_height: u64,
     channels: impl IntoIterator<Item = &'a Channel>,
@@ -542,17 +465,14 @@ fn annotate(
     amount_text: &impl Fn(u64) -> String,
 ) -> LineView {
     let items = line.0.clone();
-    // Exploits the monotonic structure directly: a binary search for
-    // the first non-final item, rather than an independent `is_final`
-    // check per item from the caller's side.
+    // Finality is monotonic along a line: binary search for the first non-final item.
     let split = items.partition_point(|item| {
         crate::channels::is_final(tip_height, item.created_at.height, confirmation_depth)
     });
     let finalized = (split > 0).then(|| items[split - 1].clone());
     let current = items.last().cloned();
-    // An Ended/Terminated marker repeats the txo it ends, which is spent:
-    // never actionable, even if a live set fetched a moment earlier still
-    // lists that txo.
+    // An Ended/Terminated marker repeats the spent txo it ends: never
+    // actionable, even if a slightly stale live set lists it.
     let can = current
         .as_ref()
         .filter(|item| !matches!(item.stage, Stagish::Ended | Stagish::Terminated))
@@ -596,8 +516,7 @@ fn can_name(c: &Can) -> &'static str {
     }
 }
 
-/// `Stagish` is history-only: whether the tip is still awaiting an action
-/// or already spent is exactly `can` being `Some`/`None`.
+/// `Stagish` is history-only: "awaiting an action vs spent" is `can`'s `Some`/`None`.
 fn describe(
     current: Option<&Item>,
     can: Option<&[Can]>,
@@ -620,7 +539,6 @@ fn describe(
             ),
             "pending",
         ),
-        // What can be done next is the row's actions, not part of the label.
         Stagish::Settled => ("Settled".into(), tone),
         Stagish::Closed { .. } => ("Closed".into(), tone),
     }
@@ -717,8 +635,8 @@ mod tests {
 
     #[test]
     fn an_end_marker_is_never_actionable_even_if_listed_live() {
-        // Closed, then ended: the marker repeats the closed txo. A live set
-        // fetched a moment earlier may still list that txo.
+        // Closed, then ended: the marker repeats the (spent) closed txo, which a
+        // slightly stale live set may still list.
         let mut closed = item(50);
         closed.stage = Stagish::Closed {
             amount: 5,
@@ -869,7 +787,6 @@ mod tests {
         assert_eq!(view.current, Some(item(20)));
     }
 
-    /// A line whose tip is at `height`, with the given last stage.
     fn line_at(height: u64, stage: Stagish, ref_byte: u8) -> Line {
         let mut it = item(height);
         it.stage = stage;
@@ -879,8 +796,8 @@ mod tests {
 
     #[test]
     fn rows_are_per_channel_with_all_lines_and_the_live_one_as_headline() {
-        // One channel (one Constants) reopened over time: two old settled
-        // lines, a newer closed one, and a live (newest-but-one) opened line.
+        // One Constants reopened over time: two old settled lines, a newer
+        // closed one, and a live (newest-but-one) opened line.
         let c = constants(b"a", 1);
         let live_ref = input_of(line_at(70, Stagish::Settled, 3).0[0].txo_ref);
         let mut live = BTreeMap::new();
@@ -920,7 +837,6 @@ mod tests {
                         ),
                     ],
                 },
-                // A different, quiet channel: settled long ago.
                 Channel {
                     constants_ext: subbit_index_dto_http::ConstantsExt {
                         constants: constants(b"b", 1),
@@ -944,7 +860,6 @@ mod tests {
         let rows = view.rows();
         assert_eq!(rows.len(), 2, "one row per channel, not per line");
 
-        // The channel with something to act on sorts first.
         let first = &rows[0];
         assert!(
             first.state.starts_with("Opened"),
@@ -959,7 +874,6 @@ mod tests {
             "live line first, then newest-first"
         );
 
-        // The quiet one has no actions and sorts after.
         assert_eq!(rows[1].lines.len(), 1);
         assert!(rows[1].actions.is_empty());
         assert_ne!(rows[0].id, rows[1].id);

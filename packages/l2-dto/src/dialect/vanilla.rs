@@ -1,5 +1,4 @@
-//! Subbit's native dialect: every submodule here is a straight
-//! re-export of a crate-root type, nothing wrapped.
+//! Subbit's native dialect: crate-root types re-exported unwrapped, plus HTTP statuses.
 
 mod terms;
 pub use terms::Terms;

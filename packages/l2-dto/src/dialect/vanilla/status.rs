@@ -1,36 +1,25 @@
-//! Vanilla's HTTP status for a failed reply: one code per [`Error`], so a
-//! client, a reverse proxy or a log reader can tell what went wrong without
-//! decoding the CBOR body (which still carries the full typed envelope, and
-//! stays the source of truth). x402 deliberately has no such mapping: it
-//! answers every payment failure with a 402, see `dialect::x402`.
+//! Vanilla's HTTP status per [`Error`], so proxies and logs can tell failures apart
+//! without decoding the CBOR body, which stays the source of truth. x402 deliberately
+//! answers every payment failure with 402.
 
 use crate::Error;
 
-/// The HTTP status code vanilla sends for a failed reply carrying `err`.
 pub fn http_status(err: Error) -> u16 {
     match err {
-        // Gate-side failure we can't classify further.
         Error::Other => 500,
-        // No such channel (yet, or any more).
         Error::NoChannel => 404,
-        // Channel closed: refused, and it won't come back.
         Error::Inactive => 403,
-        // Missing/expired/bad liveness proof.
         Error::OldAuth | Error::InvalidAuth => 401,
-        // Payment is needed and not (yet) sufficient: the one genuine 402s.
         Error::NoIou | Error::InsufficientFunds => 402,
-        // Amount no longer newer than what's committed: state conflict.
         Error::OldIou => 409,
-        // Bad signature.
         Error::InvalidIou => 400,
         Error::RateLimited => 429,
         Error::MutualNotSupported => 501,
     }
 }
 
-/// Best-effort inverse for a reply whose body didn't decode (a proxy's own
-/// error page, say). Only statuses that name a cause unambiguously on their
-/// own are recovered; the rest are `None`.
+/// Best-effort inverse for an undecodable body (say a proxy's error page): only
+/// unambiguous statuses map.
 pub fn error_from_status(status: u16) -> Option<Error> {
     match status {
         429 => Some(Error::RateLimited),

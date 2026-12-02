@@ -58,8 +58,7 @@ impl Command {
         Ok(())
     }
 
-    /// The public listener always; the private metrics listener only
-    /// when `config.metrics` is set. Either one ending ends the process.
+    /// Either listener ending ends the process.
     async fn serve(mut config: Config) -> anyhow::Result<()> {
         let listen: SocketAddr = config
             .listen
@@ -106,10 +105,7 @@ impl Command {
 fn init_tracing() {
     #[cfg(feature = "console")]
     {
-        // Diagnostic only -- see `results-ii.md`.
-        // Needs `RUSTFLAGS="--cfg tokio_unstable"` to actually emit the
-        // task-level events tokio-console reads; without it this layer
-        // is wired in but silent.
+        // Silent unless built with `RUSTFLAGS="--cfg tokio_unstable"`.
         console_subscriber::init();
         return;
     }
@@ -117,11 +113,8 @@ fn init_tracing() {
     subbit_telemetry::init_tracing("info");
 }
 
-/// Built by hand rather than `#[tokio::main]` so worker-thread count
-/// is overridable at runtime (`TOKIO_WORKER_THREADS`), without a
-/// rebuild -- needed to sweep it while diagnosing a throughput
-/// ceiling (see `benches/worker_threads.rs`). Unset, this matches
-/// `#[tokio::main]`'s own default (one worker per core).
+/// Not `#[tokio::main]`, so `TOKIO_WORKER_THREADS` can override the worker
+/// count without a rebuild (see `benches/worker_threads.rs`).
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if let Some(n) = std::env::var("TOKIO_WORKER_THREADS")
@@ -142,7 +135,6 @@ fn main() -> anyhow::Result<()> {
     build_runtime()?.block_on(cli.command.run(sources))
 }
 
-// Config io
 fn write_config(path: &std::path::Path) -> anyhow::Result<()> {
     let toml = toml::to_string_pretty(&Config::default())
         .map_err(|e| anyhow::anyhow!("serializing default config: {e}"))?;

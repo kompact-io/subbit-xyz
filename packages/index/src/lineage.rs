@@ -1,5 +1,6 @@
-/// TODO :: Rationalize this file
-/// It is a mixture of cardano/ floe/ subbit logic (but not all of it)
+//! Lineage reconstruction: see the index README, "Lineage".
+// TODO: rationalize -- a mixture of cardano/floe/subbit logic (but not all of it).
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use floe_dto_http::query::{ChainPoint, ReadTxRequest, Utxo};
@@ -11,8 +12,6 @@ use subbit_l1_dto::{Constants, Stage};
 
 use subbit_floe::{ChannelSpec, parse_channel};
 
-/// A single TxO's lineage-relevant fields, plus whatever spent it (if
-/// anything).
 #[derive(Debug, Clone)]
 pub(crate) struct Parsed {
     pub(crate) txo_ref: OutputReference,
@@ -33,10 +32,8 @@ pub(crate) fn chain_point_to_point(p: &ChainPoint) -> Point {
     }
 }
 
-/// `None` for a `Utxo` that isn't a well-formed channel -- dropped
-/// here, same as the README's "violating item... dropped from the
-/// line": it never enters any partition, so it can't start or extend
-/// one.
+/// `None` for an ill-formed channel: dropped here, it never enters a
+/// partition, so it can't start or extend a line.
 pub(crate) fn parse(utxo: &Utxo, spec: &ChannelSpec) -> Option<Parsed> {
     let parsed = parse_channel(utxo, spec).ok()?;
     Some(Parsed {
@@ -68,7 +65,6 @@ fn to_stagish(stage: &Stage, amount: u64) -> Stagish {
     }
 }
 
-/// Parsed items keyed by their `(constants, stake_hash)` partition.
 type Partitions = BTreeMap<(Constants, Option<Hash28>), Vec<Parsed>>;
 
 fn partition(utxos: &[Utxo], spec: &ChannelSpec) -> Partitions {
@@ -82,10 +78,9 @@ fn partition(utxos: &[Utxo], spec: &ChannelSpec) -> Partitions {
     by_key
 }
 
-/// Links each TxO to its continuing output via `spent_by`: child
-/// candidates are the other items created by the tx that spent it,
-/// tie-broken by lowest output index (the "ordering" the README's
-/// Process section calls for). Returns `(child, is_child)`.
+/// Links each TxO to its continuing output: the items created by the tx
+/// that spent it, lowest output index winning (tells mimics apart).
+/// Returns `(child, is_child)`.
 fn link(
     by_ref: &BTreeMap<OutputReference, Parsed>,
 ) -> (
@@ -121,10 +116,8 @@ pub(crate) fn index_by_ref(items: Vec<Parsed>) -> BTreeMap<OutputReference, Pars
     items.into_iter().map(|p| (p.txo_ref, p)).collect()
 }
 
-/// The spending tx hashes of every well-formed item that is spent but
-/// has no continuing child in its partition -- exactly the spends that
-/// need an end-marker, and so exactly the ones whose block the caller
-/// must resolve and pass to `reconstruct`.
+/// Spends with no continuing child: those needing an end-marker, whose
+/// block the caller must resolve for `reconstruct`.
 pub fn spends_to_resolve(utxos: &[Utxo], spec: &ChannelSpec) -> BTreeSet<[u8; 32]> {
     partition(utxos, spec)
         .into_values()
@@ -132,8 +125,7 @@ pub fn spends_to_resolve(utxos: &[Utxo], spec: &ChannelSpec) -> BTreeSet<[u8; 32
         .collect()
 }
 
-/// Spending tx hashes of items in one partition that are spent with no
-/// continuing child (shared linking logic with `build_lines`).
+/// [`spends_to_resolve`] for one partition.
 pub(crate) fn marker_spends(by_ref: &BTreeMap<OutputReference, Parsed>) -> BTreeSet<[u8; 32]> {
     let (child, _) = link(by_ref);
     by_ref
@@ -143,25 +135,14 @@ pub(crate) fn marker_spends(by_ref: &BTreeMap<OutputReference, Parsed>) -> BTree
         .collect()
 }
 
-/// Builds every `Line` found among `items`, which must already share
-/// one `(constants, stake_hash)` partition key.
+/// `items` must share one partition key. A spent tip with no continuing
+/// child gets an end-marker at the spending tx's block, with the tip's
+/// `txo_ref`: `Terminated` from `Opened` (likely a mutual spend), `Ended`
+/// from `Closed`/`Settled`.
 ///
-/// Links via `link`; a chain's root is any item that isn't itself a
-/// child.
-///
-/// Every change to a line is an item at a block, so nothing is
-/// discarded. A chain whose tip is unspent is returned as-is. A chain
-/// whose tip is spent with no continuing child gets an end-marker
-/// appended: `Item { created_at: <block of the spending tx>, txo_ref:
-/// <the spent tip>, stage }`, where `stage` is `Terminated` if the tip
-/// was `Opened` (an anomaly, most likely a mutual spend), `Ended` if it
-/// was `Closed`/`Settled` (a legitimate end).
-///
-/// `spends` maps spending tx hash -> block. A missing entry falls
-/// back to `ledger_tip`. That is safe but imprecise: the spend happened
-/// at or before the tip, so an overestimated block can, for a client
-/// that truncates items after a rollback point, only cause the marker
-/// to be dropped (and re-sent), never an orphaned marker kept.
+/// `spends` maps spending tx hash -> block; a missing entry falls back to
+/// `ledger_tip`. Safe: an overestimated block can only make a rolling-back
+/// client drop (and be re-sent) the marker, never keep an orphan.
 pub(crate) fn build_lines(
     items: Vec<Parsed>,
     spends: &BTreeMap<[u8; 32], Point>,
@@ -214,22 +195,9 @@ pub(crate) fn build_lines(
         .collect()
 }
 
-/// Reconstructs every channel's lineage from an already-fetched batch
-/// of `Utxo`s (live or spent -- see `subbit_floe::search_history`'s own
-/// doc) plus the ledger tip observed alongside them. Pure and
-/// synchronous: no I/O, no `floe_client::Backend`, nothing wasm-unsafe
-/// -- this is deliberately the reusable half of `build_channels` below,
-/// so a consumer that already has `Utxo`/`ChainPoint` data by some
-/// other means (e.g. `subbit-console`'s wasm build, handed JSON from
-/// `floe-client`'s *separately built* wasm bundle over plain JS -- see
-/// this crate's `[features]` doc on why that bundle is never a Cargo
-/// dependency edge from in here) gets the exact same reconstruction
-/// `build_channels` uses natively, without needing a live `Backend` at
-/// all.
-///
-/// `spends` maps spending tx hash -> block, for the hashes
-/// `spends_to_resolve` returns; see `build_lines` for the fallback when
-/// an entry is missing.
+/// The pure, I/O-free half of [`build_channels`], from already-fetched
+/// utxos (live and spent) and the tip seen with them. `spends`: block of
+/// each hash [`spends_to_resolve`] returns.
 pub fn reconstruct(
     utxos: Vec<Utxo>,
     spends: &BTreeMap<[u8; 32], Point>,
@@ -251,20 +219,9 @@ pub fn reconstruct(
     Channels { tip, channels }
 }
 
-/// Fetches and reconstructs every channel at the subbit validator,
-/// from any provider -- provider/asset/close_period filtering is the
-/// server's job, not this one (`subbit_gate::index_output`'s own
-/// doc), since this `Channels` may genuinely be provider-agnostic: more
-/// than one provider's server can consume the same lineage report.
-///
-/// Resolves the block of every end-marker's spending tx with
-/// `read_tx`; one that can't be found is left out (the ledger-tip
-/// fallback applies) with a warning.
-///
-/// Generic over `impl floe_client::Backend`, not tied to `grpc::Client`
-/// -- reusable against any transport. (Not reusable from `subbit-console`'s
-/// wasm build specifically, though -- see `reconstruct`'s own doc for
-/// why, and use that instead there.)
+/// Every channel at the validator, from any provider: filtering is the
+/// consumer's job (`subbit_gate::index_output`). A spending tx `read_tx`
+/// can't find falls back to the ledger tip.
 pub async fn build_channels(
     client: &mut impl floe_client::Backend,
     spec: &ChannelSpec,
@@ -399,7 +356,7 @@ mod tests {
 
     #[test]
     fn spend_with_no_continuation_from_opened_appends_terminated_marker() {
-        // tx 2 spent the channel but created no recognizable continuing output.
+        // tx 2 spent the channel but created no continuing output.
         let items = vec![
             item(1, 0, Some(3), Stage::Opened { subbed: 0 }, 100),
             item(3, 0, Some(2), Stage::Opened { subbed: 5 }, 100),
@@ -479,9 +436,8 @@ mod tests {
     fn mimic_tie_break_picks_the_lowest_output_index() {
         let items = vec![
             item(1, 0, Some(2), Stage::Opened { subbed: 0 }, 100),
-            // Two outputs of tx 2 both match this partition -- the mimic
-            // case. Lowest index wins as the genuine continuation; the
-            // other starts its own, independent line.
+            // Mimic: two outputs of tx 2 match. Lowest index continues; the
+            // other starts its own line.
             item(2, 1, None, Stage::Opened { subbed: 0 }, 999),
             item(2, 0, None, Stage::Opened { subbed: 10 }, 200),
         ];

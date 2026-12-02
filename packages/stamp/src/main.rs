@@ -1,7 +1,4 @@
-//! Local test client, no network I/O: `init` writes a starter config,
-//! `status` prints it back with the current spend state, `request` builds
-//! a request envelope for a URL path, `response` applies a base64
-//! response envelope you got some other way.
+//! Local test client, no network I/O: builds and applies envelopes you carry yourself.
 
 use std::path::Path;
 
@@ -64,15 +61,13 @@ fn main() {
         }
         Cmd::Request { path, json } => {
             let mut spender = Local::build(&config).expect("build stamp");
-            // A standalone CLI call has no interactive consent loop to
-            // fall back on, so a catalog miss is a hard failure here,
-            // matching the old pre-`MissPolicy` behavior exactly.
+            // No interactive consent here, so a catalog miss is a hard failure.
             let envelope = spender
                 .request(&path, &subbit_stamp::catalog::reject)
                 .expect("request envelope");
             if json {
-                todo!("Not yet implemented")
-                // println!("{}", serde_json::json!({ HEADER_NAME: envelope }));
+                let header = subbit_stamp::dialect::vanilla::HEADER;
+                println!("{}", serde_json::json!({ header: envelope }));
             } else {
                 println!("{envelope}");
             }

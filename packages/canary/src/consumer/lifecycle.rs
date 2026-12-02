@@ -1,8 +1,5 @@
 //! A consumer's on-chain life as a state machine: open, live, done. It asks for what the
 //! chain step should do and holds no L2, no clock, no I/O -- so it is tested on its own.
-//!
-//! It is only asked while it has nothing in the chain queue, so being asked with no channel
-//! in view means its `Open` disappeared (dropped, or rolled back) and it asks again.
 
 use subbit_l1_dto::{Asset, Constants};
 
@@ -11,11 +8,9 @@ use super::{OpenSpec, Request, Settings, Terms, View};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Channel not yet seen: `Open` is asked for whenever this consumer is asked.
+    /// Channel not yet seen: asks for `Open`.
     Opening,
-    /// Channel seen and not yet concluded.
     Live,
-    /// Channel concluded.
     Done,
 }
 
@@ -36,8 +31,7 @@ impl Lifecycle {
         }
     }
 
-    /// This consumer's request, given what the chain shows for it and what its L2 loop has
-    /// spent. `Open` is only ever asked for with no channel; `Want`s only with one.
+    /// `Open` only with no channel; `Want`s only with one.
     pub(super) fn run(&mut self, view: View<'_>, spend: Spend) -> Option<Request> {
         match view {
             View::NoChannel => match self.state {
@@ -60,12 +54,10 @@ impl Lifecycle {
         }
     }
 
-    /// The channel has been seen and not yet concluded.
     pub(super) fn is_live(&self) -> bool {
         self.state == State::Live
     }
 
-    /// Channel concluded: nothing more to ask of the chain.
     pub(super) fn is_concluded(&self) -> bool {
         self.state == State::Done
     }

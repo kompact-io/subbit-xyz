@@ -3,13 +3,9 @@ use serde::{Deserialize, Serialize};
 use subbit_core::{Instant, Iou, Signature, Tag, TagTbs, VerifyingKey};
 use subbit_l2_dto::{KeyTagTtl as Body, PopTtl};
 
-/// On-disk/wire shape for an [`Id`]: permissive raw types (any 32
-/// bytes, any `Tag`, no validation at this layer), (de)serializable
-/// via `serde` (TOML config) and `minicbor` (cache/wire). Converts
-/// into the real, in-memory `Id` via `Id::from(config)`.
+/// Serialized form of an [`Id`]; unvalidated.
 #[derive(Debug, Clone, Serialize, Deserialize, minicbor::Encode, minicbor::Decode)]
 pub struct Config {
-    /// hex-encoded ed25519 signing key (32 bytes)
     #[n(0)]
     #[serde(with = "hex::serde")]
     #[cbor(with = "minicbor::bytes")]
@@ -59,8 +55,6 @@ impl Id {
         Iou::new(amount, sig)
     }
 
-    /// This id's channel identifier: the same `(key, tag)` pair
-    /// `pop` signs over, needed separately to embed in a `Request::Iou`.
     pub fn channel_id(&self) -> subbit_l2_dto::ChannelId {
         subbit_l2_dto::ChannelId {
             iou_key: self.verifying_key(),

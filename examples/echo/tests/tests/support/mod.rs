@@ -4,20 +4,18 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
+use subbit_core::{Hash28, Tag, VerifyingKey};
+use subbit_gate::config::IndexSource;
+use subbit_index::fake::Fake;
+use subbit_l1_dto::Constants;
+use subbit_l2_dto::Terms;
 use tokio::process::{Child, Command};
 
-/// Every workspace binary lands in the same `target/<profile>/`
-/// directory regardless of which package defines it. This test
-/// binary's own `current_exe()` isn't reliably a sibling of that
-/// directory, though -- depending on cargo's own version it can land
-/// directly there, under `deps/`, or (some newer cargo nightlies, see
-/// `rust-toolchain.toml`) nested under a per-unit `build/<pkg>-<hash>/
-/// out/` -- so instead locate the nearest `target/<profile>` ancestor
-/// in its own path and look there, which every workspace binary
-/// (including a plain `[[bin]]` like `subbit-gate`) is guaranteed to
-/// also land in directly.
+/// `current_exe()` isn't reliably beside the workspace binaries (it may be under `deps/` or a
+/// nested `build/<pkg>-<hash>/out/`), so look in the nearest `target/<profile>` ancestor.
 pub fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let components: Vec<_> = exe.components().collect();
@@ -56,16 +54,27 @@ async fn wait_listening(addr: SocketAddr) {
     panic!("{addr} did not start listening in time");
 }
 
-/// Spawns the real `subbit-gate` binary against a temp db and an
-/// ephemeral port, torn down on drop (`kill_on_drop`).
+/// The real binary, torn down on drop. Pulls channels from an in-process fake index;
+/// [`SubbitGate::deposit`] opens one there.
 pub struct SubbitGate {
     _child: Child,
     addr: SocketAddr,
     _dir: tempfile::TempDir,
+    index: Arc<Fake>,
+    terms: Terms,
 }
 
 impl SubbitGate {
     pub async fn spawn(mut config: subbit_gate::Config) -> Self {
+        let index = Fake::new();
+        let index_addr = index
+            .serve(free_local_addr())
+            .await
+            .expect("serve fake index");
+        config.index = Some(IndexSource {
+            poll_interval: Duration::from_millis(50),
+            ..IndexSource::new(format!("http://{index_addr}"))
+        });
         let dir = tempfile::tempdir().expect("tempdir");
         config.db.db_path = dir.path().join("db.redb").to_string_lossy().into_owned();
 
@@ -90,11 +99,28 @@ impl SubbitGate {
             _child: child,
             addr,
             _dir: dir,
+            index,
+            terms: config.terms,
         }
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// As a confirmed on-chain deposit would; waits until the gate has applied it.
+    pub async fn deposit(&self, seed: [u8; 32], tag: &[u8], amount: u64) {
+        let (_sk, pk) = cryptoxide::ed25519::keypair(&seed);
+        let constants = Constants::new(
+            Tag::from(tag.to_vec()),
+            self.terms.asset.clone(),
+            VerifyingKey::from(pk),
+            Hash28::from([0; 28]),
+            self.terms.provider,
+            self.terms.close_period,
+        );
+        let point = self.index.open(constants, amount, 0);
+        self.index.applied(point).await;
     }
 }
 
@@ -177,10 +203,7 @@ impl EchoProxy {
     }
 }
 
-/// Hand-built rather than round-tripped through `echo_proxy::config::Config`:
-/// that type isn't exposed as a library (the proxy crate is a binary-only
-/// example), and its shape is small/stable enough to not be worth adding
-/// a `lib.rs` just for this.
+/// Hand-built: the proxy crate is binary-only, so its `Config` type isn't importable.
 fn subbit_examples_echo_proxy_config(
     listen: SocketAddr,
     upstream: SocketAddr,
@@ -191,8 +214,7 @@ fn subbit_examples_echo_proxy_config(
     )
 }
 
-/// Runs the real `echo-client send` binary once against `config_path`,
-/// returning its stdout (the echoed body) on success.
+/// Returns stdout (the echoed body) on success.
 pub async fn echo_client_send(
     config_path: &Path,
     path: &str,

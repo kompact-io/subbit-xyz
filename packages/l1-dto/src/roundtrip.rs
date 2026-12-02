@@ -1,11 +1,9 @@
-#![cfg(feature = "test-utils")]
+#![cfg(all(test, feature = "test-utils"))]
 
 use proptest::prelude::*;
 
-#[allow(unused_imports)]
 use crate::{Asset, Constants, Datum, Redeemer, Stage};
 
-#[allow(dead_code)]
 fn assert_roundtrip<T>(value: &T)
 where
     T: minicbor::Encode<()> + for<'b> minicbor::Decode<'b, ()> + PartialEq + std::fmt::Debug,
@@ -42,7 +40,6 @@ proptest! {
     #[test]
     fn sanity_check_roundtrip_fails_on_corruption(asset: Asset) {
         let mut bytes = minicbor::to_vec(&asset).expect("encode failed");
-        // flip a byte partway through to guarantee a mismatch (or decode error)
         let corrupt_at = bytes.len() / 2;
         if let Some(b) = bytes.get_mut(corrupt_at) {
             *b ^= 0xFF;

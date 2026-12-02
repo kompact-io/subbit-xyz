@@ -1,6 +1,6 @@
-//! Wrap stamp of either dialect direct to gate.
+//! A stamp of either dialect, straight to gate.
 //!
-//! TODO: Consider upstreaming this into `subbit_stamp`, at least the core.
+//! TODO: consider upstreaming into `subbit_stamp`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,9 +57,8 @@ pub enum AnyStamp {
         client: ClientWithMiddleware,
         base_url: String,
         costs: BTreeMap<char, u64>,
-        /// Whether the first request, the one that learns the server's terms, has been
-        /// sent. Held across it, so a pipelined consumer's other requests wait for the terms
-        /// instead of each going out bare.
+        /// Held across the first request (the one that learns the terms), so a pipelined
+        /// consumer's other requests wait for the terms instead of each going out bare.
         handshaken: tokio::sync::Mutex<bool>,
     },
 }
@@ -133,7 +132,6 @@ impl AnyStamp {
         }
     }
 
-    /// What one request at `level` costs, by the provider's catalog.
     pub fn cost(&self, level: char) -> u64 {
         match self {
             Self::Vanilla { costs, .. } | Self::X402 { costs, .. } => {
@@ -151,10 +149,9 @@ impl AnyStamp {
         };
         let result = match self {
             Self::Vanilla { client, .. } => client.get(&url).send().await,
-            // x402: the first request ever learns the server's terms and comes back as a
-            // challenge, so it is sent once more, now able to pay. After that every failure is a
-            // real answer (x402 rejects with a 402 too): resending it only doubles the load.
-            // Concurrent callers wait for that first one.
+            // x402: the first request learns the terms and returns a challenge, so it is resent
+            // once, now able to pay; concurrent callers wait for it. Later failures are real
+            // answers (x402 rejects with a 402 too): resending only doubles the load.
             Self::X402 {
                 client, handshaken, ..
             } => {
@@ -203,7 +200,6 @@ impl AnyStamp {
     }
 }
 
-/// Each catalog level's flat cost, read from the provider's own terms.
 fn level_costs(catalog: &Catalog) -> anyhow::Result<BTreeMap<char, u64>> {
     let mut costs = BTreeMap::new();
     for &level in crate::catalog::LEVELS {

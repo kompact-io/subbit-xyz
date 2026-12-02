@@ -4,26 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ChannelId, Mutual, PopMacTtl};
 
-/// Consumer -> Provider. Each dialect's own `Request` (vanilla's a
-/// re-export, x402's a wrapper around this as its `payload` field)
-/// takes its name from this.
+/// Consumer -> provider. The channel is named exactly once (`channel_id`, or `auth`'s
+/// key/tag), so the two can never disagree.
 ///
-/// Two ways to name which channel this is about, never both: `ById`
-/// states it directly; `ByPopMac` doesn't, `auth`'s own key/tag
-/// already is the channel id. Keeping each to one field rules out the
-/// two ever disagreeing about which channel is meant.
-///
-/// JSON is untagged and every field flattened in: `ById`/`ByPopMac`
-/// and `Commit`'s own variants are told apart by which fields are
-/// actually present (`iou_key`/`tag` vs `auth`; `amount`/`signature`
-/// vs `transaction`).
+/// JSON is untagged and flattened: variants are told apart by which fields are present
+/// (`iou_key`/`tag` vs `auth`; `amount`/`signature` vs `transaction`).
 #[derive(Debug, Clone, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(untagged))]
 pub enum Request {
-    /// Suitable when IOU or signed tx can act as auth.
-    /// Warning :: Care should be taken when supporting this method.
-    /// PopMac provides a cheap spam filter, not given here.
+    /// The IOU or signed tx is the auth. Support with care: no cheap PopMac spam filter.
     #[n(0)]
     ById {
         #[n(0)]
@@ -33,9 +23,7 @@ pub enum Request {
         #[cfg_attr(feature = "serde", serde(flatten))]
         commit: Commit,
     },
-    /// `auth` proves liveness (and, for `Pop`, earns a fresh session
-    /// `Mac` back); `commit` is optional, for a liveness-only request
-    /// claiming nothing new.
+    /// A `Pop` earns a session `Mac` back. `commit: None` claims nothing new.
     #[n(1)]
     ByPopMac {
         #[n(0)]
@@ -46,7 +34,6 @@ pub enum Request {
     },
 }
 
-/// Commit to movement of funds either by L2 IOU or L1 Tx.
 #[derive(Debug, Clone, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(untagged))]

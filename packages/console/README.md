@@ -25,56 +25,11 @@ cargo test -p subbit-console
 
 Defaults to preprod at `https://floe.kompact.io`; change it in Setup
 (`config floe <url> <network>` on the CLI).
-Channel lineage comes from one of two sources, and both feed the same incremental
-`Follower` (so a refresh after the first is a delta either way). With an index URL (no
-default; set it in Setup, or `config index <url>` on the CLI) it is read from a
-`subbit-index` (an in-memory cache over Floe). With the index URL empty (`config index
-""`) the console runs the index's own cache locally: a `subbit_index::state::IndexState`
-ticked from Floe (`search_since` deltas, `ReadTx` only for newly spent channels, 8 in
-flight), the same code the index server runs. The index is still the efficient path (the
-first Floe-mode sync resolves every ended channel). `config` shows which source is active.
+Channel lineage comes from a `subbit-index` (`config index <url>`) or, with the index URL
+empty, from Floe directly through the index's own cache run locally. `config` shows which.
 
-The synced state survives a restart: `Ctx::sync_state_export`/`sync_state_import` (compact
-CBOR, tagged with the source, URL and network; anything that does not match, or is stale,
-is ignored and the next refresh starts from scratch). The CLI keeps it in `<store>.sync`
-next to the store; the web app's sync worker keeps it in IndexedDB (see below).
-
-The CLI (and tests) refresh in-process: `Ctx::refresh_all` is `Ctx::refresh_begin` (sync,
-returns a `RefreshJob` that owns what it needs), `RefreshJob::run` (all the I/O) and
-`Ctx::refresh_finish` (sync).
-
-The web app runs the sync as a service of its own, off the page's thread: a `Syncer`
-(`src/refresh.rs`) in a Web Worker with its own instance of the wasm bundle (`JsSync`,
-driven by `packages/app/src/sync.worker.js`). It owns only the sync state (the follower,
-plus the local `IndexState` in Floe mode), does every fetch, decode and local ingest,
-persists its state to IndexedDB, and sends the page what changed as CBOR `Batch`es (a
-`subbit_index_client::Delta` of at most 200 channels, or Floe's live set) as it goes:
-each index page as it is applied; in Floe mode the rows before any spending block is
-resolved (`subbit_index::ingest::tick_in_steps`, with unresolved end-markers at the tip
-meanwhile), then the resolved blocks 64 at a time. The page merges each batch into its
-`JsConsole` with `syncMerge` (short and synchronous; a batch for another source or URL is
-ignored) and reads rows with `channelRowsPageJson` (filtered, counted and cut to one page
-in Rust, `LineageView::page`). The page sends `syncConfigJson()` with each refresh; a new
-key drops the worker's state.
-
-No `JsConsole` method is async, so nothing ever holds the console across a wait (the old
-"recursive use of an object" panic). The wallet is a separate `JsWallet`: each wallet op
-is a synchronous `*Begin` on the console that copies out what it needs, then the async
-`JsWallet` call. A submit runs on a working copy (`Ctx::submit_begin`, folded back by
-`submit_finish`), and queue edits are refused with `SubmitBusy` meanwhile. Provider terms
-are fetched by the free function `fetchProviderTerms` and saved with `providersIngest`.
-Browser tests: see [Test](#test).
-
-```
-              ┌──────────────── Ctx (src/ctx.rs) ────────────────┐
- ui::cli ───▶ │ keys · providers · asset classes · queue ·       │ ◀─── ui::wasm ◀─── packages/app
- (clap, I/O,  │ channels · tags · amounts · submit · claims      │      (wasm-bindgen)  (DOM only)
-  render)     └──────────────────────────────────────────────────┘
-```
-
-The host (CLI or browser) supplies only: storage, fetch, entropy, a clock and
-rendering. Everything else, including formatting (`fmt`), amount and tag
-parsing, and what the queue holds, is the engine.
+Design (engine and skins, sync worker, channel model):
+[`docs/design/console.md`](../../docs/design/console.md).
 
 ## Build
 

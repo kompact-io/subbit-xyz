@@ -1,11 +1,8 @@
-//! x402's own generic wire vocabulary (x402 v2). Scheme- and
-//! provider-agnostic; unspecified type params default to
-//! `serde_json::Value`.
+//! x402 v2's generic wire vocabulary, scheme-agnostic.
 
 use serde::{Deserialize, Serialize};
 
-/// The `PAYMENT-REQUIRED` envelope, generic over the concrete
-/// `accepts.extra` entry type.
+/// The `PAYMENT-REQUIRED` envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequired<A = serde_json::Value> {
@@ -50,16 +47,14 @@ pub struct PaymentRequirements<A = serde_json::Value> {
     pub extra: A,
 }
 
-/// The `PAYMENT-SIGNATURE` envelope: `accepted` echoes the
-/// `accepts[]` entry being paid under, `payload` is the scheme's own
-/// wire data.
+/// The `PAYMENT-SIGNATURE` envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentPayload<A = serde_json::Value, P = serde_json::Value> {
     pub x402_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<ResourceInfo>,
-    /// The `PaymentRequirements` entry being paid under.
+    /// The `accepts[]` entry being paid under.
     pub accepted: A,
     pub payload: P,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,9 +64,7 @@ pub struct PaymentPayload<A = serde_json::Value, P = serde_json::Value> {
 /// The `PAYMENT-RESPONSE` result, on both success and failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-// `extensions`'s own `#[serde(default)]` makes serde's derive infer an
-// `E: Default` bound it doesn't actually need (`Option<E>` is `Default`
-// regardless of `E`); spelling the real bound out overrides that.
+// Overrides the spurious `E: Default` bound serde infers from `#[serde(default)]`.
 #[serde(bound(serialize = "E: Serialize", deserialize = "E: Deserialize<'de>"))]
 pub struct SettlementResponse<E = serde_json::Value> {
     pub success: bool,
@@ -79,8 +72,7 @@ pub struct SettlementResponse<E = serde_json::Value> {
     pub error_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
-    /// Non-empty on success; empty, not `None`, when nothing was
-    /// broadcast.
+    /// Empty, not absent, when nothing was broadcast.
     pub transaction: String,
     /// CAIP-2 format.
     pub network: String,

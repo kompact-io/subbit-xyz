@@ -1,10 +1,8 @@
 //! Client for `subbit-index`'s `SearchChannels` API.
 //!
-//! - [`Follower`]: pure, runtime-agnostic incremental state (no I/O).
-//! - [`Backend`]: the transport trait; [`http`] implements it over JSON
-//!   and CBOR (reqwest on native, gloo-net on wasm32).
-//! - [`sync`]: a thin async driver tying the two together. It never
-//!   sleeps; the caller schedules ticks.
+//! - [`Follower`]: incremental state, no I/O.
+//! - [`Backend`]: transport; [`http`] implements it (JSON/CBOR, native/wasm32).
+//! - [`sync`]: async driver over the two. Never sleeps; the caller schedules ticks.
 
 mod backend;
 mod error;

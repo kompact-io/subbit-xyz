@@ -1,27 +1,20 @@
-//! Pure incremental follower state for `SearchChannels`. No I/O.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use subbit_index_dto_http::{
     Channel, ConstantsExt, Point, SearchChannelsRequest, SearchChannelsResponse,
 };
 
-/// What one [`Follower::apply`] did to the view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
-    /// Every channel key whose entry in the view may differ from before:
-    /// replaced, newly added, or removed/emptied by truncation (look it
-    /// up in `view()`; absent means removed). On a restart this includes
-    /// every previously held channel. The gate recomputes exactly these.
+    /// Every key whose view entry may differ: replaced, added, or removed by
+    /// truncation (absent from `view()`). A restart includes every held key.
+    /// The gate recomputes exactly these.
     pub changed: BTreeSet<ConstantsExt>,
-    /// The index's `intersect` was not our newest point (a rollback), or
-    /// the index restarted from origin: the view was truncated/cleared.
+    /// Rollback (`intersect` not our newest point) or index restart.
     pub truncated: bool,
 }
 
-/// Incremental view of the index.
-///
-/// `points` is kept **ascending** (oldest first, newest last).
+/// `points` is kept ascending (newest last).
 #[derive(Debug, Clone, Default)]
 pub struct Follower {
     view: BTreeMap<ConstantsExt, Channel>,
@@ -39,33 +32,29 @@ impl Follower {
         &self.view
     }
 
-    /// Last `ledger_tip` reported by the index.
     pub fn ledger_tip(&self) -> Option<&Point> {
         self.ledger_tip.as_ref()
     }
 
-    /// Last `retained_depth` reported by the index (0 before any response).
+    /// 0 before any response.
     pub fn retained_depth(&self) -> u64 {
         self.retained_depth
     }
 
-    /// Stored cursors, ascending.
     pub fn points(&self) -> &[Point] {
         &self.points
     }
 
-    /// Forget everything (after `410 Gone`): next request is from origin.
-    /// Returns the keys that were held, as they have all changed.
+    /// After `410 Gone`. Returns the keys that were held.
     pub fn reset(&mut self) -> BTreeSet<ConstantsExt> {
         self.points.clear();
         self.ledger_tip = None;
         std::mem::take(&mut self.view).into_keys().collect()
     }
 
-    /// Build the next request. Points, newest first: the newest stored
-    /// point, then for d = 1, 2, 4, 8, ... <= `retained_depth` the newest
-    /// stored point with `height <= newest.height - d`, de-duplicated.
-    /// Empty (from origin) when no points are stored.
+    /// Points, newest first: the newest, then for d = 1, 2, 4, ... <=
+    /// `retained_depth` the newest with `height <= newest.height - d`,
+    /// de-duplicated. Empty (origin) when none are stored.
     pub fn request(&self, max_items: Option<u32>) -> SearchChannelsRequest {
         let mut points = Vec::new();
         if let Some(newest) = self.points.last() {
@@ -87,8 +76,6 @@ impl Follower {
         SearchChannelsRequest { points, max_items }
     }
 
-    /// Fold one response into the state.
-    ///
     /// - `intersect` Some and != newest stored point: rollback. Items
     ///   with `created_at.slot > intersect.slot` are dropped from every
     ///   line, emptied lines and channels are dropped, stored points with
@@ -148,10 +135,8 @@ impl Follower {
     }
 }
 
-/// A change to a follower's view, for a mirror of it kept elsewhere (another
-/// thread, say): [`Follower::delta`], [`Follower::full`] and
-/// [`Follower::diff`] make one, [`Follower::merge`] applies it. CBOR, so it
-/// crosses a process or thread boundary as bytes.
+/// A change to a follower's view, for a mirror kept elsewhere (e.g. another
+/// thread); [`Follower::merge`] applies it. CBOR, to cross a boundary as bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 pub struct Delta {
     /// Drop the whole view before applying the rest.
@@ -159,10 +144,8 @@ pub struct Delta {
     pub reset: bool,
     #[n(1)]
     pub ledger_tip: Option<Point>,
-    /// Entries to insert or replace.
     #[n(2)]
     pub upsert: Vec<Channel>,
-    /// Keys to drop.
     #[n(3)]
     pub remove: Vec<ConstantsExt>,
 }
@@ -172,9 +155,8 @@ impl Delta {
         !self.reset && self.upsert.is_empty() && self.remove.is_empty()
     }
 
-    /// The same change as deltas of at most `max` upserts each, applied in
-    /// order (the first carries the reset and the removals). Lets a big
-    /// change cross a boundary in pieces, none of them long to apply.
+    /// Chunks of at most `max` upserts, applied in order; the first carries
+    /// the reset and removals. Keeps each piece quick to apply.
     pub fn split(mut self, max: usize) -> Vec<Delta> {
         let max = max.max(1);
         if self.upsert.len() <= max {
@@ -195,8 +177,7 @@ impl Delta {
 }
 
 impl Follower {
-    /// The entries named by `changed` (an [`Applied::changed`]) as they now
-    /// are: held ones upserted, the rest removed.
+    /// `changed` (an [`Applied::changed`]): held keys upserted, the rest removed.
     pub fn delta<'a>(&self, changed: impl IntoIterator<Item = &'a ConstantsExt>) -> Delta {
         let mut d = Delta {
             ledger_tip: self.ledger_tip,
@@ -211,7 +192,6 @@ impl Follower {
         d
     }
 
-    /// The whole view, as a delta that replaces a mirror's.
     pub fn full(&self) -> Delta {
         Delta {
             reset: true,
@@ -221,8 +201,7 @@ impl Follower {
         }
     }
 
-    /// What turns `old`'s view into this one's: entries that differ or are
-    /// new, and keys `old` held that this does not.
+    /// What turns `old`'s view into this one's.
     pub fn diff(&self, old: &Follower) -> Delta {
         Delta {
             reset: false,
@@ -242,9 +221,8 @@ impl Follower {
         }
     }
 
-    /// Applies a [`Delta`]. A follower merged into is a mirror of another
-    /// one's view, not a sync cursor: its points are dropped, so a
-    /// [`Self::request`] from it starts from origin.
+    /// A merged-into follower is a mirror, not a sync cursor: its points are
+    /// dropped, so a [`Self::request`] from it starts from origin.
     pub fn merge(&mut self, d: Delta) {
         self.points.clear();
         if d.reset {
@@ -262,14 +240,12 @@ impl Follower {
     }
 }
 
-/// Bumped when [`Follower::export`]'s layout changes.
-// 2: `Stagish::Closed` carries amount, subbed and elapse_at.
+/// Bump when [`Follower::export`]'s layout changes.
 const EXPORT_VERSION: u8 = 2;
 
 impl Follower {
-    /// The whole state as CBOR (view, points, tip, retained depth), to be
-    /// kept between runs and resumed with [`Self::import`]: the next sync is
-    /// then a delta from `points`, not a full one. Nothing is cloned.
+    /// For persisting between runs: after [`Self::import`] the next sync is a
+    /// delta from `points`, not a full one.
     pub fn export(&self) -> Vec<u8> {
         let mut e = minicbor::Encoder::new(Vec::new());
         let wrote: Result<_, minicbor::encode::Error<std::convert::Infallible>> = (|| {
@@ -288,8 +264,7 @@ impl Follower {
         e.into_writer()
     }
 
-    /// A follower resumed from [`Self::export`] bytes. Rejects bytes of
-    /// another version or shape; the caller then starts from scratch.
+    /// Rejects another version or shape; the caller then starts from scratch.
     pub fn import(bytes: &[u8]) -> Result<Self, minicbor::decode::Error> {
         use minicbor::decode::Error as E;
         let mut d = minicbor::Decoder::new(bytes);

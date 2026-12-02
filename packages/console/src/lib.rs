@@ -54,6 +54,7 @@ mod floe;
 mod logs;
 pub use logs::{Entry, Level, Logs};
 
+#[cfg(any(feature = "cli", target_arch = "wasm32"))]
 mod sleep;
 
 mod time;

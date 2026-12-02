@@ -1,19 +1,17 @@
-//! Main stamp logic handling.
+//! The client-side payment state machine; dialects and transports only wrap it.
 //!
 //! # Pipelining
 //!
-//! Every request the stamp builds gets a [`Ticket`], and its cost is added to `spent`
-//! up front. The caller settles the ticket when the request ends: with the server's
-//! reply (`apply_reply_for`, through a dialect's `response_for`), or, if no protocol
-//! reply ever came, as unknown ([`Stamp::settle_unknown`]).
+//! Every request gets a [`Ticket`], and its cost is added to `spent` up front. The
+//! caller settles the ticket with the server's reply (`apply_reply_for`), or as unknown
+//! if no protocol reply came ([`Stamp::settle_unknown`]).
 //!
-//! [`Stamp::try_request`] builds the next request, or says why it must wait
-//! ([`Wait`]). The stamp is sync and runtime-agnostic: it only reports "must wait", and
-//! the async caller (the reqwest middlewares) does the waiting.
+//! The stamp is sync: [`Stamp::try_request`] only reports [`Wait`]; the async caller
+//! (the reqwest middlewares) does the waiting.
 //!
 //! - At most `max_in_flight` requests are outstanding.
-//! - At most one outstanding request carries an IOU, so IOUs reach the server in the
-//!   order they were minted. Every other request is auth-only, against committed runway.
+//! - At most one outstanding request carries an IOU, so IOUs reach the server in mint
+//!   order. Every other request is auth-only, against confirmed runway.
 //! - A top-up IOU is minted once `committed < spent + max_in_flight * cost`. If one is
 //!   due while another IOU is in flight, the request goes auth-only if the runway covers
 //!   it, and otherwise waits for that IOU's reply.
@@ -33,13 +31,12 @@ pub enum ResponseError {
     BadSignature,
 }
 
-/// A misconfigured stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StampError {
     #[error("max_in_flight must be at least 1")]
     ZeroWindow,
-    /// In ById mode every request carries an IOU that doubles as its authorization, and
-    /// IOUs must arrive in order, so requests cannot overlap.
+    /// In ById mode every request's IOU is its authorization, and IOUs must arrive in
+    /// order, so requests cannot overlap.
     #[error("ById mode cannot pipeline: max_in_flight must be 1, got {0}")]
     ByIdCannotPipeline(usize),
 }
@@ -47,10 +44,9 @@ pub enum StampError {
 /// Why a request cannot be sent yet. Retry once some outstanding request settles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
-    /// `max_in_flight` requests are already outstanding.
     Capacity,
-    /// The runway does not cover this request, and the IOU that would extend it is
-    /// still in flight. A second IOU is never sent.
+    /// The runway does not cover this request and the IOU that would extend it is still
+    /// in flight. A second IOU is never sent.
     IouInFlight,
 }
 
@@ -69,15 +65,12 @@ impl Ticket {
     }
 }
 
-/// Why a [`Stamp::apply_reply`] did not succeed. Each dialect's own `Error`
-/// converts from it.
+/// Each dialect's own `Error` converts from it.
 #[derive(Debug)]
 pub enum ReplyError {
     /// A success that carried no channel status.
     Decode,
-    /// The server rejected the request with this cause.
     Protocol(subbit_l2_dto::Error),
-    /// A status in the reply failed verification.
     Core(ResponseError),
 }
 
@@ -87,13 +80,12 @@ impl From<ResponseError> for ReplyError {
     }
 }
 
-/// Behaviour of stamp output
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Mode {
-    /// Standard (default): send bare ByPopMac while committed covers the window;
-    /// only mint a fresh Iou (ById) once that runway runs out.
+    /// Bare ByPopMac while committed covers the window; ById IOU only when it runs out.
     #[default]
     Standard,
+    /// Every request carries an IOU.
     ById,
 }
 
@@ -110,20 +102,15 @@ pub struct Stamp {
     cache: Cache,
     mode: Mode,
     catalog: Catalog,
-    /// How many requests may be outstanding at once. Document exposure at the
-    /// module level: about `max_in_flight * max_cost`.
     max_in_flight: usize,
-    /// The largest IOU the server is known to hold: what an auth-only request can really
-    /// spend against. `committed` runs ahead of it by any IOU still in flight (or rejected),
-    /// and requests may reach the server in any order, so a bare request is only sent
-    /// against runway the server has confirmed. Not persisted: after a restart it is
-    /// taken to be `committed`, and the first status corrects it.
+    /// The largest IOU the server is known to hold: what an auth-only request may spend
+    /// against. `committed` runs ahead of it by any IOU in flight (or rejected), and
+    /// requests may arrive in any order. Not persisted: resumes as `committed`, and the
+    /// first status corrects it.
     confirmed: u64,
-    /// Charges that settled without a status to match, as `(cost, next_ticket at the
-    /// time)`. A later reply's status may predate them (replies arrive in any order), so
-    /// its resync adds back those that settled after its own request was sent. Pruned
-    /// to what an outstanding ticket can still need. Not persisted: after a restart
-    /// every ticket is settled as unknown anyway.
+    /// Charges settled without a status to match, as `(cost, next_ticket at the time)`.
+    /// A later reply's status may predate them, so its resync adds back those settled
+    /// after its own request was sent. Pruned to what an outstanding ticket can need.
     settled: Vec<(u64, u64)>,
 }
 
@@ -141,13 +128,11 @@ impl Stamp {
         }
     }
 
-    /// Resume a session from persisted state, after a restart. Requests the cache still
-    /// lists as outstanding got no reply in this process, and never will: they are
-    /// settled as unknown (see [`Stamp::settle_unknown`]).
+    /// Resume after a restart. Tickets the cache lists as outstanding will never get a
+    /// reply, so they are settled as unknown.
     pub fn from_parts(config: Config, cache: Cache) -> Self {
         let mut stamp = Self::resume(config, cache);
-        // An IOU that was in flight may never have reached the server: do not spend
-        // against runway it was to provide until a status confirms it.
+        // An in-flight IOU may never have reached the server: wait for a status.
         if stamp.iou_in_flight() {
             stamp.confirmed = 0;
         }
@@ -156,7 +141,7 @@ impl Stamp {
     }
 
     /// As [`Stamp::from_parts`], but keeps outstanding tickets, for a caller that sends
-    /// and receives in separate processes (the CLI) and persists the cache between.
+    /// and receives in separate processes and persists the cache between.
     pub fn resume(config: Config, cache: Cache) -> Self {
         let catalog = cache
             .catalog()
@@ -192,11 +177,7 @@ impl Stamp {
         Ok(self)
     }
 
-    /// How many requests may be outstanding at once (default 1: strictly one at a
-    /// time). Standard mode only.
-    ///
-    /// Committed-but-unspent funds, which the provider could claim without having
-    /// served, grow to about `max_in_flight * max_cost`.
+    /// Default 1. Standard mode only. Exposure grows to about `max_in_flight * max_cost`.
     pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Result<Self, StampError> {
         if max_in_flight == 0 {
             return Err(StampError::ZeroWindow);
@@ -238,12 +219,10 @@ impl Stamp {
         self.confirmed = self.confirmed.max(committed);
     }
 
-    /// Requests built and not yet settled.
     pub fn in_flight(&self) -> usize {
         self.cache.in_flight().len()
     }
 
-    /// Whether an outstanding request carries an IOU.
     pub fn iou_in_flight(&self) -> bool {
         self.cache.in_flight().values().any(|f| f.carries_iou)
     }
@@ -253,8 +232,7 @@ impl Stamp {
         self.cache.needs_resync()
     }
 
-    /// The longest-outstanding ticket. Replies that arrive without a ticket of their own
-    /// (a caller that sends one request at a time) settle this one.
+    /// Settled by replies that arrive without a ticket of their own (sequential callers).
     pub fn oldest_ticket(&self) -> Option<Ticket> {
         self.cache.in_flight().keys().next().copied().map(Ticket)
     }
@@ -300,8 +278,6 @@ impl Stamp {
         }
     }
 
-    // --- settling -------------------------------------------------------------------
-
     fn prune_settled(&mut self) {
         match self.cache.in_flight().keys().next().copied() {
             // An entry matters to ticket `t` only if its mark is above `t`.
@@ -314,9 +290,9 @@ impl Stamp {
         self.settled.push((cost, self.cache.next_ticket()));
     }
 
-    /// What may have reached the server by the time a reply to `ticket` was written, from
-    /// other requests: those still outstanding, plus those that settled after `ticket`
-    /// was built (so possibly after the server wrote its status).
+    /// Upper bound on what other requests may have added server-side by the time the
+    /// reply to `ticket` was written: those outstanding, plus those settled after
+    /// `ticket` was built.
     fn others_bound(&self, ticket: Option<Ticket>) -> u64 {
         let outstanding: u64 = self
             .cache
@@ -337,13 +313,10 @@ impl Stamp {
         outstanding.saturating_add(settled)
     }
 
-    /// A request that ended with no protocol reply: a transport error, a timeout, a
-    /// dropped future, a reply that did not decode, or a process that died with it
-    /// outstanding. The server may or may not have charged it, so `spent` is left alone
-    /// (the safe side: it only enlarges the next IOU) and the stamp is marked for a
-    /// resync, which the next reply carrying the server's status does. If the request
-    /// carried an IOU, the IOU gate is released with the ticket. Settling a ticket
-    /// twice, or one that is not outstanding, does nothing.
+    /// A request that ended with no protocol reply (transport error, timeout, dropped
+    /// future, undecodable reply, process death). The server may or may not have charged
+    /// it, so `spent` stays (the safe side: it only enlarges the next IOU) and the stamp
+    /// waits for a resync from the next status. Idempotent.
     pub fn settle_unknown(&mut self, ticket: Ticket) {
         let Some(f) = self.cache.close_ticket(ticket.0) else {
             return;
@@ -353,7 +326,6 @@ impl Stamp {
         self.prune_settled();
     }
 
-    /// Settle every outstanding ticket as unknown.
     pub fn abandon_in_flight(&mut self) {
         let tickets: Vec<u64> = self.cache.in_flight().keys().copied().collect();
         for t in tickets {
@@ -361,9 +333,8 @@ impl Stamp {
         }
     }
 
-    /// A request the server answered with a failure: hands its cost back. `committed` is
-    /// left alone, because the IOU that went out may have reached the server, so the next
-    /// one must still be newer than it: with an unchanged cost, `committed + 1`.
+    /// Hands a refused request's cost back. `committed` stays: the IOU may have reached
+    /// the server, so the next must still be newer (`committed + 1` at unchanged cost).
     pub(crate) fn settle_refused(&mut self, ticket: Option<Ticket>) {
         let Some(ticket) = ticket else { return };
         if let Some(f) = self.cache.close_ticket(ticket.0) {
@@ -380,20 +351,10 @@ impl Stamp {
         self.prune_settled();
     }
 
-    // --- building -------------------------------------------------------------------
-
-    /// Mints an `Iou` covering the window (see `top_up_span`) on top
-    /// of what's already spent, committing/spending `cost` of it eagerly (see
-    /// `apply_status`'s own doc comment on why that's safe).
-    ///
-    /// The `Iou` doubles as the request's authorization (`ById` carries
-    /// no `Pop`/`Mac`), so it must be *strictly newer* than the one the
-    /// server already holds or it's an `OldIou` reject. Whenever what's
-    /// already committed covers the amount (a resync off a server
-    /// status can leave `spent` well below `committed`), the amount is
-    /// bumped to `committed + 1` instead: one lovelace over-commit buys
-    /// a fresh signature, and the runway it covers is still consumed by
-    /// `spent` as normal.
+    /// The `Iou` is the request's authorization, so it must be strictly newer than the
+    /// server's or it is rejected `OldIou`. When `committed` already covers the amount
+    /// (a resync can leave `spent` well below it), mint `committed + 1`: one lovelace
+    /// buys a fresh signature, and `spent` still consumes the runway as normal.
     fn issue_by_id(&mut self, cost: u64) -> (Ticket, Request) {
         let required = self.spent().saturating_add(self.top_up_span(cost));
         let committed = self.committed().unwrap_or(0);
@@ -413,7 +374,6 @@ impl Stamp {
         (ticket, request)
     }
 
-    /// New iou not required
     fn issue_auth_only(&mut self, cost: u64) -> (Ticket, Request) {
         self.cache.set_spent(self.spent() + cost);
         let ticket = Ticket(self.cache.open_ticket(cost, false));
@@ -424,17 +384,16 @@ impl Stamp {
         (ticket, request)
     }
 
-    /// What a top-up commits on top of `spent`: this request, plus runway for the rest of
-    /// the window with slack to spare. A top-up is due once less than `window * cost` is
-    /// left, so committing only that would make every request mint: with `3 * (window
-    /// - 1)` extra requests of runway, one IOU serves a few windows. At a window of 1 this
-    /// is just `cost`. Exposure is about `(3 * window - 2) * max_cost`.
+    /// What a top-up commits on top of `spent`. A top-up is due once less than
+    /// `window * cost` is left, so committing only that would mint on every request;
+    /// `3 * (window - 1)` extra requests of runway let one IOU serve a few windows.
+    /// Exposure is about `(3 * window - 2) * max_cost`.
     fn top_up_span(&self, cost: u64) -> u64 {
         let extra = 3 * (self.window() - 1);
         cost.saturating_mul(1 + extra)
     }
 
-    /// The runway, in requests of the same cost, a top-up keeps ahead.
+    /// Runway a top-up keeps ahead, in requests of the same cost.
     fn window(&self) -> u64 {
         match self.mode {
             Mode::ById => 1,
@@ -442,8 +401,7 @@ impl Stamp {
         }
     }
 
-    /// While some request ended with no reply, the server's `spent` is unknown: one
-    /// request at a time until a status settles it.
+    /// One at a time while awaiting a resync: the server's `spent` is unknown.
     fn capacity(&self) -> usize {
         if self.mode == Mode::ById || self.needs_resync() {
             1
@@ -452,9 +410,7 @@ impl Stamp {
         }
     }
 
-    /// Builds the next request, charging `cost` to `spent` under a new [`Ticket`], or
-    /// says why it must wait for an outstanding request to settle first. Never returns
-    /// `Wait` while nothing is outstanding.
+    /// Never returns `Wait` while nothing is outstanding.
     pub fn try_request(&mut self, cost: u64) -> Result<(Ticket, Request), Wait> {
         if self.in_flight() >= self.capacity() {
             return Err(Wait::Capacity);
@@ -464,8 +420,7 @@ impl Stamp {
         }
         let spent = self.spent();
         let committed = self.committed().unwrap_or(0);
-        // A bare request spends against what the server has confirmed, not against an
-        // IOU still on its way: it may reach the server first.
+        // Not against an IOU still on its way: the bare request may arrive first.
         let covered = self.confirmed >= spent.saturating_add(cost);
         let top_up_due = committed < spent.saturating_add(cost.saturating_mul(self.window()));
         if !self.iou_in_flight() && (top_up_due || !covered) {
@@ -477,8 +432,8 @@ impl Stamp {
         }
     }
 
-    /// For a caller that sends one request at a time (the CLI, wasm): whatever is still
-    /// outstanding got no reply and is settled as unknown, so this never waits.
+    /// For sequential callers: anything outstanding is settled as unknown, so this never
+    /// waits.
     pub fn next_request_sequential(&mut self, cost: u64) -> (Ticket, Request) {
         self.abandon_in_flight();
         self.try_request(cost)
@@ -493,27 +448,19 @@ impl Stamp {
         self.next_request_sequential(cost).1
     }
 
-    // --- replies --------------------------------------------------------------------
-
     #[cfg(test)]
-    /// As [`Stamp::apply_reply_for`], settling the oldest outstanding ticket: for a caller
-    /// that sends one request at a time.
+    /// As [`Stamp::apply_reply_for`], settling the oldest outstanding ticket.
     pub(crate) fn apply_reply(&mut self, reply: subbit_l2_dto::Response) -> Result<(), ReplyError> {
         let ticket = self.oldest_ticket();
         self.apply_reply_for(ticket, reply)
     }
 
-    /// The one place a server's reply changes this stamp, whichever dialect
-    /// carried it: dialects only decode their wire into a neutral
-    /// `Response`, then call this. `ticket` is the request the reply answers (`None` if
-    /// there is none, e.g. a first contact that carried no payment).
+    /// The one place a server reply changes the stamp; dialects decode their wire to a
+    /// neutral `Response` and call this. `ticket` is `None` for a reply to no payment.
     ///
-    /// A success must carry the channel's status. A failure may too (gate
-    /// attaches one whenever there is a real, backed channel behind the
-    /// error): it is adopted the same way, so the next attempt is sized off
-    /// the server's truth instead of repeating a stale amount.
-    /// `apply_status` verifies the iou's signature and only ever moves
-    /// `committed` forward. `InvalidAuth` also drops the cached mac.
+    /// A success must carry the channel's status. A failure may too (gate attaches one
+    /// when a backed channel exists), and it is adopted the same way, so the next attempt
+    /// is sized off the server's truth. `InvalidAuth` also drops the cached mac.
     pub(crate) fn apply_reply_for(
         &mut self,
         ticket: Option<Ticket>,
@@ -522,10 +469,8 @@ impl Stamp {
         let subbit_l2_dto::Status { channel, mac } = reply.status;
         let others = self.others_bound(ticket);
         if reply.success {
-            // Served: the charge stands.
             self.settle_served(ticket);
             let Some(status) = channel else {
-                // Served, but no status to resync from.
                 self.cache.set_needs_resync(true);
                 return Err(ReplyError::Decode);
             };
@@ -554,6 +499,7 @@ impl Stamp {
     }
 
     /// As [`Stamp::apply_status`], for a status that came on the reply to `ticket`.
+    #[cfg(feature = "x402")]
     pub(crate) fn apply_status_for(
         &mut self,
         ticket: Option<Ticket>,
@@ -564,9 +510,8 @@ impl Stamp {
         self.apply_status_with(status, mac, others)
     }
 
-    /// Adopts a server status: `committed` moves forward only, and `spent` is set to the
-    /// server's own `spent` plus `others`, what other requests may have added that the
-    /// status does not show yet. That is an upper bound: it only ever enlarges an IOU.
+    /// `committed` moves forward only; `spent` becomes the server's `spent` plus `others`
+    /// (see `others_bound`), an upper bound that only ever enlarges an IOU.
     fn apply_status_with(
         &mut self,
         status: ChannelStatus,
@@ -584,8 +529,7 @@ impl Stamp {
         }
         self.confirmed = self.confirmed.max(amount);
         if let Some(spendable) = status.spendable {
-            // The server's own `spent`: the IOU it holds, less what it says is spendable.
-            // Not our `committed`, which runs ahead by any IOU the server has not accepted.
+            // From the server's IOU, not our `committed`, which may run ahead of it.
             self.cache
                 .set_spent(amount.saturating_sub(spendable).saturating_add(others));
             self.cache.set_needs_resync(false);
@@ -675,11 +619,8 @@ mod tests {
         }
     }
 
-    /// The loop `canary` hit live (`plan-canary-l2-oldiou-backoff.md`,
-    /// 2026-11-12): a resync leaves `spent < committed`, and the next
-    /// `ById` mint of `spent + cost` lands exactly on `committed`, which
-    /// the server rejects as `OldIou` -- forever, since the rejection's
-    /// status resyncs `spent` to the same place again.
+    /// Regression: a resync leaves `spent < committed`, a mint of `spent + cost` lands
+    /// exactly on `committed`, and `OldIou` rejections loop forever.
     #[test]
     fn by_id_mints_a_strictly_newer_iou_when_committed_already_covers_the_cost() {
         let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
@@ -757,9 +698,7 @@ mod tests {
         }
     }
 
-    /// A rejected request's IOU went out, so `committed` stands; the request was not
-    /// served, so `spent` does not. With the cost unchanged, the next IOU is only newer
-    /// by the one lovelace it takes to be newer, not by another full cost.
+    /// The next IOU is newer by one lovelace, not by another full cost.
     #[test]
     fn a_rejected_request_is_committed_but_not_spent() {
         let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
@@ -801,8 +740,7 @@ mod tests {
         assert!(stamp.cache().in_flight().is_empty());
     }
 
-    /// A failure that carries the server's status still resyncs `spent` outright; the
-    /// handed-back charge must not be taken off a second time.
+    /// The handed-back charge must not be taken off a second time.
     #[test]
     fn a_rejection_with_a_status_resyncs_spent_from_the_server() {
         let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();
@@ -816,9 +754,6 @@ mod tests {
         assert_eq!((stamp.committed(), stamp.spent()), (Some(100), 60));
     }
 
-    /// `spendable` is the server's `committed - spent`, so `spent` is derived from the IOU
-    /// the server holds, not from our own `committed`, which is ahead of it by any IOU the
-    /// server rejected.
     #[test]
     fn spent_is_resynced_from_the_servers_iou_not_our_own_committed() {
         let mut stamp = Stamp::new(id(1), Duration::from_secs(60)).by_id();

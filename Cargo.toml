@@ -16,7 +16,6 @@ members = [
   "packages/gate-client",
   "packages/gate-dto",
   "packages/stamp",
-  #"packages/cli",
   "packages/index",
   "packages/claim",
   "packages/canary",
@@ -48,7 +47,6 @@ shared-version = true
 tag-name = "v{{version}}"
 
 [workspace.dependencies]
-csv = "1.4.0"
 url = { version = "2.5.8", features = ["serde"] }
 # Same git source (unpinned `nix-proper` branch) as `floe-client`'s own
 # `amaru-kernel` dependency -- a registry version here would give Cargo
@@ -130,7 +128,7 @@ subbit-telemetry = { path = "packages/telemetry", default-features = false }
 subbit-floe = { path = "packages/floe", default-features = false }
 subbit-gate = { path = "packages/gate", default-features = false }
 subbit-tx = { path = "packages/tx", default-features = false }
-# Self-contained embedded-wallet crate (plan-embedded-wallet.md) -- a
+# Self-contained embedded-wallet crate -- a
 # `Wallet` trait + an `Embedded` backend (keys supplied by the caller,
 # no storage of its own beyond its own `Store`). Deliberately has no
 # dependency on `subbit-console`/`subbit-tx` -- NOT the same thing as

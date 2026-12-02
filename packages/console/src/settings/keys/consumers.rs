@@ -1,11 +1,6 @@
-//! Labelled store of `Constants.consumer`-shaped identities (a Cardano
-//! vkh, `Hash28`), mirroring `crate::Providers`'s label-based CRUD, but
-//! -- unlike `Providers` -- also populated from `crate::Keyring`'s own
-//! `is_consumer`-flagged entries (`Keyring::consumers`), always, live:
-//! see `effective`. An independently-added entry here has no signing
-//! key behind it at all -- a pasted provider vkh, or a connected
-//! wallet's own vkh (consumer-only, never usable as an `iou_key` -- see
-//! plan-subbit-console.md section E's resolution on why).
+//! Labelled `Constants.consumer` identities (vkh), always also populated live
+//! from `Keyring`'s `is_consumer` entries (see `effective`). An independent
+//! entry has no signing key: a pasted vkh, or a connected wallet's.
 
 use std::collections::BTreeMap;
 
@@ -19,18 +14,13 @@ pub struct Consumers {
 }
 
 impl Consumers {
-    /// True iff `vkh` is already held here independently -- doesn't
-    /// account for `Keyring`-derived entries; `insert` checks both, see
-    /// its own doc.
+    /// Independent entries only; ignores `Keyring`-derived ones.
     pub fn contains(&self, vkh: &Hash28) -> bool {
         self.entries.values().any(|v| v == vkh)
     }
 
-    /// Adds a verifying-only entry. Rejects a label or a vkh already
-    /// held either independently here or via a `Keyring` entry flagged
-    /// `is_consumer` -- the full "no duplicate keys and/or labels"
-    /// invariant, checked eagerly (mirrors `Keyring::insert`'s own
-    /// symmetric checks against this container).
+    /// Rejects a label or vkh already held here or via a `Keyring` entry
+    /// flagged `is_consumer`.
     pub fn insert(&mut self, label: String, vkh: Hash28, keyring: &Keyring) -> Result<(), Error> {
         if self.entries.contains_key(&label) || keyring.is_consumer_label(&label) {
             return Err(Error::LabelTaken(label));
@@ -50,12 +40,9 @@ impl Consumers {
         self.entries.keys()
     }
 
-    /// Every consumer identity currently known: every `Keyring` entry
-    /// flagged `is_consumer` (always included, live -- "always populate
-    /// from the keyring"), plus every independent entry here whose
-    /// label isn't also a flagged `Keyring` label. That filter should
-    /// never actually trigger given `insert` already refuses to create
-    /// the collision, but keeps this correct even if the two drift.
+    /// Flagged `Keyring` entries (live) plus independent entries whose label
+    /// isn't a flagged `Keyring` label (guards against drift; `insert` already
+    /// prevents the collision).
     pub fn effective<'a>(
         &'a self,
         keyring: &'a Keyring,

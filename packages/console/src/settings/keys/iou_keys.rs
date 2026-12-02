@@ -1,8 +1,5 @@
-//! Labelled store of `Constants.iou_key`-shaped identities (a raw
-//! ed25519 `VerifyingKey`, used as-is -- not hashed). Mirrors `crate::
-//! Consumers` exactly, just typed for the other role a `Keyring` entry
-//! can be flagged for; see that module's doc for the shared design
-//! ("always populate from the keyring", live, via `effective`).
+//! Labelled `Constants.iou_key` identities (raw ed25519 key, not hashed).
+//! Mirrors `consumers`.
 
 use std::collections::BTreeMap;
 
@@ -16,18 +13,13 @@ pub struct IouKeys {
 }
 
 impl IouKeys {
-    /// True iff `key` is already held here independently -- doesn't
-    /// account for `Keyring`-derived entries; `insert` checks both, see
-    /// its own doc.
+    /// Independent entries only; ignores `Keyring`-derived ones.
     pub fn contains(&self, key: &VerifyingKey) -> bool {
         self.entries.values().any(|v| v == key)
     }
 
-    /// Adds a verifying-only entry. Rejects a label or a key already
-    /// held either independently here or via a `Keyring` entry flagged
-    /// `is_iou` -- the full "no duplicate keys and/or labels" invariant,
-    /// checked eagerly (mirrors `Keyring::insert`'s own symmetric checks
-    /// against this container).
+    /// Rejects a label or key already held here or via a `Keyring` entry
+    /// flagged `is_iou`.
     pub fn insert(
         &mut self,
         label: String,
@@ -52,12 +44,9 @@ impl IouKeys {
         self.entries.keys()
     }
 
-    /// Every iou_key identity currently known: every `Keyring` entry
-    /// flagged `is_iou` (always included, live -- "always populate from
-    /// the keyring"), plus every independent entry here whose label
-    /// isn't also a flagged `Keyring` label. That filter should never
-    /// actually trigger given `insert` already refuses to create the
-    /// collision, but keeps this correct even if the two drift.
+    /// Flagged `Keyring` entries (live) plus independent entries whose label
+    /// isn't a flagged `Keyring` label (guards against drift; `insert` already
+    /// prevents the collision).
     pub fn effective<'a>(
         &'a self,
         keyring: &'a Keyring,

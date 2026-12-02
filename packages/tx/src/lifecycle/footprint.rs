@@ -1,11 +1,9 @@
-//! What one of our txs takes out of a block: its size and the execution units its redeemers
-//! declare, plus the fee it pays. Read off the tx itself, so it is what the chain charges.
+//! A tx's block footprint (size, declared ex-units, fee), read off the tx itself.
 
 use cardano_sdk::{Hash, Transaction, cbor::ToCbor, transaction::state::ReadyForSigning};
 use minicbor::{Decoder, data::Type};
 
-/// A tx's share of a block. `steps`/`mem` are the sums of its redeemers' declared
-/// `ExUnits`; `size` is its full CBOR, witnesses included.
+/// `steps`/`mem`: summed declared `ExUnits`. `size`: full CBOR, witnesses included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Footprint {
@@ -16,10 +14,7 @@ pub struct Footprint {
 }
 
 impl Footprint {
-    /// Read off `tx` as it stands (signed, once it has been sent).
-    ///
-    /// Panics if the tx's own CBOR does not decode as a tx: every tx this measures is one we
-    /// built with the same library, so that would be a bug, not an input to tolerate.
+    /// Panics if the tx's CBOR does not decode: we built it, so that is a bug.
     pub fn of(tx: &Transaction<ReadyForSigning>) -> Self {
         let cbor = tx.to_cbor();
         let (mem, steps) = ex_units(&cbor).expect("a tx we built decodes as a tx");
@@ -32,8 +27,7 @@ impl Footprint {
     }
 }
 
-/// One of our txs seen in a block, flat: what [`super::Event::InBlock`] carries, for a caller
-/// to record and serve.
+/// What [`super::Event::InBlock`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Landed {
@@ -43,9 +37,8 @@ pub struct Landed {
     pub footprint: Footprint,
 }
 
-/// `(mem, steps)` summed over the witness set's redeemers (key 5), in either encoding: the
-/// Conway map `{[tag, index] => [data, [mem, steps]]}` or the legacy list
-/// `[[tag, index, data, [mem, steps]]]`.
+/// `(mem, steps)` summed over redeemers (witness key 5), Conway map
+/// `{[tag, index] => [data, [mem, steps]]}` or legacy list `[[tag, index, data, [mem, steps]]]`.
 fn ex_units(tx: &[u8]) -> Result<(u64, u64), minicbor::decode::Error> {
     let mut d = Decoder::new(tx);
     d.array()?;
@@ -93,8 +86,7 @@ fn add(total: &mut (u64, u64), (mem, steps): (u64, u64)) {
     total.1 += steps;
 }
 
-/// Runs `f` once per item of a container whose header said `len` (`None`: indefinite, ended
-/// by a break).
+/// `len` `None`: indefinite, ended by a break.
 fn for_each<'b>(
     d: &mut Decoder<'b>,
     len: Option<u64>,

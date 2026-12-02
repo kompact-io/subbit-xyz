@@ -1,7 +1,5 @@
 pub mod prelude;
 
-// Base types
-
 macros::newtype_array!(VerifyingKey, 32);
 macros::newtype_array!(Signature, 64);
 macros::newtype_bytes!(Tag);
@@ -18,7 +16,6 @@ pub use time::{Duration, Instant};
 mod tag_tbs;
 pub use tag_tbs::TagTbs;
 
-// Envelopes
 mod iou;
 pub use iou::Iou;
 
@@ -27,7 +24,6 @@ pub use tbs::Tbs;
 
 pub mod crypto;
 
-// Utils
 mod parse_error;
 pub use parse_error::ParseError;
 

@@ -1,38 +1,26 @@
-//! Wire shapes only: what actually rides over the network (in
-//! `subbit_l2_dto::Terms.catalog`, in x402's `SubbitExtra`, etc).
-//! `crate::Catalog`, the compiled matchit-backed resolver, is a
-//! separate, deliberately non-wire type built from `dto::Catalog` --
-//! see its own module doc comment for why the two share a name
-//! disambiguated only by this module path.
+//! Wire shapes (`subbit_l2_dto::Terms.catalog`, x402's `SubbitExtra`).
 
 use minicbor::{Decode, Encode};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-/// Consumer should a priori consent to a cost (model). Their client should
-/// keep their own accounting to ensure any provider misbehaving is
-/// immediately disengaged.
+/// Consumers consent to a cost model up front and keep their own accounting
+/// to disengage a misbehaving provider.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Cost {
-    /// A flat fee per request.
     #[n(0)]
     ByRequest(#[n(0)] u64),
-    /// An affine fee dependent on content length. Client must pay
-    /// _max_ upfront, but should be "refunded" the balance unspent,
-    /// calculated a posteriori.
+    /// Paid at max upfront; the unspent balance is refunded afterwards.
     #[n(1)]
     ByEgress(#[n(0)] CostByEgress),
-    /// Capped at this amount, but the provider's precise cost metric
-    /// is unverifiable by the consumer (e.g. AI billing for token
-    /// count with "internal tokens"). Consumer will need an
-    /// independent assessment of whether the provider is behaving.
+    /// Capped, but the provider's metric is unverifiable by the consumer
+    /// (e.g. AI "internal tokens").
     #[n(2)]
     ByClaim(#[n(0)] u64),
 }
 
-/// `ByEgress`'s own formula: a fixed `base` plus `per_kib` for every
-/// (ceil-rounded) kibibyte, capped at `max_bytes`.
+/// `base` plus `per_kib` per ceil-rounded KiB, bytes capped at `max_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct CostByEgress {
@@ -45,16 +33,13 @@ pub struct CostByEgress {
 }
 
 impl CostByEgress {
-    /// The charge for `bytes` of content, clamped to `max_bytes`
-    /// before applying `base`/`per_kib`.
     pub fn cost(&self, bytes: u64) -> u64 {
         self.base + self.per_kib * bytes.min(self.max_bytes).div_ceil(1024)
     }
 }
 
 impl Cost {
-    /// The most a request under this cost could ever be charged,
-    /// billed in full upfront.
+    /// The most a request could be charged; billed in full upfront.
     pub fn quote(&self) -> u64 {
         match self {
             Cost::ByRequest(amount) => *amount,
@@ -64,16 +49,9 @@ impl Cost {
     }
 }
 
-/// A breakdown of resources available from a provider: each entry
-/// pairs a matchit path pattern with the full `ResourceInfo` it
-/// resolves to. There is no separate "default" field -- a provider
-/// wanting blanket coverage registers a catch-all entry of its own
-/// (`"/{*rest}"`), at matchit's own lower priority, so specific routes
-/// still win. Note matchit's own documented quirk: a catch-all never
-/// matches the bare root path `/` itself (an empty capture), so a
-/// provider that genuinely serves a priced resource at `/` needs a
-/// second, literal `"/"` entry alongside the catch-all -- the two
-/// coexist without conflict.
+/// matchit path pattern -> `ResourceInfo`. No default field: blanket coverage
+/// is a catch-all entry (`"/{*rest}"`), which specific routes outrank. A
+/// catch-all never matches bare `/`; pricing `/` needs a literal `"/"` entry too.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Catalog {

@@ -1,19 +1,5 @@
-//! One top-level `Error` for all of `subbit-console`'s own Rust logic
-//! (Keyring, Consumers, IouKeys, Providers, Queue) -- see
-//! plan-subbit-console.md section H. Never unwound into a panic:
-//! `ui::wasm` maps every variant into a `JsError` at the boundary.
-//! Storage errors (a missing/corrupt file, a failed `localStorage`
-//! call) are each `ui` adapter's own concern, not represented here --
-//! `ui::cli` maps `std::io::Error` via `Io`/`serde_json::Error` via
-//! `Json` already covers the file case; `ui::wasm` builds a `JsError`
-//! directly for its own `localStorage` failures, since this crate's
-//! own `Error` doesn't need to know `localStorage` exists.
-//!
-//! No `anyhow` anywhere in this crate -- every fallible lib-side call
-//! site returns this typed `Error` (a foreign error gets
-//! `.to_string()`'d into whichever variant fits, same as
-//! `Wallet`/`Queue` above), so a caller always gets something it can
-//! match on, including the `cli` feature's own binary.
+//! One typed `Error` for the crate's logic; no `anyhow`. Host storage errors
+//! are each `ui` skin's concern; `ui::wasm` maps every variant to a `JsError`.
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -31,16 +17,12 @@ pub enum Error {
     Network(String),
     #[error("{0}")]
     Queue(String),
-    /// Distinct from `Queue`: the queue was (or became, mid-`submit`, once a
-    /// stale intent racing a concurrent step got dropped) genuinely empty --
-    /// not a failure, just nothing left to do. Kept as its own variant rather
-    /// than a `Queue(String)` payload so a caller can match on it directly
-    /// instead of string-comparing messages (see this module's own doc).
+    /// The queue was (or became, once a stale intent was dropped mid-submit)
+    /// empty: nothing to do, not a failure. Own variant so callers can match.
     #[error("{0}")]
     Tag(String),
     #[error("{0}")]
     Amount(String),
-    /// No channel with this row id in the synced view.
     #[error("unknown channel {0} (refresh first)")]
     UnknownChannel(String),
     #[error("display settings: {0}")]
@@ -53,15 +35,11 @@ pub enum Error {
     Floe(String),
     #[error("index: {0}")]
     Index(String),
-    /// `Ctx::refresh_begin` while an earlier refresh has not been finished.
     #[error("a refresh is already running")]
     RefreshBusy,
-    /// The source (index, Floe or network) was changed while a refresh ran,
-    /// so its result was dropped.
     #[error("settings changed during the refresh; its result was dropped")]
     RefreshStale,
-    /// The queue cannot change while a submit works on its copy of it
-    /// (`Ctx::submit_begin`); it would be overwritten when the submit ends.
+    /// The submit would overwrite the change when it ends (`Ctx::submit_begin`).
     #[error("a submit is in progress; try again when it ends")]
     SubmitBusy,
     #[error("http: {0}")]
@@ -70,8 +48,7 @@ pub enum Error {
     Asset(String),
     #[error("nothing queued to submit")]
     NothingStaged,
-    /// The node's mempool had no room for even the first tx: nothing was submitted and
-    /// everything is still staged. Backpressure: submit again later.
+    /// Mempool had no room for even the first tx; everything is still staged.
     #[error("node mempool full, nothing submitted (still staged)")]
     MempoolFull,
     #[error("{0}")]

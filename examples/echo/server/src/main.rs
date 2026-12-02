@@ -28,10 +28,8 @@ async fn echo(body: axum::body::Bytes) -> axum::body::Bytes {
     body
 }
 
-/// As `echo`, but also reports a claimed cost: standing in for a real
-/// per-request usage metric (e.g. AI billing on internal tokens),
-/// which is exactly what `Cost::ByClaim` is for - the provider's own
-/// number, not independently verifiable by the consumer.
+/// Reports a claimed cost, standing in for a provider's own usage metric (e.g. AI tokens):
+/// what `Cost::ByClaim` is for.
 async fn echo_claim(body: axum::body::Bytes) -> axum::response::Response {
     tracing::info!(body_len = body.len(), "request in");
     let claimed = 1 + body.len() as u64 / 4;

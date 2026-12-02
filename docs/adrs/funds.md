@@ -1,11 +1,15 @@
 ---
 title: "funds"
-status: proposed
+status: accepted
 authors: "@waalge"
 date: 2025-02-08
 tags:
   - funds
 ---
+
+Amended 2026-12: `Currency{Ada,ByHash,ByClass}` became `Asset{Lovelace,
+Native{hash,name}}` (by-hash dropped); value handling on inputs and outputs
+stated.
 
 ## Context
 
@@ -29,17 +33,18 @@ This ADR is to provide a decision on whether a subbit funds are:
 
 ### Overview
 
-A subbit supports mono-asset funds. The asset class is the **currency** of the
-subbit. There is explicit handling of: only ada, by script hash, and by asset
-class.
+A subbit supports mono-asset funds. The **asset** of the subbit is either ada
+or a native asset identified by script hash and asset name.
 
 ```aiken
-type Currency {
-  Ada,
-  ByHash(ScriptHash)
-  ByClass(ScriptHash, AssetName)
+type Asset {
+  Lovelace
+  Native { hash: ScriptHash, name: ByteArray }
 }
 ```
+
+On a subbit input, the amount is the quantity of the asset; any other assets are
+ignored. A continuing output must hold nothing but ada and the subbit asset.
 
 ### Rationale
 
@@ -49,29 +54,17 @@ reflects their costs. Many services involve cloud infrastructure, which is
 defacto billed for in fiat currency such as usd. Thus there will be interest in
 the ability to use "stable coins" or similar native assets.
 
-Many stable coins are the only assets of the script hash, thus we need not
-handle the asset name.
+The strict check on continuing outputs prevents token spamming: a participant
+cannot bloat a subbit's value with unrelated assets.
 
 The option of multi-asset subbits might be of interest in some application.
 However, it surely introduces additional complexity. We await requests for such
 functionality in order to begin to interrogate its utility and design
 implications further.
 
-## Discussion, Counter and Comments
-
-.
-
-### Comments
-
-.
-
-### Considered Alternatives
-
-.
-
 ## Consequences
 
-The subbit datum must record its own currency. See the ADR on
+The subbit datum must record its own asset. See the ADR on
 [constants](./constants.md).
 
 Ious will include an amount, and this is a single integer, rather than a more

@@ -1,14 +1,10 @@
-//! Helpers for using Floe from subbit crates. Downstream code uses
-//! `floe_client::Backend` and Floe's own DTOs directly -- nothing here wraps
-//! them, and no transport is chosen here. What lives here is what every
-//! consumer used to copy. Everything public is re-exported from this root.
+//! Shared Floe helpers. Callers use `floe_client::Backend` and Floe's DTOs
+//! directly; nothing here wraps them or picks a transport.
 //!
-//! - **search** (always): the `SearchUtxos` pagination loops.
-//! - **submit** (feature `submit`): everything to do with getting a tx on
-//!   chain with `cardano_sdk` types -- Floe DTO conversion and classifying a
-//!   rejection (amaru's own wording). Tracking and retry are `subbit-wallet`'s.
-//! - **channel** (feature `subbit`): Floe utxo -> channel data, with no
-//!   `cardano-sdk` and no `subbit-tx`.
+//! - **search**: `SearchUtxos` pagination.
+//! - **submit** (feature `submit`): Floe DTO -> `cardano_sdk`, rejection
+//!   classification. Tracking and retry are `subbit-wallet`'s.
+//! - **channel** (feature `subbit`): Floe utxo -> channel data.
 
 mod search;
 

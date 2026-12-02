@@ -1,11 +1,5 @@
-//! The shape a reverse proxy in front of `subbit-gate` actually
-//! needs to speak: a status, some headers, a body, nothing `axum`-
-//! specific. Every `dialect::Dialect` builds one of these (its own
-//! doc comment has the specifics of when/why); `main.rs`'s
-//! `into_axum_response` is the only place one becomes a real
-//! `axum::response::Response`. Fronting `Ctx` with anything other
-//! than axum means replacing that one translation, nothing here or
-//! in `dialect` changes.
+//! Framework-neutral response (status, headers, body) built by dialects.
+//! `app.rs` is the only place it becomes an axum response.
 
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 
@@ -34,15 +28,12 @@ impl Wire {
         self
     }
 
-    /// What `Ctx` hands back when no dialect is configured at all:
-    /// the one case with no dialect left to ask for its own shape.
+    /// No dialect is configured to shape the reply.
     pub fn no_supported_dialect() -> Self {
         Self::text(StatusCode::BAD_REQUEST, "no supported dialect")
     }
 }
 
-/// Does `headers` carry a non-empty value for `name` at all? Shared by
-/// every dialect's own `recognizes`, not dialect-specific itself.
 pub fn has_header(headers: &HeaderMap, name: &str) -> bool {
     headers
         .get(name)
@@ -50,12 +41,7 @@ pub fn has_header(headers: &HeaderMap, name: &str) -> bool {
         .is_some_and(|v| !v.is_empty())
 }
 
-/// A dialect with no real "payment required" shape of its own (no
-/// discovery/challenge step, just a header it expects) answers a
-/// missing header with this; one with no real decode-error shape of
-/// its own answers an unparseable header with the other. Shared text,
-/// not a `Dialect` method, since neither needs anything dialect
-/// specific beyond the header's own name.
+/// For dialects with no challenge / decode-error shape of their own.
 pub fn missing_header_wire(name: &str) -> Wire {
     Wire::text(
         StatusCode::PAYMENT_REQUIRED,
@@ -67,10 +53,8 @@ pub fn invalid_header_wire(name: &str) -> Wire {
     Wire::text(StatusCode::BAD_REQUEST, format!("invalid {name} header"))
 }
 
-/// Attach a dialect-neutral [`Spent`] to a successful spend's `wire`,
-/// as its body: JSON when `headers`' `Accept` asks for it, CBOR
-/// otherwise. The dialect's own headers stay untouched (the gated app
-/// relays those to the consumer, never this body).
+/// [`Spent`](subbit_gate_dto::Spent) as the body (JSON if `Accept` asks, else
+/// CBOR). Dialect headers stay: the gated app relays those, never this body.
 pub fn with_spent(
     mut wire: Wire,
     keytag: &crate::Keytag,
@@ -107,8 +91,7 @@ pub fn with_spent(
                 HeaderValue::from_static(content_type),
             )
         }
-        // Encoding a `Spent` cannot fail in practice; if it somehow did, the
-        // dialect's own reply is still a valid success.
+        // Can't fail in practice; the dialect's reply is still a valid success.
         None => wire,
     }
 }

@@ -1,6 +1,6 @@
 ---
 title: "subbit tag"
-status: proposed
+status: accepted
 authors: "@waalge"
 date: 2025-02-08
 tags:

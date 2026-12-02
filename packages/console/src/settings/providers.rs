@@ -1,10 +1,6 @@
-//! A labelled store of known providers (plan-subbit-console.md section
-//! F): base_url + a cached `Terms`, re-fetchable on demand (fetching
-//! itself is the caller's job -- this module only stores the result),
-//! and freely editable even after a fetch (`fetched_at` is kept so a
-//! frontend can flag a field that has since drifted from what was last
-//! fetched, but nothing here enforces that -- see section F's
-//! "pre-fills, doesn't lock" resolution).
+//! Labelled known providers: base_url + cached `Terms`. Fetching is the
+//! caller's job. Entries stay editable after a fetch; `fetched_at` lets a
+//! frontend flag drift but nothing enforces it.
 
 use std::collections::BTreeMap;
 
@@ -17,8 +13,7 @@ use crate::Error;
 pub struct ProviderEntry {
     pub base_url: String,
     pub terms: Option<Terms>,
-    /// Unix seconds of the last successful fetch; `None` for an entry
-    /// that was always hand-entered.
+    /// Unix seconds; `None` if always hand-entered.
     pub fetched_at: Option<u64>,
 }
 
@@ -85,8 +80,7 @@ impl Providers {
         Ok(())
     }
 
-    /// Replaces an existing entry (re-fetch, or a manual edit) -- unlike
-    /// `insert`, this is expected to overwrite.
+    /// Overwrites, unlike `insert`.
     pub fn set(&mut self, label: String, entry: ProviderEntry) {
         self.entries.insert(label, entry);
     }
@@ -107,14 +101,8 @@ impl Providers {
         self.entries.iter()
     }
 
-    /// Every entry whose cached `Terms.provider` matches `provider` --
-    /// the lookup a discovered on-chain txo's own `Constants.
-    /// provider` vkh drives, to give it a label/context. Deliberately
-    /// not a single `Option`: one provider key can legitimately back
-    /// more than one labelled service (distinct `Terms`, e.g. different
-    /// catalogs or `close_period`s under the same operator key), so a
-    /// txo's provider key can match several entries here at once --
-    /// this is a many-match query, not a unique lookup.
+    /// Many-match: one provider key can back several labelled services
+    /// (distinct `Terms`).
     pub fn by_provider(&self, provider: &Hash28) -> Vec<(&String, &ProviderEntry)> {
         self.entries
             .iter()

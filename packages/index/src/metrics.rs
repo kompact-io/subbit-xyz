@@ -1,5 +1,4 @@
-//! The index's counters, health signal and `/metrics` body.
-//! See `docs/design/observability.md`.
+//! See docs/design/observability.md.
 
 use std::time::Duration;
 
@@ -7,14 +6,12 @@ use subbit_telemetry::{Heartbeat, Line, Render};
 
 use crate::state::{IndexState, PruneStats};
 
-/// Why a tick rebuilt everything instead of applying a delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebuildReason {
-    /// No state yet (startup), or the checkpoint is the origin.
+    /// No state yet, or the checkpoint is the origin.
     Initial,
-    /// Floe said the checkpoint was rolled back (409).
     RolledBack,
-    /// Floe said the checkpoint is too old or unknown (410).
+    /// Checkpoint too old or unknown to Floe.
     TooOld,
     /// The delta contradicted the cache.
     Inconsistent,
@@ -31,7 +28,6 @@ impl RebuildReason {
     }
 }
 
-/// How a `SearchChannels` request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchOutcome {
     Ok,
@@ -44,14 +40,13 @@ pub enum SearchOutcome {
 pub struct Metrics {
     ticks_ok: Line,
     ticks_err: Line,
-    /// Last tick's duration, millis. A gauge, not a histogram.
+    /// Last tick, millis. A gauge, not a histogram.
     tick_millis: Line,
     rebuild_initial: Line,
     rebuild_rolled_back: Line,
     rebuild_too_old: Line,
     rebuild_inconsistent: Line,
     delta_ticks: Line,
-    /// Rows in the last delta fetch.
     delta_size: Line,
     delta_rows_total: Line,
     read_tx: Line,
@@ -68,7 +63,6 @@ pub struct Metrics {
     /// Channels in the last / all served pages (sum / count = mean).
     page_items_last: Line,
     page_items_total: Line,
-    /// Beats on every successful tick.
     pub last_ok: Heartbeat,
 }
 
@@ -93,7 +87,6 @@ impl Metrics {
         }
     }
 
-    /// A delta fetch of `rows` utxos was applied.
     pub fn delta(&self, rows: usize) {
         self.delta_ticks.inc();
         self.delta_size.set(rows as u64);
@@ -104,7 +97,6 @@ impl Metrics {
         self.read_tx.add(n as u64);
     }
 
-    /// Gauges for the state after an applied tick or prune.
     pub fn state(&self, state: &IndexState) {
         self.partitions.set(state.partition_count() as u64);
         self.known_points.set(state.known_point_count() as u64);
@@ -114,7 +106,6 @@ impl Metrics {
             .set(state.ledger_tip().map_or(0, |t| t.height));
     }
 
-    /// A storage prune was applied.
     pub fn pruned(&self, stats: &PruneStats) {
         self.pruned_items.add(stats.items as u64);
     }

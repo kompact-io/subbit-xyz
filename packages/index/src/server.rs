@@ -1,11 +1,9 @@
-//! `POST /query/search-channels`: json or cbor by `Content-Type` /
-//! `Accept`, over any [`Source`].
+//! `POST /query/search-channels`, json or cbor, over any [`Source`].
 //!
-//! Status codes follow Floe: 410 when none of the client's points is
-//! usable (start from scratch), 503 before the first build, 400 for an
-//! undecodable body, 415 / 406 for an unsupported `Content-Type` /
-//! `Accept`. Response sizes are bounded by paging, so axum's default
-//! body limit applies as is.
+//! Status codes follow Floe: 410 none of the client's points usable, 503
+//! before the first build, 400 undecodable body, 415 / 406 unsupported
+//! `Content-Type` / `Accept`. Paging bounds responses, so axum's default
+//! body limit suffices.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -24,7 +22,6 @@ use crate::state::{IndexState, SearchError};
 const JSON: &str = "application/json";
 const CBOR: &str = "application/cbor";
 
-/// Something that answers `SearchChannels`.
 pub trait Source: Send + Sync + 'static {
     fn search(&self, req: &SearchChannelsRequest) -> Result<SearchChannelsResponse, SearchError>;
 }
@@ -35,7 +32,7 @@ impl Source for RwLock<IndexState> {
     }
 }
 
-/// A fixed answer to every request (the mock server).
+/// The mock server.
 pub struct Fixed(pub SearchChannelsResponse);
 
 impl Source for Fixed {
@@ -60,9 +57,8 @@ pub fn router(source: Arc<dyn Source>, metrics: Arc<Metrics>) -> Router {
         .with_state(App { source, metrics })
 }
 
-/// The index serves public chain data, so it is CORS-open to any origin: the browser
-/// console (subbit-app) reads it directly. A json/cbor POST is not a "simple" request, so
-/// the browser preflights it.
+/// Public chain data, so CORS-open to any origin: the browser console reads
+/// it directly. A json/cbor POST is not "simple", so it is preflighted.
 async fn cors_preflight() -> Response {
     (
         [
@@ -106,13 +102,11 @@ impl Codec {
     }
 }
 
-/// The media type of `Content-Type`, parameters dropped.
 fn media_type(value: &str) -> &str {
     value.split(';').next().unwrap_or("").trim()
 }
 
-/// Response codec: the first supported entry of `Accept` (`*/*` and a
-/// missing header mean the request's own codec).
+/// First supported `Accept` entry; `*/*` or no header means the request's codec.
 fn negotiate(headers: &HeaderMap, request: Codec) -> Option<Codec> {
     let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
         return Some(request);
@@ -201,8 +195,7 @@ async fn search_channels(State(app): State<App>, headers: HeaderMap, body: Bytes
     }
 }
 
-/// Readiness: the first build is done and the last good tick is younger
-/// than `max_age` (two poll intervals).
+/// First build done and last good tick younger than `max_age`.
 #[derive(Clone)]
 pub struct Ready {
     pub state: Arc<RwLock<IndexState>>,
@@ -254,7 +247,6 @@ mod tests {
         }
     }
 
-    /// Always answers with the given error.
     struct Failing(SearchError);
     impl Source for Failing {
         fn search(&self, _: &SearchChannelsRequest) -> Result<SearchChannelsResponse, SearchError> {

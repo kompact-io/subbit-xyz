@@ -2,11 +2,8 @@ pub type Response = super::spec::SettlementResponse<SubbitExtension>;
 
 pub type SubbitExtension = crate::Status;
 
-/// Subbit's neutral `Response` as x402's `SettlementResponse` (the
-/// `PAYMENT-RESPONSE` body). `success` is copied, `error` becomes the
-/// `errorReason` code, and `status` -- which x402 has no field of its own
-/// for -- rides whole in `extensions`. `transaction` is `batch-settlement`'s
-/// commitment identifier; no `payer`, Subbit identifies the payer by `Keytag`.
+/// `status` rides whole in `extensions`. `transaction` is `batch-settlement`'s
+/// commitment id; no `payer`, since the `Keytag` identifies it.
 pub fn to_settlement_response(
     response: crate::Response,
     transaction: String,
@@ -24,11 +21,8 @@ pub fn to_settlement_response(
     }
 }
 
-/// The inverse of [`to_settlement_response`], for everything Subbit's
-/// `Response` carries: `to_settlement_response` then this gives back the
-/// original (`transaction`/`network` are x402's own and have no home in it).
-/// An unrecognized `errorReason` reads as `Error::Other`; absent `extensions`
-/// read as an empty `Status`.
+/// Inverse of [`to_settlement_response`]. An unrecognized `errorReason` reads as
+/// `Error::Other`; absent `extensions` as an empty `Status`.
 pub fn from_settlement_response(response: &Response) -> crate::Response {
     crate::Response {
         success: response.success,

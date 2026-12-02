@@ -1,13 +1,11 @@
-//! Floe utxo -> subbit channel data, with no `cardano-sdk` and no `subbit-tx`.
-//! The validator's hash and the min-ada buffer are supplied by the caller
-//! (`ChannelSpec`), so this crate has no opinion on which validator it is.
+//! Floe utxo -> subbit channel data, without `cardano-sdk` or `subbit-tx`.
+//! The caller names the validator via `ChannelSpec`.
 
 use amaru_kernel::{Address, Credential, StakeReference};
 use floe_dto_http::cardano::Multiasset;
 use floe_dto_http::query::Utxo;
 use subbit_l1_dto::{Asset, Constants, Datum, Stage};
 
-/// What identifies a subbit channel on chain.
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelSpec {
     pub validator_hash: [u8; 28],
@@ -43,10 +41,10 @@ fn hash28(h: impl AsRef<[u8]>) -> Option<[u8; 28]> {
     h.as_ref().try_into().ok()
 }
 
-/// Payment part must specifically be a *Script* credential: a bare hash match
-/// (ignoring Key vs Script) isn't safe to trust.
 type Hash28 = Option<[u8; 28]>;
 
+/// Payment part must be a *Script* credential: a bare hash match (ignoring
+/// Key vs Script) isn't safe to trust.
 fn credentials(addr: &Address) -> Option<(Hash28, Hash28)> {
     let Address::Shelley(s) = addr else {
         return None;
@@ -102,8 +100,8 @@ pub fn parse_channel(utxo: &Utxo, spec: &ChannelSpec) -> Result<ParsedChannel, C
     })
 }
 
-/// The output's native assets must be exactly `expected` (positive quantity)
-/// and nothing else; returns that quantity (0 when `expected` is `None`).
+/// Native assets must be exactly `expected` (positive quantity); returns it
+/// (0 when `None`).
 fn check_value(
     assets: &[Multiasset],
     expected: Option<(&[u8], &[u8])>,

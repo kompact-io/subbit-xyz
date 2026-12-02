@@ -1,5 +1,4 @@
-//! HTTP schemes over a per-target transport (reqwest native, gloo-net
-//! wasm32), each independently usable on either target.
+//! Wire formats over a per-target transport (reqwest native, gloo-net wasm32).
 
 #[cfg(feature = "http-cbor")]
 pub mod cbor;

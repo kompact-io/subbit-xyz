@@ -1,16 +1,6 @@
-//! Resolves a `Constants`' three identity-shaped fields (iou_key,
-//! consumer, provider) into labels this console happens to already
-//! know, for the "at a glance" widget the Channels tab renders per
-//! Constants (see `lineage`'s own doc on why Constants, not keytag, is
-//! the primary grouping level). Provider resolution goes one step
-//! further and reuses `reconcile::reconcile` to say whether a matched
-//! provider's cached Terms is known, and agrees with this Constants.
-//!
-//! Deliberately produces an owned value with no borrow from
-//! `Providers`/`Consumers`/etc (unlike `reconcile::Match<'a>`, which
-//! this builds on): a `Brief` lives inside `lineage::ConstantsLines`,
-//! which in turn is handed back across the wasm boundary as owned
-//! JSON, so nothing here can carry a lifetime into that.
+//! Resolves a `Constants`' iou_key/consumer/provider to known labels for the
+//! Channels tab's per-Constants widget, plus whether matched providers' Terms
+//! agree (via `reconcile`). Owned (no borrows): it crosses the wasm boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,40 +12,16 @@ use crate::{Consumers, IouKeys, Keyring, Providers};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Brief {
-    /// `Consumers::effective`'s label for this Constants' `consumer`
-    /// vkh, if any entry (independent or `Keyring`-derived) matches.
     pub consumer_label: Option<String>,
-    /// `IouKeys::effective`'s label for this Constants' `iou_key`, same
-    /// idea.
     pub iou_key_label: Option<String>,
-    /// Whether this Constants' `consumer`/`iou_key` matches something
-    /// this console's own identity store knows -- `channels::status::
-    /// is_mine`'s exact same decision, not re-derived from the two
-    /// labels above (which, incidentally, would agree -- but this is
-    /// the one place that decision is made, not two).
+    /// Same decision as `channels::status::is_mine`.
     pub mine: bool,
-    /// Whether this console can actually *sign* as this Constants' own
-    /// `consumer` right now -- the one thing that should gate queueing
-    /// a consumer action (`Line::can`'s own buttons), not `mine` (which
-    /// also counts a vkh merely *labelled* via an independent
-    /// `Consumers` entry, with no key behind it at all -- e.g. a CIP-30
-    /// address saved for display after a session that's long since
-    /// disconnected). True iff either:
-    /// - a `Keyring` entry flagged `is_consumer` holds this exact vkh
-    ///   (`Keyring::signing_key_for_consumer`) -- signable with no
-    ///   connection at all, or
-    /// - `active_signer` (the frontend's own currently-connected
-    ///   backend, CIP-30 or embedded -- a session fact `Ctx` can't
-    ///   derive itself, so it's handed in) is this exact vkh.
-    ///
-    /// This is `ui::wasm::submit`'s own two-source witness lookup, not
-    /// a new rule invented here -- see that module's own doc.
+    /// Whether we can sign as `consumer` now: a `Keyring` `is_consumer` entry
+    /// holds the vkh, or `active_signer` (the frontend's connected backend) is
+    /// it. This, not `mine`, gates consumer actions: `mine` also counts a vkh
+    /// that is only labelled.
     pub can_sign: bool,
-    /// Every known provider entry whose cached Terms' `provider` key
-    /// matches this Constants' own `provider` -- a `Vec`, not an
-    /// `Option`, for the same reason `Providers::by_provider` is (one
-    /// provider key can legitimately back more than one labelled
-    /// service).
+    /// Many-match, as `Providers::by_provider`.
     pub provider_matches: Vec<ProviderMatch>,
 }
 
@@ -63,17 +29,12 @@ pub struct Brief {
 pub struct ProviderMatch {
     pub label: String,
     pub base_url: String,
-    /// Whether this entry's Terms has actually been fetched/entered
-    /// yet -- a label can exist with nothing cached behind it still.
+    /// A label can exist with no Terms cached yet.
     pub has_terms: bool,
-    /// Empty iff this entry's Terms (when known) fully agrees with the
-    /// txo's own Constants.
     pub divergences: Vec<Divergence>,
 }
 
 impl Brief {
-    /// Does anyone on this channel -- consumer, iou key or provider -- match
-    /// something this console already knows by label?
     pub fn known(&self) -> bool {
         self.mine
             || self.consumer_label.is_some()
@@ -95,13 +56,11 @@ pub(crate) fn brief(
     Known::new(consumers, iou_keys, keyring).brief(constants, providers, active_signer)
 }
 
-/// Who this console knows, indexed once for many `brief`s (the lineage
-/// view asks for one per channel, thousands of them). Same answers as the
-/// per-call lookups: the first label in `effective` order wins.
+/// Indexed once for many `brief`s (one per channel, thousands). Same answers
+/// as the per-call lookups: first label in `effective` order wins.
 pub(crate) struct Known {
     consumer_labels: BTreeMap<Hash28, String>,
     iou_labels: BTreeMap<VerifyingKey, String>,
-    /// Consumer vkhs a keyring entry can sign for.
     signers: BTreeSet<Hash28>,
 }
 
@@ -130,7 +89,6 @@ impl Known {
     ) -> Brief {
         let consumer_label = self.consumer_labels.get(constants.consumer()).cloned();
         let iou_key_label = self.iou_labels.get(constants.iou_key()).cloned();
-        // `is_mine`: the consumer or the iou key is one we know.
         let mine = consumer_label.is_some() || iou_key_label.is_some();
         let can_sign = self.signers.contains(constants.consumer())
             || active_signer == Some(*constants.consumer());
@@ -249,11 +207,7 @@ mod tests {
         assert_eq!(b.consumer_label, Some("alice".to_string()));
         assert_eq!(b.iou_key_label, Some("alice-iou".to_string()));
         assert!(b.mine);
-        // An *independent* Consumers entry is just a labelled vkh --
-        // no signing key behind it (this test's own `keyring` is
-        // empty), and no active signer was handed in either. `mine`
-        // says "we recognize this"; `can_sign` says "we could actually
-        // sign for it right now" -- they diverge here on purpose.
+        // Independent entry, no key, no active signer: `mine` but not `can_sign`.
         assert!(!b.can_sign);
     }
 
@@ -262,8 +216,7 @@ mod tests {
         let consumers = Consumers::default();
         let iou_keys = IouKeys::default();
         let mut keyring = Keyring::default();
-        // The vkh comes from whatever key `generate` actually minted --
-        // flagged `is_consumer` keys don't get to pick their own vkh.
+        // Flagged keys don't pick their own vkh.
         let consumer_vkh = keyring
             .generate("k".to_string(), true, false, false, &consumers, &iou_keys)
             .unwrap()

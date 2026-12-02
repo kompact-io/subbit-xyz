@@ -11,7 +11,6 @@ use subbit_l1_dto::Stage;
 use crate::chain::Chain;
 use crate::identity;
 
-/// Every utxo at the validator address, and which of them are this run's.
 pub struct Census {
     pub total: usize,
     pub ours: Vec<subbit_tx::Channel>,
@@ -48,7 +47,6 @@ impl Census {
         })
     }
 
-    /// The `channels` event.
     pub fn report(&self) {
         let (mut opened, mut closed, mut settled) = (0, 0, 0);
         for channel in &self.ours {

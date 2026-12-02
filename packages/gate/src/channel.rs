@@ -16,12 +16,9 @@ pub enum Error {
     OldIou,
     #[error("iou invalid")]
     InvalidIou,
-    /// No on-chain backing known for this channel (yet): nothing to cover
-    /// any iou with. The wire's `NoChannel`.
+    /// The wire's `NoChannel`.
     #[error("no backing")]
     NoBacking,
-    /// The iou or spend exceeds what's backed/committed. The wire's own
-    /// `InsufficientFunds`.
     #[error("insufficient funds")]
     InsufficientFunds,
 }
@@ -39,19 +36,14 @@ impl Backing {
         Self { amount, subbed }
     }
 
-    /// Whether a cumulative `committed` is covered by what's on chain: the
-    /// part not already `subbed` must sit strictly inside `amount`.
+    /// `committed` is cumulative, so the `subbed` part is discounted.
     pub fn backs(&self, committed: u64) -> bool {
         committed.saturating_sub(self.subbed) < self.amount
     }
 }
 
-/// The mutable state of a channel, everything except its identity.
-///
-/// A channel is identified externally by a `Keytag` (`VerifyingKey` + `Tag`),
-/// which is *not* stored here: it's the db key this value lives under.
-/// Nothing on `Channel` needs it, signature verification (`verify_iou`) is
-/// the caller's job, done before `apply_iou` is called.
+/// Stored under its `Keytag`, which it does not hold. Signature checks are
+/// the caller's job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct Channel {
     #[n(0)]
@@ -69,10 +61,8 @@ pub struct Channel {
     #[n(4)]
     aux: Aux,
 
-    /// TxO refs the index service's lineage report said are safe to
-    /// settle (`subbit_gate::index_output`'s own doc) -- `None`
-    /// means no `Output` has covered this channel yet, `Some(vec![])`
-    /// means one has and found nothing safe to settle right now.
+    /// From `index_output`. `None`: no `Output` has covered this channel
+    /// yet; `Some(vec![])`: one has, and nothing is safe right now.
     #[n(5)]
     safe_to_settle: Option<Vec<OutputReference>>,
 }
@@ -162,19 +152,15 @@ impl Channel {
         self.spendable().is_some_and(|spendable| spendable >= cost)
     }
 
-    /// Replace/top-up the channel's backing.
     pub fn apply_backing(&mut self, backing: Option<Backing>) {
         self.backing = backing;
     }
 
-    /// Replace the channel's `safe_to_settle` set.
     pub fn apply_safe_to_settle(&mut self, safe_to_settle: Option<Vec<OutputReference>>) {
         self.safe_to_settle = safe_to_settle;
     }
 
-    /// Apply an already-verified `Iou`, replacing the current one if it's
-    /// newer. Callers must have called `verify_iou` first, this doesn't
-    /// check the signature itself.
+    /// Caller must `verify_iou` first. Returns the increase.
     pub fn apply_iou(&mut self, iou: Iou) -> Result<u64, Error> {
         self.try_active()?;
         let curr = self.iou().map_or(0, |x| x.amount());
@@ -192,7 +178,6 @@ impl Channel {
         Ok(delta)
     }
 
-    /// Commit `cost` against the channel if it's backed.
     pub fn apply_spend(&mut self, cost: u64) -> Result<(), Error> {
         self.try_active()?;
         if !self.can_spend(cost) {
@@ -202,7 +187,6 @@ impl Channel {
         Ok(())
     }
 
-    /// Refund `amount` off the running spent total, floored at zero.
     pub fn apply_refund(&mut self, amount: u64) {
         self.spent = self.spent.saturating_sub(amount);
     }
@@ -217,34 +201,23 @@ impl Channel {
     }
 }
 
-/// A channel's state as seen by an external actor deciding whether to
-/// act on it (e.g. a provider tx service deciding to `Sub`/`Settle`) --
-/// just enough to decide, not the full `Channel`.
+/// What an external actor (e.g. a provider tx service) needs to decide on
+/// `Sub`/`Settle`.
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, PartialEq)]
 pub struct ChannelSummary {
     #[n(0)]
     pub is_active: bool,
     #[n(1)]
     pub iou: Option<Iou>,
-    /// Flattened from `Channel::safe_to_settle`'s `Option<Vec<_>>`:
-    /// an external reader has no use for "no `Output` has covered
-    /// this channel yet" versus "one has, and found nothing" -- both
-    /// mean the same thing to it, nothing known safe to settle.
+    /// Flattened: `None` and empty mean the same to an external reader.
     #[n(2)]
     pub safe_to_settle: Vec<OutputReference>,
-    /// `None` here means the index's lineage found no open line to
-    /// back this channel with -- a `Closed` on-chain UTxO is then
-    /// uncontested (nothing else is claiming to be the live backing),
-    /// so it's as safe to settle as if its own `txo_ref` were in
-    /// `safe_to_settle` directly. See `subbit_claim::decide`'s own use
-    /// of this.
+    /// `None`: no open line backs the channel, so a `Closed` UTxO is
+    /// uncontested and as safe to settle as if listed in `safe_to_settle`
+    /// (see `subbit_claim::decide`).
     #[n(3)]
     pub backing: Option<Backing>,
 }
-
-// ---------------------------------------------------------------------------
-// redb
-// ---------------------------------------------------------------------------
 
 impl RedbValue for Channel {
     type SelfType<'a> = Channel;
@@ -256,7 +229,7 @@ impl RedbValue for Channel {
     where
         Self: 'a,
     {
-        // NOTE: infallible by redb's trait contract.
+        // redb's trait is infallible.
         postcard::from_bytes(data).expect("server::channel: invalid postcard for Channel")
     }
     fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
@@ -307,7 +280,6 @@ mod tests {
             channel.apply_iou(iou(1_200)),
             Err(Error::InsufficientFunds)
         ));
-        // The rejected iou is not remembered.
         assert_eq!(channel.iou().map(|x| x.amount()), Some(1_199));
     }
 

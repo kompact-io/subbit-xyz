@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::limiter::action;
 
-/// Cost per action against a shared pool.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Encode, Decode)]
 pub struct Config {
     #[n(0)]

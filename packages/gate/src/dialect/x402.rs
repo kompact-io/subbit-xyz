@@ -1,8 +1,5 @@
-//! x402's dialect: `PAYMENT-SIGNATURE` in (base64 JSON `Request`),
-//! `PAYMENT-REQUIRED`/`PAYMENT-RESPONSE` out (base64 JSON
-//! `Require`/`Response`), all headers, no body either
-//! direction. All of `Ctx::handle_spend`/`Ctx::handle_refund`'s
-//! orchestration lives on `Ctx`, not here.
+//! `PAYMENT-SIGNATURE` in, `PAYMENT-REQUIRED`/`PAYMENT-RESPONSE` out:
+//! base64 JSON, headers only, no body either way.
 
 use base64::Engine;
 use http::StatusCode;
@@ -20,8 +17,7 @@ use crate::{
     wire::{self, Wire},
 };
 
-/// x402 v2's three HTTP headers (`specs/transports-v2/http.md`'s own
-/// "Header Summary"), standard (padded) base64 JSON each way.
+/// x402 v2 headers (`specs/transports-v2/http.md`), padded base64 JSON.
 const PAYMENT_SIGNATURE_HEADER: &str = "PAYMENT-SIGNATURE";
 const PAYMENT_REQUIRED_HEADER: &str = "PAYMENT-REQUIRED";
 const PAYMENT_RESPONSE_HEADER: &str = "PAYMENT-RESPONSE";
@@ -37,13 +33,8 @@ impl Dialect for X402 {
         wire::has_header(headers, PAYMENT_SIGNATURE_HEADER)
     }
 
-    /// Decodes the envelope and checks `accepted` against `quote`
-    /// (same scheme, network, and script this provider is currently
-    /// offering for the url): a stale or mismatched echo is rejected
-    /// here, same as a malformed envelope. `accepted.amount` itself is
-    /// never checked against `quote.cost`: what this spend/refund
-    /// actually costs is resolved server-side off `Catalog`, by `Ctx`,
-    /// after `decode` returns.
+    /// `accepted.amount` is never checked: `Ctx` resolves the real cost
+    /// from the catalog.
     fn decode(&self, headers: &http::HeaderMap, quote: Quote) -> Result<Payload, Wire> {
         let envelope = headers
             .get(PAYMENT_SIGNATURE_HEADER)
@@ -53,9 +44,8 @@ impl Dialect for X402 {
 
         match envelope {
             Some(envelope) if accepted_matches(&envelope.accepted, &quote) => Ok(envelope.payload),
-            // x402 answers every payment failure with a 402: a malformed or stale
-            // envelope gets a fresh challenge (current terms in `accepts`) saying why,
-            // which is also exactly what a client with stale terms needs.
+            // Every payment failure is a 402; a fresh challenge also fixes
+            // a client with stale terms.
             _ => Err(required(
                 quote,
                 None,
@@ -106,11 +96,8 @@ impl Dialect for X402 {
         )
     }
 
-    /// On `InsufficientFunds` with a channel to report on, this is a
-    /// corrective `PAYMENT-REQUIRED` (same shape as `challenge`,
-    /// `current` folded in) so the client can size its next attempt;
-    /// anything else is a plain failed `Response`, no
-    /// commitment identifier (nothing was committed).
+    /// `InsufficientFunds` with `current`: a corrective `PAYMENT-REQUIRED`.
+    /// Else a failed `Response` with no commitment identifier.
     fn error(&self, err: Error, quote: Quote, current: Option<ChannelStatus>) -> Wire {
         match (err, current) {
             (Error::InsufficientFunds, Some(status)) => required(
@@ -135,20 +122,13 @@ impl Dialect for X402 {
     }
 }
 
-/// `accepted` must name this provider's own scheme, network, and
-/// script, the same ones `required` just advertised (or would, for
-/// this url): nothing here checks `accepted.amount` against
-/// `quote.cost`, that's not a decode-time concern, see `decode`'s own
-/// doc comment.
 fn accepted_matches(accepted: &SubbitAccept, quote: &Quote) -> bool {
     accepted.scheme == SCHEME
         && accepted.network == quote.terms.network.to_caip2()
         && accepted.pay_to == quote.terms.script.to_string()
 }
 
-/// The 402 signal itself: a fresh challenge (`channel_status: None`,
-/// nothing to report on yet), or resent corrective, when a `voucher`/
-/// `deposit`'s cumulative amount didn't match the provider's record.
+/// A fresh challenge (`channel_status: None`) or a corrective one.
 fn required(quote: Quote, channel_status: Option<ChannelStatus>, error: Option<String>) -> Wire {
     let accept = SubbitAccept::new(
         quote.terms,
@@ -178,10 +158,6 @@ fn required(quote: Quote, channel_status: Option<ChannelStatus>, error: Option<S
     )
 }
 
-/// Builds and encodes a `Response` (see
-/// `subbit_l2_dto::dialect::x402::settlement`'s own doc comment for
-/// why `status` rides in `extensions` while `success`/`error` sit on
-/// the envelope directly).
 fn settlement_wire(
     status_code: StatusCode,
     transaction: String,
@@ -193,9 +169,6 @@ fn settlement_wire(
     header_wire(status_code, PAYMENT_RESPONSE_HEADER, &settlement_response)
 }
 
-/// Base64 JSON into `name`, empty body: the wire shape every response
-/// here uses, success or failure alike (see this module's own doc
-/// comment for why).
 fn header_wire(status: StatusCode, name: &'static str, body: &impl serde::Serialize) -> Wire {
     let encoded = match serde_json::to_vec(body) {
         Ok(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -305,11 +278,7 @@ mod tests {
         }
     }
 
-    /// Matches `test_terms()`'s own scheme/network/script: any test
-    /// using `test_terms()` (every `ctx*` helper above does) can pay
-    /// under this accept and pass `accepted_matches`. `amount` isn't
-    /// checked at decode time (see `decode`'s own doc comment), so an
-    /// arbitrary placeholder is fine here.
+    /// Matches `test_terms()`; `amount` is an unchecked placeholder.
     fn accepted() -> SubbitAccept {
         SubbitAccept::new(&test_terms(), "0".to_string(), 60, None)
     }
@@ -364,8 +333,7 @@ mod tests {
         let tag = Tag::from(b"t".to_vec());
         ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 100);
 
-        // The payload's own cumulative amount must exceed what's already
-        // committed (100), an Iou never decreases, see `OldIou`.
+        // Must exceed the committed 100 (see `OldIou`).
         let tbs = subbit_core::TagTbs::new(tag.clone(), 120).to_vec();
         let signature = Signature::from(cryptoxide::ed25519::signature(&tbs, &sk));
         let payload = Payload::ById {

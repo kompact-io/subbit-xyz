@@ -1,12 +1,5 @@
-//! The claim service: one poller that turns this provider's channels' IOUs into `Sub`/
-//! `Settle` txs.
-//!
-//! The service holds exactly one [`Lifecycle`] for its whole life: built at startup, never
-//! rebuilt. It owns the queue, the tx being built, and every tx sent and not yet final. A
-//! tick only refreshes the lifecycle's view of our channels, stages what it decides
-//! (a fresher want for a channel replaces the staged one), and then drives the lifecycle
-//! until the next tick is due: building, signing, submitting, rechecking and observing all
-//! happen in that drive. See `docs/design/submit-lifecycle.md`.
+//! The claim service: polls this provider's channels and turns IOUs into `Sub`/`Settle`
+//! txs through one lifelong [`Lifecycle`]. See docs/design/submit-lifecycle.md.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -55,6 +48,11 @@ enum Command {
     Init,
     /// Run the claiming poller
     Run,
+    /// Print this service's own wallet address and the fuel it keeps there, as one JSON
+    /// line: `{"address", "utxos", "lovelace"}`. `utxos` plain utxos of at least `lovelace`
+    /// each let it build (and collateralise) that many batches at once. Reads only the
+    /// config: no chain access.
+    Fuel,
 }
 
 fn now() -> subbit_core::Instant {
@@ -65,10 +63,8 @@ fn now() -> subbit_core::Instant {
     subbit_core::Instant::from_millis(ms)
 }
 
-/// Why a tick stopped before deciding. Each is a `warn` and a retry
-/// next tick; readiness goes 503 once they persist past two poll
-/// intervals. A tx that does not go out is not a tick failure: the
-/// lifecycle keeps it and reports what happened to it.
+/// Warned and retried next tick; readiness fails after two poll intervals. A tx that
+/// does not go out is the lifecycle's to report, not a tick failure.
 #[derive(Debug, thiserror::Error)]
 enum TickError {
     #[error("searching Floe: {0}")]
@@ -79,19 +75,16 @@ enum TickError {
     Stage(anyhow::Error),
 }
 
-/// The service: one [`Lifecycle`] for its whole life, with the wallet and Floe connections
-/// it is driven through.
 struct Claimer {
     /// Channel search.
     floe: FloeClient,
-    /// The driver's backend: reads what the chain shows about what we sent.
+    /// The driver's view of what we sent.
     backend: FloeClient,
     client: Client,
     keyring: Keyring,
-    /// This service's own wallet: pays fees, supplies collateral, signs, submits.
     wallet: Embedded<FloeClient>,
     clock: Clock,
-    /// Built once, kept for the service's life: never replaced per tick.
+    /// Never replaced per tick.
     lifecycle: Lifecycle,
     decision_cfg: DecisionConfig,
     poll_interval: StdDuration,
@@ -113,8 +106,7 @@ impl Claimer {
             })
             .collect();
 
-        // The view the lifecycle works from: every channel of ours, including those a sent
-        // tx spends (it must still know them to follow that tx).
+        // Includes channels a sent tx spends: the lifecycle must still know them.
         let outputs: BTreeMap<_, _> = utxos
             .iter()
             .filter_map(|utxo| floe::to_input_output(utxo).ok())
@@ -157,8 +149,8 @@ impl Claimer {
         Ok(())
     }
 
-    /// Builds, signs, submits, rechecks and observes until the next tick is due. Runs after
-    /// every tick, failed or not: what was already sent is still followed.
+    /// Until the next tick is due. Runs after every tick, failed or not, so sent txs are
+    /// still followed.
     async fn drive(&mut self) {
         let until = Until::Deadline(self.clock.now() + self.poll_interval);
         let keyring = &self.keyring;
@@ -205,7 +197,6 @@ fn report_note(metrics: &Metrics, note: Note) {
     }
 }
 
-/// Turns what the lifecycle reports into metrics and logs.
 fn report_event(metrics: &Metrics, event: Event) {
     match event {
         Event::Accepted { id } => {
@@ -223,7 +214,10 @@ fn report_event(metrics: &Metrics, event: Event) {
                 height,
                 footprint,
             });
-            debug!(%id, height, depth, ?footprint, "claim batch in a block");
+            debug!(
+                %id, height, depth, size = footprint.size, steps = footprint.steps,
+                mem = footprint.mem, fee = footprint.fee, "claim batch in a block"
+            );
         }
         Event::RolledBack { id } => {
             metrics.rolled_back(id);
@@ -236,7 +230,7 @@ fn report_event(metrics: &Metrics, event: Event) {
         Event::Dead { id, inputs, .. } => {
             metrics.dead();
             warn!(
-                %id, ?inputs,
+                %id, inputs = %lifecycle::log_inputs(&inputs),
                 "claim batch can no longer land -- an input (channel or fuel) was spent by \
                  another tx; its claims are staged again"
             );
@@ -262,17 +256,17 @@ fn report_event(metrics: &Metrics, event: Event) {
             info!(%id, %message, "node busy or unreachable -- submitting the claim batch again later")
         }
         Event::Scrapped { id, why } => {
-            warn!(%id, ?why, "next-in-line claim batch scrapped; its claims are staged again")
+            warn!(%id, why = %why.log(), "next-in-line claim batch scrapped; its claims are staged again")
         }
         Event::Orphaned { id, message } => warn!(
             %id, %message,
             "claim batch is out of the mempool and the node will not take it back"
         ),
-        other => debug!(event = ?other, "lifecycle"),
+        other => debug!(event = %other.log(), "lifecycle"),
     }
 }
 
-/// Readiness: the last completed tick is younger than two poll intervals.
+/// Ready while the last completed tick is younger than `max_age`.
 #[derive(Clone)]
 struct Ready {
     metrics: Arc<Metrics>,
@@ -303,6 +297,24 @@ impl Cli {
         let network_parameters = config.network_parameters();
         let network_id = network_parameters.network_id;
 
+        if let Command::Fuel = self.command {
+            let key: SigningKey = config.wallet_key.clone().into();
+            let address = subbit_wallet::derive_address(
+                network_id,
+                &subbit_wallet::credential_of(key.to_verification_key()),
+                None,
+            );
+            println!(
+                "{}",
+                serde_json::json!({
+                    "address": address.to_string(),
+                    "utxos": config.build_config.fuel_utxos,
+                    "lovelace": config.build_config.fuel_lovelace(),
+                })
+            );
+            return Ok(());
+        }
+
         let wallet_signing_key: SigningKey = config.wallet_key.clone().into();
         let wallet_pay_hash =
             <[u8; 28]>::from(Hash::<28>::new(wallet_signing_key.to_verification_key()));
@@ -313,8 +325,7 @@ impl Cli {
             "no signing keys configured -- subbit-claim needs at least the provider's own key"
         );
 
-        // Separate connections: the client is `&mut`, and the wallet, the
-        // driver backend and channel search each hold theirs.
+        // One connection each: the client is `&mut`.
         let mut floe = config.floe.connect().await.context("connecting to Floe")?;
         let backend = config.floe.connect().await.context("connecting to Floe")?;
         let wallet = Embedded::new(
@@ -338,7 +349,7 @@ impl Cli {
             .await
             .context("looking up subbit validator reference script")?
             .context(
-                "no subbit validator reference script tracked yet -- upload one first (e.g. via subbit-cli)",
+                "no subbit validator reference script tracked yet -- upload one first (e.g. `subbit-console reference upload`)",
             )?;
 
         let metrics = Arc::new(Metrics::default());

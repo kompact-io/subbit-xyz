@@ -76,10 +76,9 @@ impl From<CoreError> for Reject {
     }
 }
 
-/// Why a consumer's L2 loop ended. Always terminal.
+/// Why a consumer's L2 loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// The amount cutoff was reached.
     Cutoff,
     /// `Inactive`: gate saw the on-chain `Close`.
     Closed,
@@ -87,10 +86,8 @@ pub enum StopReason {
     Completed,
     /// `MutualNotSupported`: a dialect mismatch no retry fixes.
     Unsupported,
-    /// Too many consecutive counted failures.
     TooManyFailures,
-    /// The consumer staged its L1 `Close`: the loop stops issuing and ends once its in-flight
-    /// requests are done.
+    /// The consumer staged its L1 `Close`; in-flight requests finish first.
     Closing,
 }
 
@@ -113,11 +110,8 @@ impl StopReason {
 /// `spent_funds`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tally {
-    /// Accepted spends.
     pub ious: u64,
-    /// The latest IOU amount the stamp holds.
     pub committed: u64,
-    /// What the stamp believes it has spent.
     pub spent: u64,
     pub errors: BTreeMap<Reject, u64>,
     /// The most requests seen outstanding at once. 1 for a consumer that never overlaps.
@@ -125,7 +119,6 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// Counts one outcome, and takes the stamp's view of its funds as of that reply.
     pub fn record(&mut self, outcome: Result<(), Reject>, committed: u64, spent: u64) {
         match outcome {
             Ok(()) => self.ious += 1,
@@ -135,10 +128,8 @@ impl Tally {
         self.spent = spent;
     }
 
-    /// As `record`, for a consumer with several requests in flight, where the stamp's own
-    /// `spent` is only an upper bound until it is quiet: `spent` is instead the sum of the
-    /// costs of the requests served, a fact the consumer has exactly. `committed` only grows,
-    /// whatever order replies are read in.
+    /// For several requests in flight, where the stamp's `spent` is only an upper bound:
+    /// `spent` sums the served costs instead. `committed` only grows, whatever the reply order.
     pub fn record_served(&mut self, outcome: Result<(), Reject>, committed: u64, cost: u64) {
         match outcome {
             Ok(()) => {
@@ -150,15 +141,8 @@ impl Tally {
         self.committed = self.committed.max(committed);
     }
 
-    /// Notes `n` requests outstanding at once.
     pub fn observe_in_flight(&mut self, n: u64) {
         self.peak_in_flight = self.peak_in_flight.max(n);
-    }
-
-    /// Funds still spendable under the latest IOU.
-    #[allow(dead_code)] // for behaviours to read; none does yet
-    pub fn spendable(&self) -> u64 {
-        self.committed.saturating_sub(self.spent)
     }
 
     pub fn ko(&self) -> u64 {
@@ -170,7 +154,6 @@ impl Tally {
         self.ious + self.ko()
     }
 
-    /// Adds `other` in, for totals over many consumers.
     pub fn merge(&mut self, other: &Tally) {
         self.ious += other.ious;
         self.committed = self.committed.saturating_add(other.committed);
@@ -206,7 +189,7 @@ mod tests {
         let mut t = Tally::default();
         t.record(Ok(()), 100, 70);
         t.record(Err(Reject::InsufficientFunds), 100, 100);
-        assert_eq!((t.committed, t.spent, t.spendable()), (100, 100, 0));
+        assert_eq!((t.committed, t.spent), (100, 100));
     }
 
     #[test]

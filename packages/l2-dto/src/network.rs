@@ -14,12 +14,8 @@ pub enum Network {
 }
 
 impl Network {
-    /// This network's CIP-34 ("Chain ID Registry",
-    /// https://github.com/cardano-foundation/CIPs/tree/master/CIP-0034)
-    /// string: `cip34:{NetworkId}-{NetworkMagic}`, from CIP-34's own
-    /// registry.json. x402's own Cardano `exact` scheme spec accepts
-    /// this as an input alias for `to_caip2`'s canonical id, not as
-    /// the canonical form itself (poor devex: not human-readable).
+    /// CIP-34 `cip34:{NetworkId}-{NetworkMagic}`. x402's Cardano `exact` spec accepts it
+    /// only as an input alias for `to_caip2`.
     pub fn to_cip34(&self) -> String {
         match self {
             Network::Mainnet => "cip34:1-764824073",
@@ -29,13 +25,8 @@ impl Network {
         .to_string()
     }
 
-    /// This network's CAIP-2 ("Blockchain ID Specification",
-    /// https://github.com/ChainAgnostic/CAIPs/blob/main/CAIPs/caip-2.md)
-    /// string. `cardano` has no CASA-registered namespace, so there's
-    /// no strictly "canonical" CAIP-2 form for it; x402's own Cardano
-    /// `exact` scheme spec settles on these human-readable ids as the
-    /// canonical one it advertises, over `to_cip34`'s own (also valid)
-    /// numeric form, on developer-experience grounds.
+    /// CAIP-2 id. `cardano` has no CASA namespace; these readable ids are the canonical
+    /// form x402's Cardano `exact` spec advertises.
     pub fn to_caip2(&self) -> String {
         match self {
             Network::Mainnet => "cardano:mainnet",

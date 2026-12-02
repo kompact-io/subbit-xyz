@@ -37,8 +37,7 @@ impl Cli {
         let config: Config = sources.load().expect("failed to load config");
 
         let server_conf = pingora::server::configuration::ServerConf {
-            // Pingora's own default is 300s -- nothing here holds a
-            // long-lived connection worth draining that long for.
+            // Pingora defaults to 300s; nothing here is worth draining that long.
             grace_period_seconds: Some(1),
             graceful_shutdown_timeout_seconds: Some(1),
             ..Default::default()

@@ -1,4 +1,4 @@
-/// Length in bytes of the MAC key//! MAC using BLAKE3's keyed hash, truncated to 20 bytes.
+//! BLAKE3 keyed hash, truncated to 20 bytes.
 use std::ops::Deref;
 
 use minicbor::{Decode, Encode};
@@ -65,10 +65,7 @@ impl PartialEq for Signature {
     }
 }
 
-/// Pre-keyed MAC service; reuse one instance to sign and verify.
-///
-/// The keyed hasher is built once from `key` and cloned per call, avoiding
-/// re-deriving the key schedule on every `sign`/`verify`.
+/// Keyed hasher built once and cloned per call, skipping key setup.
 #[derive(Debug, Clone)]
 pub struct Mac(blake3::Hasher);
 

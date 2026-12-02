@@ -1,6 +1,6 @@
 ---
 title: "Mutual txs"
-status: proposed
+status: accepted
 authors: "@waalge"
 date: 2025-02-05
 tags:

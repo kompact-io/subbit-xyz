@@ -1,9 +1,6 @@
-//! Cost of folding an IOU and its spend into one `Db` merge
-//! (`apply_iou_and_spend`) versus the old two merges
-//! (`apply_iou` then `apply_spend`), uncontended and contended, plus
-//! the cost of `verify_iou` for scale.
-//!
-//! IOUs are unverified (zero signature): `Db` never checks signatures.
+//! One merge (`apply_iou_and_spend`) vs two (`apply_iou`, `apply_spend`),
+//! uncontended and contended, with `verify_iou` for scale. IOUs carry a zero
+//! signature: `Db` never checks them.
 //!
 //! Run with: `cargo bench -p subbit-gate --bench iou_spend`
 use std::{
@@ -54,8 +51,7 @@ fn open_db(keys: usize) -> (NamedTempFile, Db, Vec<Keytag>) {
     let file = NamedTempFile::new().unwrap();
     let db = Db::open(db::Config {
         db_path: file.path().to_str().unwrap().to_string(),
-        // Exposure checkpoints are a separate durability mechanism,
-        // off here so only the merge path is measured.
+        // Exposure checkpoints off: measure the merge path only.
         exposure: ExposureConfig {
             max_cumulative_exposure: u64::MAX,
             single_write_threshold: u64::MAX,
@@ -168,10 +164,8 @@ fn verify(c: &mut Criterion) {
     g.finish();
 }
 
-/// `threads` hammering `CONTENDED_KEYS` channels for `RUN_DURATION`.
-/// IOU amounts come from a shared per-key counter; a thread that loses
-/// the race (`OldIou`) draws a fresh amount and retries, and only
-/// completed requests count.
+/// IOU amounts come from a shared per-key counter; a thread losing the race
+/// (`OldIou`) retries with a fresh amount. Only completed requests count.
 fn contended_run(f: fn(&Db, &Keytag, u64) -> Result<(), ()>, threads: usize) -> (u64, u64) {
     let (_file, db, keys) = open_db(CONTENDED_KEYS);
     let counters: Vec<AtomicU64> = (0..CONTENDED_KEYS).map(|_| AtomicU64::new(BASE)).collect();

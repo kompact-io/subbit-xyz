@@ -1,4 +1,3 @@
-//! Config for the echo client.
 use serde::{Deserialize, Serialize};
 use subbit_stamp::local;
 
@@ -13,11 +12,9 @@ pub enum Dialect {
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub base_url: String,
-    /// Which wire dialect to meter requests under. Only read when
-    /// `subbit` is present.
+    /// Only read when `subbit` is present.
     pub dialect: Dialect,
-    /// Present => requests are metered through the stamp middleware.
-    /// Absent => plain requests.
+    /// Absent: plain requests.
     pub subbit: Option<local::Config>,
 }
 
@@ -34,7 +31,6 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Write a starter config to `path`.
     pub fn write_default(path: &std::path::Path) -> anyhow::Result<()> {
         let toml = toml::to_string_pretty(&Self::default())?;
         std::fs::write(path, toml)?;
