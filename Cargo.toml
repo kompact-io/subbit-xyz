@@ -82,7 +82,6 @@ reqwest = "0.13"
 reqwest-middleware = "0.5.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 thiserror = { version = "2.0.17", default-features = false }
 tokio = { version = "1.52.3" }
 toml = "1.1.4"
