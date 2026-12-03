@@ -6,8 +6,8 @@
 # Nix's sandboxed build. Instead this drives the same two steps by hand:
 # `cargo build --target wasm32-unknown-unknown`, then `wasm-bindgen-cli`
 # (which must be the *exact* same version as the `wasm-bindgen` crate in
-# `Cargo.lock` -- see ipetkov/crane#354 -- hence the workspace pins
-# `wasm-bindgen = "=0.2.127"` to match nixpkgs' `wasm-bindgen-cli`).
+# `Cargo.lock` -- see ipetkov/crane#354; `nix/wasm-bindgen-cli.nix` pins
+# the CLI to that locked crate version).
 {
   lib,
   pkgs,

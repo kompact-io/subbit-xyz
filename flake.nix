@@ -38,7 +38,7 @@
         inputs.rust-flake.flakeModules.nixpkgs
         inputs.process-compose-flake.flakeModule
       ];
-      systems = ["x86_64-linux" "aarch64-darwin"];
+      systems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
       perSystem = {
         lib,
         config,
@@ -47,6 +47,7 @@
         ...
       }: let
         clang-unwrapped = pkgs.llvmPackages_latest.clang-unwrapped;
+        wasmBindgenCli = import ./nix/wasm-bindgen-cli.nix {inherit lib pkgs;};
 
         gitHash = self.shortRev or self.dirtyShortRev or "unknown";
         devShell = {
@@ -68,7 +69,7 @@
               clang-unwrapped
               pkgs.cargo-machete
               pkgs.wasm-pack
-              pkgs.wasm-bindgen-cli
+              wasmBindgenCli
               # CONSOLE WEB UI (Vue + Vite + PWA; npm deps live in packages/app)
               pkgs.nodejs_24
               # headless browser for packages/app/test/e2e.mjs
@@ -101,15 +102,18 @@
           inherit lib pkgs;
           craneLib = config.rust-project.crane-lib;
           src = config.rust-project.src;
-          wasmBindgenCli = pkgs.wasm-bindgen-cli;
+          inherit wasmBindgenCli;
           ccWasm32 = lib.getExe' clang-unwrapped "clang";
         };
-        consoleWwwNix = import ./nix/console-www.nix {
-          inherit lib pkgs;
+        consoleWasmNix = import ./nix/console-wasm.nix {
           craneLib = config.rust-project.crane-lib;
           src = config.rust-project.src;
-          wasmBindgenCli = pkgs.wasm-bindgen-cli;
           ccWasm32 = lib.getExe' clang-unwrapped "clang";
+        };
+        appWww = import ./nix/app-www.nix {
+          inherit lib pkgs;
+          consoleWasm = consoleWasmNix.consoleWasm;
+          inherit wasmBindgenCli;
         };
         canaryStack = import ./nix/canary-stack.nix {
           inherit lib pkgs;
@@ -122,8 +126,8 @@
           aiken-plutus-json-is-up-to-date = aikenNix.plutusJsonIsUpToDate;
         };
         packages.echo-www = echoWwwNix;
-        packages.console-www = consoleWwwNix.combined;
-        packages.subbit-console-wasm = consoleWwwNix.consoleWasm;
+        packages.subbit-app = appWww;
+        packages.subbit-console-wasm = consoleWasmNix.consoleWasm;
         packages.canary-stats = import ./nix/canary-stats.nix {
           inherit pkgs;
           page = ./stack/canary-stats/index.html;
@@ -284,6 +288,15 @@
         };
       };
       flake = {
+        nixosModules.provider-services = import ./nix/nixos/provider-services.nix {inherit self;};
+        nixosModules.colocated-provider = {
+          imports = [
+            self.nixosModules.provider-services
+            (import ./nix/nixos/colocated-provider.nix)
+          ];
+        };
+        nixosModules.echo = import ./nix/nixos/echo.nix {inherit self;};
+        nixosModules.console-web = import ./nix/nixos/console-web.nix {inherit self;};
       };
     };
 }

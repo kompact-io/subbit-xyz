@@ -55,6 +55,13 @@ $ tree -L 1
 
 `canary` runs against the provider stack `canary-stack`; see `stack/README.md`.
 
+## Deployment
+
+The flake provides NixOS modules for independently running provider services,
+an optional colocated provider profile, and the Echo demo. It also builds the
+console as a static PWA package. See [`deploy/README.md`](deploy/README.md) for
+module usage and host-owned networking, TLS, and secret-file setup.
+
 ## Using Subbit.xyz
 
 If you think Subbit.xyz is a good fit for your needs, please get in touch via

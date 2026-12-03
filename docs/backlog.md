@@ -101,7 +101,6 @@ Blocks production.
 - **e2e:** a mock `/query/search-channels`; then rationalise `test/e2e.mjs`: harness as real
   functions, independent files from fixture stores, a Vitest tier for pure JS, `data-testid`
   hooks, conditions instead of sleeps, real Floe as a separate opt-in job, a flake check.
-- **Nix build of the Vite app:** `nix/console-www.nix` builds the wasm only.
 - **PWA:** icons 192/512/maskable, a real install and offline test; dark-mode and tablet checks.
 - **Engine ports.** `Timer`/`Store`/`HttpClient` traits so the engine has no `cfg(target_arch)`
   shims (`sleep.rs`, `time.rs`) and no host transport.

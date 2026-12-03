@@ -2,119 +2,233 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Echo demo (subbit, browser)</title>
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#101522" />
+    <title>Echo / Subbit playground</title>
     <style>
+      :root {
+        color-scheme: dark;
+        font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+        background: #101522;
+        color: #edf2f7;
+      }
+      * {
+        box-sizing: border-box;
+      }
       body {
-        font-family: monospace;
-        max-width: 900px;
-        margin: 2rem auto;
-        padding: 0 1rem;
+        max-width: 920px;
+        margin: 0 auto;
+        padding: max(1.25rem, env(safe-area-inset-top)) 1rem
+          max(2rem, env(safe-area-inset-bottom));
+        background: radial-gradient(
+          ellipse at 80% -10%,
+          #31415e 0,
+          transparent 42%
+        );
+      }
+      header {
+        padding: 2rem 0 1.25rem;
+      }
+      .eyebrow {
+        color: #94b5ff;
+        text-transform: uppercase;
+        letter-spacing: 0.14em;
+        font-size: 0.75rem;
+        font-weight: 700;
+      }
+      h1 {
+        font-size: clamp(2rem, 8vw, 3.5rem);
+        letter-spacing: -0.055em;
+        margin: 0.5rem 0;
+      }
+      header p {
+        color: #b5c0d2;
+        line-height: 1.6;
+        max-width: 42rem;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1rem;
       }
       section {
-        border: 1px solid #888;
-        padding: 1rem;
+        border: 1px solid #303b50;
+        border-radius: 18px;
+        padding: clamp(1rem, 4vw, 1.5rem);
         margin-bottom: 1rem;
+        background: rgb(24 32 48 / 92%);
+        box-shadow: 0 12px 32px rgb(0 0 0 / 16%);
+      }
+      h2 {
+        margin: 0 0 1rem;
+        font-size: 1.05rem;
       }
       label {
         display: block;
-        margin-top: 0.5rem;
+        margin-top: 0.85rem;
+        color: #c5cede;
+        font-size: 0.85rem;
       }
       input,
       select {
+        display: block;
         width: 100%;
-        box-sizing: border-box;
+        margin-top: 0.4rem;
+        padding: 0.8rem 0.85rem;
+        border: 1px solid #46536a;
+        border-radius: 10px;
+        background: #111827;
+        color: #f4f7fb;
+        font: inherit;
+      }
+      input:focus,
+      select:focus {
+        outline: 2px solid #82aaff;
+        outline-offset: 1px;
       }
       pre {
-        background: #eee;
-        padding: 0.5rem;
+        background: #111827;
+        border: 1px solid #303b50;
+        border-radius: 10px;
+        padding: 0.85rem;
         overflow-x: auto;
         white-space: pre-wrap;
-        word-break: break-all;
+        word-break: break-word;
+        color: #d5e1f4;
+        font-size: 0.8rem;
       }
       button {
-        margin-top: 0.5rem;
+        margin-top: 0.85rem;
+        min-height: 44px;
+        padding: 0.7rem 1rem;
+        border: 0;
+        border-radius: 10px;
+        background: #8bb4ff;
+        color: #101522;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
       }
       button:disabled {
-        opacity: 0.5;
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .hint {
+        color: #96a4b9;
+        font-size: 0.8rem;
+        line-height: 1.5;
       }
       #log div {
-        border-bottom: 1px solid #ccc;
-        padding: 0.25rem 0;
+        border-bottom: 1px solid #303b50;
+        padding: 0.5rem 0;
+        color: #b5c0d2;
+        font-size: 0.8rem;
+        overflow-wrap: anywhere;
+      }
+      @media (max-width: 640px) {
+        .grid {
+          grid-template-columns: 1fr;
+          gap: 0;
+        }
+        header {
+          padding-top: 1.25rem;
+        }
       }
     </style>
   </head>
   <body>
-    <h1>Echo demo (subbit, browser)</h1>
-    <p>
-      A browser client for the <code>examples/echo</code> demo. No wallet/chain
-      connection: the signing key below is typed in directly.
-    </p>
+    <header>
+      <div class="eyebrow">Subbit playground · test network</div>
+      <h1>Pay a little.<br />Echo a lot.</h1>
+      <p>
+        Try metered requests in your browser. Fetch provider terms, create a
+        temporary test stamp, and send a request. This demo uses a manually
+        entered test key—not a wallet.
+      </p>
+    </header>
 
-    <section>
-      <h2>1. Provider</h2>
-      <label
-        >Base URL
-        <input id="base-url" value="http://127.0.0.1:3246" />
-      </label>
-      <label
-        >Terms route
-        <select id="terms-path">
-          <option value="/.well-known/subbit">/.well-known/subbit</option>
-          <option value="/v1/terms">/v1/terms</option>
-        </select>
-      </label>
-      <button id="fetch-terms">Fetch terms</button>
-      <pre id="terms-out">(not fetched)</pre>
-    </section>
+    <div class="grid">
+      <section>
+        <h2>01 / Provider</h2>
+        <label
+          >Base URL
+          <input id="base-url" value="" placeholder="This site (recommended)" />
+        </label>
+        <p class="hint">
+          Leave blank to use this site. The hosted demo routes the browser
+          through the Subbit proxy.
+        </p>
+        <label
+          >Terms route
+          <select id="terms-path">
+            <option value="/.well-known/subbit">/.well-known/subbit</option>
+            <option value="/v1/terms">/v1/terms</option>
+          </select>
+        </label>
+        <button id="fetch-terms">Fetch terms</button>
+        <pre id="terms-out">(not fetched)</pre>
+      </section>
 
-    <section>
-      <h2>2. Identity (manual, no chain)</h2>
-      <label
-        >Signing key (32 bytes, hex)
-        <input
-          id="signing-key"
-          value="0000000000000000000000000000000000000000000000000000000000000000"
-        />
-      </label>
-      <label
-        >Tag (hex)
-        <input id="tag" value="74" />
-      </label>
-      <label
-        >Pop TTL (seconds)
-        <input id="ttl" value="3600" />
-      </label>
-      <button id="create-stamp">Create stamp</button>
-      <pre id="stamp-out">(no stamp yet)</pre>
-    </section>
+      <section>
+        <h2>02 / Test identity</h2>
+        <label
+          >Signing key (32 bytes, hex)
+          <input
+            id="signing-key"
+            value=""
+            placeholder="32-byte secret key (hex)"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+          />
+        </label>
+        <p class="hint">
+          Use a throwaway test key only. It stays in this page's memory and is
+          never saved.
+        </p>
+        <label
+          >Tag (hex)
+          <input id="tag" value="74" />
+        </label>
+        <label
+          >Pop TTL (seconds)
+          <input id="ttl" value="3600" />
+        </label>
+        <button id="create-stamp">Create stamp</button>
+        <pre id="stamp-out">(no stamp yet)</pre>
+      </section>
 
-    <section>
-      <h2>3. Catalog</h2>
-      <button id="show-catalog">Show cached catalog</button>
-      <pre id="catalog-out">(none cached)</pre>
-    </section>
+      <section>
+        <h2>03 / Provider catalog</h2>
+        <button id="show-catalog">Show cached catalog</button>
+        <pre id="catalog-out">(none cached)</pre>
+      </section>
 
-    <section>
-      <h2>4. Request</h2>
-      <label
-        >Path
-        <select id="path">
-          <option value="/echo">/echo (ByRequest)</option>
-          <option value="/echo/egress">/echo/egress (ByEgress)</option>
-          <option value="/echo/claim">/echo/claim (ByClaim)</option>
-        </select>
-      </label>
-      <label
-        >Cost (u64, overrides the catalog quote when set)
-        <input
-          id="cost"
-          value=""
-          placeholder="leave blank to quote from the catalog"
-        />
-      </label>
-      <button id="send-request" disabled>Send request</button>
-      <pre id="request-out">(nothing sent yet)</pre>
-    </section>
+      <section>
+        <h2>04 / Send a metered request</h2>
+        <label
+          >Path
+          <select id="path">
+            <option value="/echo">/echo (ByRequest)</option>
+            <option value="/echo/egress">/echo/egress (ByEgress)</option>
+            <option value="/echo/claim">/echo/claim (ByClaim)</option>
+          </select>
+        </label>
+        <label
+          >Cost (u64, overrides the catalog quote when set)
+          <input
+            id="cost"
+            value=""
+            placeholder="leave blank to quote from the catalog"
+          />
+        </label>
+        <button id="send-request" disabled>Send request</button>
+        <pre id="request-out">(nothing sent yet)</pre>
+      </section>
+    </div>
 
     <section>
       <h2>Log</h2>
@@ -129,7 +243,8 @@
       let stamp = null;
       let cachedCatalog = null;
 
-      const STORAGE_KEYS = ["base-url", "signing-key", "tag"];
+      const STORAGE_KEYS = ["base-url", "tag"];
+      localStorage.removeItem("echo-demo.signing-key");
       for (const id of STORAGE_KEYS) {
         const saved = localStorage.getItem(`echo-demo.${id}`);
         if (saved !== null) document.getElementById(id).value = saved;
@@ -173,9 +288,9 @@
       document
         .getElementById("fetch-terms")
         .addEventListener("click", async () => {
-          const base = document
-            .getElementById("base-url")
-            .value.replace(/\/$/, "");
+          const base =
+            document.getElementById("base-url").value.replace(/\/$/, "") ||
+            location.origin;
           try {
             const termsPath = document.getElementById("terms-path").value;
             const resp = await fetch(`${base}${termsPath}`);
@@ -211,7 +326,6 @@
             stamp.setCatalog(JSON.stringify(cachedCatalog));
           }
           localStorage.setItem("echo-demo.base-url", baseUrl);
-          localStorage.setItem("echo-demo.signing-key", signingKeyHex);
           localStorage.setItem("echo-demo.tag", tagHex);
           document.getElementById("stamp-out").textContent =
             `created, balance = ${stamp.balance()}`;
@@ -239,9 +353,9 @@
             log("send request: no stamp yet");
             return;
           }
-          const base = document
-            .getElementById("base-url")
-            .value.replace(/\/$/, "");
+          const base =
+            document.getElementById("base-url").value.replace(/\/$/, "") ||
+            location.origin;
           const path = document.getElementById("path").value;
           const costInput = document.getElementById("cost").value.trim();
           try {

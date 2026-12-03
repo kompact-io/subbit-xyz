@@ -9,15 +9,15 @@ end in `examples/echo/tests` (`cargo test -p subbit-examples-echo-tests`).
 
 ## Browser demo
 
-`examples/echo/www/index.html` is a no-build-tool browser client against
-`echo-server`'s `/echo`, `/echo/egress`, `/echo/claim` and the proxy's
-terms relay, driving the vanilla dialect only (via `subbit-stamp`'s `wasm`
-feature). No wallet needed: paste a 32-byte hex signing key into the UI.
+`examples/echo/www/index.html` is embedded in `echo-proxy` and provides a
+mobile-friendly browser client for `/echo`, `/echo/egress`, `/echo/claim`, and
+the proxy's terms relay. It drives the vanilla dialect using `subbit-stamp`
+WASM. No wallet is needed: enter a throwaway 32-byte test signing key. The key
+is held in page memory only and is not persisted.
 
-Build its wasm bundle once (needs `wasm-pack`, already in the Nix dev
-shell), then serve the directory as static files and open it:
+Run the colocated local demo and open the proxy's address (the browser UI and
+API share an origin, just as they should in a hosted test deployment):
 
 ```
-examples/echo/www/build.sh
-cd examples/echo/www && python3 -m http.server
+nix run .#echo-stack
 ```

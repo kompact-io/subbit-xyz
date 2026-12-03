@@ -1,8 +1,6 @@
 # Builds `subbit-console`'s wasm bundle (gated by `--target
 # wasm32-unknown-unknown` itself, not a Cargo feature -- see
-# `src/ui.rs`'s own doc) for
-# `packages/app/` (its `npm run wasm` is the dev-loop equivalent; a Nix build of
-# the Vite app itself is not wired up yet).
+# `src/ui.rs`'s own doc) for `packages/app/`.
 # Same hand-rolled crane + `wasm-bindgen-cli` pattern as
 # `nix/echo-www.nix` (see its own doc for why `wasm-pack` is avoided).
 #
@@ -21,11 +19,8 @@
 # (`packages/console/src/wasm/transport.rs`), under *our* pinned
 # `wasm-bindgen`/`web-sys`. One bundle, one `Cargo.lock`.
 {
-  lib,
-  pkgs,
   craneLib,
   src,
-  wasmBindgenCli,
   ccWasm32,
 }: let
   wasmArgs = {
@@ -44,12 +39,4 @@
   consoleWasm = craneLib.buildPackage (wasmArgs // {inherit cargoArtifacts;});
 in {
   inherit consoleWasm;
-  combined =
-    pkgs.runCommand "console-www-wasm" {
-      nativeBuildInputs = [wasmBindgenCli];
-    } ''
-      mkdir -p $out/subbit-console
-      wasm-bindgen --target web --out-dir $out/subbit-console --out-name subbit_console \
-        ${consoleWasm}/lib/subbit_console.wasm
-    '';
 }
