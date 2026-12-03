@@ -1,5 +1,6 @@
-//! Loaded through `subbit-config`: a committed scenario as base, keys from the secrets
-//! overlay, endpoints from env. Everything the provider says comes from its terms.
+//! Loaded through `subbit-config`: a committed scenario as base, keys from an overlay
+//! (as `<key>_file` references), endpoints from env. Everything the provider says comes
+//! from its terms.
 
 use std::collections::BTreeMap;
 

@@ -285,11 +285,11 @@ impl Cli {
     async fn run(self) -> anyhow::Result<()> {
         let sources = self
             .config
-            .into_sources(Path::new("./subbit-claim-config.toml"));
+            .into_sources(Path::new("./subbit-claim-config.toml"), "SUBBIT_CLAIM_");
 
         if let Command::Init = self.command {
-            Config::write_default(sources.base)?;
-            println!("wrote demo config to {}", sources.base.display());
+            Config::write_default(sources.first())?;
+            println!("wrote demo config to {}", sources.first().display());
             return Ok(());
         }
 

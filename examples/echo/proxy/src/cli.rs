@@ -26,11 +26,11 @@ impl Cli {
     pub fn run(self) {
         let sources = self
             .sources
-            .into_sources(Path::new("echo-proxy-config.toml"));
+            .into_sources(Path::new("echo-proxy-config.toml"), "ECHO_PROXY_");
 
         if let Cmd::Init = self.cmd {
-            Config::write_default(sources.base).expect("write config");
-            println!("wrote starter config to {}", sources.base.display());
+            Config::write_default(sources.first()).expect("write config");
+            println!("wrote starter config to {}", sources.first().display());
             return;
         }
 

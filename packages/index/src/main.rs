@@ -19,7 +19,7 @@ pub fn write_config(config: &Config, path: &Path) -> anyhow::Result<()> {
 
 #[derive(Parser)]
 #[command(
-    name = "lineage-index",
+    name = "subbit-index",
     about = "In-memory cache over Floe: reconstructs channel lineage and serves it at /query/search-channels",
     version = subbit_build_info::version_line!(),
 )]
@@ -43,11 +43,11 @@ impl Cli {
     async fn run(self) -> anyhow::Result<()> {
         let sources = self
             .config
-            .into_sources(Path::new("./subbit-lineage-index-config.toml"));
+            .into_sources(Path::new("./subbit-index-config.toml"), "SUBBIT_INDEX_");
 
         if let Command::Init = self.command {
-            write_config(&Config::default(), sources.base)?;
-            println!("wrote demo config to {}", sources.base.display());
+            write_config(&Config::default(), sources.first())?;
+            println!("wrote demo config to {}", sources.first().display());
             return Ok(());
         }
 

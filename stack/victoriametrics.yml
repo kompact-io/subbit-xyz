@@ -1,0 +1,21 @@
+# Generated from nix/canary-stack.nix by the nix-sync hook: do not edit.
+---
+global:
+  scrape_interval: 2s
+scrape_configs:
+- job_name: canary
+  static_configs:
+  - targets:
+    - 127.0.0.1:9825
+- job_name: subbit-claim
+  static_configs:
+  - targets:
+    - 127.0.0.1:9824
+- job_name: subbit-gate
+  static_configs:
+  - targets:
+    - 127.0.0.1:9822
+- job_name: subbit-index
+  static_configs:
+  - targets:
+    - 127.0.0.1:9823

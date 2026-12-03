@@ -36,11 +36,11 @@ impl Cli {
     async fn run(self) -> anyhow::Result<()> {
         let sources = self
             .sources
-            .into_sources(std::path::Path::new(DEFAULT_CONFIG_PATH));
+            .into_sources(std::path::Path::new(DEFAULT_CONFIG_PATH), "ECHO_CLIENT_");
 
         if let Command::Init = self.command {
-            Config::write_default(sources.base)?;
-            println!("wrote starter config to {}", sources.base.display());
+            Config::write_default(sources.first())?;
+            println!("wrote starter config to {}", sources.first().display());
             return Ok(());
         }
 

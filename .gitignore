@@ -45,8 +45,12 @@ examples/sendit/stack/provider.env
 # sendit demo: generated configs, with keys
 examples/sendit/demo/
 
-# Canary run dirs (hold a copy of the config, keys included)
+# Canary stack state: VictoriaMetrics data and per-run dirs (logs, gate db, snapshots).
+# Its keys live in `stack/<network>/secrets/`, covered by `secrets/` above.
+stack/.state/
+# Older layouts
 _runs/
 
 # Downloaded third-party assets (uPlot for canary's dashboard)
 .cache/
+stack/canary-stats/vendor/

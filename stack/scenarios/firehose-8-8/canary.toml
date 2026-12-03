@@ -1,7 +1,7 @@
 # Canary firehose, pipelined: 10 flat-out consumers (window 8), all spawned in round 1,
-# each spending through 4 Adds and many claim Subs. Keys come from the secrets overlay;
-# the network, the Floe endpoint, the gate URL and the index URL come from the stack's env
-# (`SUBBIT_CANARY_*`, see flake.nix). Route `i` costs 5 lovelace (`gate.toml`).
+# each spending through 4 Adds and many claim Subs.
+# Layered over the network's base (`stack/<network>/canary.toml`): keys, network, Floe.
+# Route `i` costs 5 lovelace (`gate.toml`).
 #
 # Window > 1 puts the stamp in standard mode: spends go as cached-MAC `ByPopMac`, with a
 # signed IOU only on a top-up (~1 ed25519 verify per 16 spends). This is the firehose

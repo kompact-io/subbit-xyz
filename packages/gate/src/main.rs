@@ -37,7 +37,7 @@ enum Command {
 impl Command {
     async fn run(self, sources: subbit_config::Sources<'_>) -> anyhow::Result<()> {
         if let Command::Init { force } = self {
-            return Self::init(sources.base, force);
+            return Self::init(sources.first(), force);
         }
         let config: Config = sources.load()?;
         match self {
@@ -129,14 +129,16 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 fn main() -> anyhow::Result<()> {
     init_tracing();
     let cli = Cli::parse();
-    let sources = cli
-        .config
-        .into_sources(std::path::Path::new("subbit-gate-config.toml"));
+    let sources = cli.config.into_sources(
+        std::path::Path::new("subbit-gate-config.toml"),
+        "SUBBIT_GATE_",
+    );
     build_runtime()?.block_on(cli.command.run(sources))
 }
 
 fn write_config(path: &std::path::Path) -> anyhow::Result<()> {
-    let toml = toml::to_string_pretty(&Config::default())
+    // The secret as a file reference, relative to the config.
+    let toml = subbit_config::template(&Config::default(), &[("mac_key", "secrets/gate-mac.key")])
         .map_err(|e| anyhow::anyhow!("serializing default config: {e}"))?;
     std::fs::write(path, toml)
         .map_err(|e| anyhow::anyhow!("writing config {}: {e}", path.display()))?;

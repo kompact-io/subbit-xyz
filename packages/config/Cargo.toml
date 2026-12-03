@@ -13,6 +13,7 @@ rust-version.workspace = true
 figment = { workspace = true, features = ["env", "toml"] }
 thiserror.workspace = true
 serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
 
 

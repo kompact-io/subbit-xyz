@@ -19,8 +19,8 @@ path = "src/bin/mock.rs"
 required-features = ["server"]
 
 [[bin]]
-name = "lineage-index"
-path = "src/bin/lineage.rs"
+name = "subbit-index"
+path = "src/main.rs"
 required-features = ["server"]
 
 [features]

@@ -39,12 +39,12 @@ fn main() {
     let cli = Cli::parse();
     let sources = cli
         .sources
-        .into_sources(Path::new("subbit-stamp-config.toml"));
+        .into_sources(Path::new("subbit-stamp-config.toml"), "SUBBIT_STAMP_");
 
     if let Cmd::Init = cli.cmd {
         let toml = toml::to_string_pretty(&Config::default()).expect("serialize config");
-        std::fs::write(sources.base, toml).expect("write config");
-        println!("wrote {}", sources.base.display());
+        std::fs::write(sources.first(), toml).expect("write config");
+        println!("wrote {}", sources.first().display());
         return;
     }
 

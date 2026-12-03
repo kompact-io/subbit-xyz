@@ -1,7 +1,7 @@
-# Canary smoke scenario: 8 consumers over three behaviours, 10 s rounds. Keys come from
-# the secrets overlay; the network, the Floe endpoint, the gate URL and the index URL come
-# from the stack's env (`SUBBIT_CANARY_*`, see flake.nix). Spends are priced by the gate's
-# catalog (`gate.toml`): 2_500 lovelace per `d`, 5_000 per `m`.
+# Canary smoke scenario: 8 consumers over three behaviours, 10 s rounds.
+# Layered over the network's base (`stack/<network>/canary.toml`): keys, network, Floe.
+# Spends are priced by the gate's catalog (`gate.toml`): 2_500 lovelace per `d`, 5_000 per
+# `m`.
 
 elapse_margin_secs = 120
 max_loop_time_secs = 3000

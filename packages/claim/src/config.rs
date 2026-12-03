@@ -92,7 +92,7 @@ impl Config {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(&Self::default())?;
+        let text = subbit_config::template(&Self::default(), SECRET_FILES)?;
         std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
     }
 
@@ -103,6 +103,12 @@ impl Config {
         }
     }
 }
+
+/// Where a starter config (`init`) points each secret, relative to the config.
+pub const SECRET_FILES: &[(&str, &str)] = &[
+    ("wallet_key", "secrets/claim-wallet.key"),
+    ("keyring.keys.provider", "secrets/provider.key"),
+];
 
 /// Each in-flight batch locks one fuel utxo until it lands, so this bounds concurrent
 /// batches. Topped up out of claimed proceeds.

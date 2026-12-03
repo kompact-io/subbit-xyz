@@ -35,7 +35,7 @@ $ tree -L 1
 - **`packages/`** -- a mostly Rust workspace.
   - Provider side: `gate` (L2 request authentication/accounting, run as an axum
     service), `gate-client`, `claim` (settles channels on L1, spawned
-    independently of `gate`), and the chain indexer `lineage-index` (plus
+    independently of `gate`), and the chain indexer `subbit-index` (plus
     `mock-index`, and `subbit_index::fake` for tests).
   - (Mostly) Consumer side: `console` (wallet + tx-building engine and CLI -- the
     shared library the CLI, wasm web UI, and `canary` all build on) and

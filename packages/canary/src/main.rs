@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 async fn run(cli: Cli, metrics: Arc<Metrics>) -> anyhow::Result<()> {
     let sources = cli
         .sources
-        .into_sources(Path::new("subbit-canary-config.toml"));
+        .into_sources(Path::new("subbit-canary-config.toml"), "SUBBIT_CANARY_");
     let config = config::Config::load(&sources)?;
     let listen = config.telemetry.as_ref().map(|t| t.listen);
     tokio::select! {

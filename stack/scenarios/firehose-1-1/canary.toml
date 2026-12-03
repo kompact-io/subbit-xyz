@@ -1,7 +1,6 @@
 # Canary firehose, by-id: 10 flat-out consumers, one spend in flight each (window 1), all
-# spawned in round 1, each spending through 4 Adds and many claim Subs. Keys come from the
-# secrets overlay; the network, the Floe endpoint, the gate URL and the index URL come from
-# the stack's env (`SUBBIT_CANARY_*`, see flake.nix).
+# spawned in round 1, each spending through 4 Adds and many claim Subs.
+# Layered over the network's base (`stack/<network>/canary.toml`): keys, network, Floe.
 #
 # Window 1 keeps the stamp in by-id mode: every spend carries its own signed IOU, so one
 # ed25519 verify per spend. This is the firehose bench's ById workload, the gate's real

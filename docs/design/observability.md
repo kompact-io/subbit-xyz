@@ -5,7 +5,7 @@ authors: "@waalge"
 
 ## Intro
 
-The services run unattended: `subbit-gate` (hot path, HTTP), `lineage-index`, `subbit-claim`
+The services run unattended: `subbit-gate` (hot path, HTTP), `subbit-index`, `subbit-claim`
 (pollers), and the `canary`. All of them share one crate, `packages/telemetry`
 (`subbit-telemetry`): `init_tracing`, `Line`, `Heartbeat`, `Render`, `Ready`, `health_router`,
 `metrics_router`, `serve`. The routers sit behind an `http` feature so gate's library build

@@ -1,10 +1,9 @@
-# lineage-index, preprod. No secrets. The listen addresses and the Floe endpoint come
-# from the stack's env (`SUBBIT_INDEX_*`, see flake.nix).
-
-poll_interval_secs = 5
+# subbit-index, preprod base: what the network fixes. A scenario
+# (`stack/scenarios/<name>/index.toml`) adds polling; the stack's env adds the listeners.
 
 [cardano]
 scheme = "grpc"
+endpoint = "https://grpc.floe.kompact.io"
 # subbit_tx::VALIDATOR: the `subbit.subbit.spend` hash in packages/tx/plutus.json.
 validator_hash = "6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae1159094"
 # subbit_tx::MIN_ADA_BUFFER.
