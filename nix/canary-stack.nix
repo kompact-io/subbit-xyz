@@ -18,16 +18,7 @@
   state = "stack/.state";
   runs = "${state}/runs";
   host = "127.0.0.1";
-  port = {
-    index = 7823;
-    index-telemetry = 9823;
-    gate = 7822;
-    gate-metrics = 9822;
-    claim-telemetry = 9824;
-    canary-metrics = 9825;
-    victoriametrics = 8428;
-    canary-stats = 7826;
-  };
+  port = import ./ports.nix;
   addr = p: "${host}:${toString p}";
 
   # One scrape job per process, named after it (the `job` label). Every 2 s: canary moves
@@ -73,9 +64,11 @@
       prefix,
       env,
       probe,
+      after ? {},
     }: {
       command = "${pin "providers"} ${bin} ${configs name} ${args}";
       environment = {LOG_FORMAT = "json";} // lib.mapAttrs' (k: lib.nameValuePair "${prefix}${k}") env;
+      depends_on = {config-check.condition = "process_completed_successfully";} // after;
       readiness_probe = {
         http_get = {
           inherit host;
@@ -147,23 +140,22 @@
         };
         probe = port.index-telemetry;
       };
-      subbit-gate =
-        service {
-          bin = exe packages.subbit-gate "subbit-gate";
-          name = "gate";
-          args = "serve";
-          prefix = "SUBBIT_GATE_";
-          env = {
-            LISTEN = addr port.gate;
-            METRICS__LISTEN = addr port.gate-metrics;
-            INDEX__URL = "http://${addr port.index}";
-            # Per run: canary derives keytags from its seed, so a gate db kept across runs
-            # would carry an old channel's spent into a new one.
-            DB__DB_PATH = "${runs}/current/gate.redb";
-          };
-          probe = port.gate;
-        }
-        // {depends_on.subbit-index.condition = "process_healthy";};
+      subbit-gate = service {
+        bin = exe packages.subbit-gate "subbit-gate";
+        name = "gate";
+        args = "serve";
+        prefix = "SUBBIT_GATE_";
+        env = {
+          LISTEN = addr port.gate;
+          METRICS__LISTEN = addr port.gate-metrics;
+          INDEX__URL = "http://${addr port.index}";
+          # Per run: canary derives keytags from its seed, so a gate db kept across runs
+          # would carry an old channel's spent into a new one.
+          DB__DB_PATH = "${runs}/current/gate.redb";
+        };
+        probe = port.gate;
+        after.subbit-index.condition = "process_healthy";
+      };
       subbit-claim =
         service {
           bin = exe packages.subbit-claim "subbit-claim";
@@ -172,14 +164,17 @@
           prefix = "SUBBIT_CLAIM_";
           env = {};
           probe = port.claim-telemetry;
-        }
-        // {
-          environment = {LOG_FORMAT = "json";} // claimEnv;
-          depends_on = {
+          after = {
             subbit-gate.condition = "process_healthy";
             canary-init.condition = "process_completed_successfully";
           };
-        };
+        }
+        // {environment = {LOG_FORMAT = "json";} // claimEnv;};
+      # The base and scenario agree with each other and the code (docs/design/deploy.md).
+      config-check = {
+        command = "${exe packages.subbit-gate "subbit-gate-setup"} check \"stack/$STACK_NETWORK\" --overlay \"$STACK_SCENARIO_DIR\"";
+        availability.restart = "no";
+      };
       # Tops claim's own wallet up from canary's (stack/bin/canary-init.sh). Needs neither
       # the gate nor the index.
       canary-init = {

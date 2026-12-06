@@ -59,16 +59,25 @@ impl<'a> Sources<'a> {
 
     /// Unextracted, so callers can merge more providers first.
     pub fn figment(&self) -> Figment {
-        let mut f = Figment::new();
-        for file in &self.files {
-            f = f.merge(FileRefs(Toml::file(file)));
-        }
-        f.merge(FileRefs(Env::prefixed(self.env_prefix).split("__")))
+        files(&self.files).merge(FileRefs(Env::prefixed(self.env_prefix).split("__")))
     }
 
     pub fn load<T: DeserializeOwned>(&self) -> Result<T, Error> {
         Ok(self.figment().extract()?)
     }
+}
+
+/// The file layers alone, merged as [`Sources::figment`] merges them: for checking files
+/// apart from any env. A missing file is an empty layer; a relative path is taken from the
+/// working directory only, not searched for in its parents.
+pub fn files<P: AsRef<Path>>(files: &[P]) -> Figment {
+    files
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|file| file.exists())
+        .fold(Figment::new(), |f, file| {
+            f.merge(FileRefs(Toml::file_exact(file)))
+        })
 }
 
 /// Wraps one layer, replacing each `<name>_file` key in it with `<name>` = the file's
@@ -150,9 +159,9 @@ pub enum TemplateError {
     NotATable(String),
 }
 
-/// A starter config for an `init` command: `value` as TOML, with each secret at a dotted
-/// `key` written as a file reference, `<key>_file = "<file>"`, in place of its literal. The
-/// literal (a placeholder in a default config) is dropped, since a file may not set both.
+/// `value` as TOML, with each secret at a dotted `key` written as a file reference,
+/// `<key>_file = "<file>"`, in place of its literal, which is dropped since a file may not
+/// set both.
 pub fn template<T: Serialize>(
     value: &T,
     secrets: &[(&str, &str)],
@@ -174,6 +183,107 @@ pub fn template<T: Serialize>(
         table.insert(format!("{last}{FILE_SUFFIX}"), toml::Value::from(*file));
     }
     Ok(toml::to_string_pretty(&root)?)
+}
+
+/// Secret key files: 32 bytes as lowercase hex and a newline, `0600`, in a `0700` dir.
+#[cfg(feature = "keygen")]
+pub mod key {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum Error {
+        #[error("{0}: {1}")]
+        Io(String, std::io::Error),
+        #[error("{0}: not 32 bytes of hex")]
+        NotAKey(String),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Outcome {
+        Kept,
+        Wrote,
+    }
+
+    /// The key at `path`, written first as fresh random bytes if there is none.
+    pub fn ensure(path: &Path) -> Result<([u8; 32], Outcome), Error> {
+        if path.exists() {
+            return Ok((read(path)?, Outcome::Kept));
+        }
+        let key = generate();
+        write(path, &key)?;
+        Ok((key, Outcome::Wrote))
+    }
+
+    pub fn generate() -> [u8; 32] {
+        rand::random()
+    }
+
+    /// Writes `key` to `path`, which must not exist.
+    pub fn write(path: &Path, key: &[u8; 32]) -> Result<(), Error> {
+        let io = |e| Error::Io(path.display().to_string(), e);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(io)?;
+        writeln!(file, "{}", hex::encode(key)).map_err(io)
+    }
+
+    /// Moves the file at `path` to `backup` (`0600`; must not exist), then writes `key`.
+    pub fn replace(path: &Path, key: &[u8; 32], backup: &Path) -> Result<(), Error> {
+        let io = |e| Error::Io(backup.display().to_string(), e);
+        if backup.exists() {
+            return Err(io(std::io::ErrorKind::AlreadyExists.into()));
+        }
+        std::fs::rename(path, backup).map_err(io)?;
+        std::fs::set_permissions(backup, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+        write(path, key)
+    }
+
+    /// 32 bytes of hex, as a key file holds them.
+    pub fn parse(text: &str) -> Option<[u8; 32]> {
+        let mut key = [0; 32];
+        hex::decode_to_slice(text.trim(), &mut key).ok()?;
+        Some(key)
+    }
+
+    pub fn read(path: &Path) -> Result<[u8; 32], Error> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        parse(&text).ok_or_else(|| Error::NotAKey(path.display().to_string()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        #[test]
+        fn replace_backs_up_then_writes() {
+            let d = std::env::temp_dir().join(format!("subbit-config-key-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let (path, backup) = (d.join("secrets/a.key"), d.join("secrets/a.key.old"));
+            write(&path, &[1; 32]).unwrap();
+            replace(&path, &[2; 32], &backup).unwrap();
+            assert_eq!(read(&path).unwrap(), [2; 32]);
+            assert_eq!(read(&backup).unwrap(), [1; 32]);
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(
+                replace(&path, &[3; 32], &backup).is_err(),
+                "a backup is never overwritten"
+            );
+            assert_eq!(read(&path).unwrap(), [2; 32]);
+        }
+    }
 }
 
 #[cfg(feature = "clap")]
@@ -313,6 +423,33 @@ mod tests {
         let cfg: Cfg = Sources::new(&base, ENV).load().unwrap();
         assert_eq!(cfg.key, "aa");
         assert_eq!(cfg.keys, BTreeMap::from([("provider".into(), "pp".into())]));
+    }
+
+    #[test]
+    fn a_missing_layer_is_empty_and_not_searched_for_in_parents() {
+        /// Removes the file it names on drop.
+        struct Planted(PathBuf);
+        impl Drop for Planted {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let d = dir("missing-layer");
+        let base = write(d.join("base.toml"), "key = \"base\"\n");
+        let relative = PathBuf::from(format!("subbit-config-test-{}.toml", std::process::id()));
+        let cfg: Cfg = files(&[base.clone(), relative.clone()]).extract().unwrap();
+        assert_eq!(cfg.key, "base");
+
+        // The same relative name in the cwd's parent: `Toml::file` would load it.
+        let cwd = std::env::current_dir().unwrap();
+        let planted = Planted(write(
+            cwd.parent().unwrap().join(&relative),
+            "key = \"parent\"\n",
+        ));
+        let cfg: Cfg = files(&[base, relative]).extract().unwrap();
+        drop(planted);
+        assert_eq!(cfg.key, "base");
     }
 
     #[test]

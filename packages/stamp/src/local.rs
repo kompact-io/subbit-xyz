@@ -48,7 +48,7 @@ impl Default for Config {
                 resources: vec![(
                     "/{*rest}".to_string(),
                     subbit_l2_dto::ResourceInfo {
-                        cost: subbit_l2_dto::Cost::ByRequest(0),
+                        cost: subbit_l2_dto::Cost::Flat(0),
                         description: String::new(),
                         mime_type: String::new(),
                         max_timeout_seconds: 60,

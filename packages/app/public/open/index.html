@@ -1,0 +1,152 @@
+<!doctype html>
+<!-- The link a provider puts on its page: /open/?provider=<base URL>. It forwards to
+     the console the visitor chose (remembered here), else offers this one, so a
+     provider links one place whatever console its visitors use. The console takes
+     it as ?open= (src/link.js). /open/ alone changes or forgets the choice. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Open in a Subbit console</title>
+    <link rel="icon" type="image/png" href="../favicon.png" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #111;
+        --bg: #fff;
+        --dim: #666;
+        --rule: #d1d5db;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #eee;
+          --bg: #111;
+          --dim: #999;
+          --rule: #333;
+        }
+      }
+      body {
+        margin: 0 auto;
+        max-width: 36rem;
+        padding: 2rem 1rem;
+        color: var(--fg);
+        background: var(--bg);
+        font:
+          14px/1.5 ui-monospace,
+          "SF Mono",
+          Menlo,
+          Consolas,
+          monospace;
+      }
+      h1 {
+        font-size: 1.1rem;
+      }
+      .dim {
+        color: var(--dim);
+      }
+      code {
+        word-break: break-all;
+      }
+      section {
+        border-top: 1px solid var(--rule);
+        padding: 1rem 0;
+      }
+      input[type="url"] {
+        width: 100%;
+        box-sizing: border-box;
+        font: inherit;
+        padding: 0.4rem;
+        margin: 0.5rem 0;
+      }
+      button {
+        font: inherit;
+        padding: 0.4rem 0.8rem;
+        cursor: pointer;
+      }
+      .err {
+        color: #c00;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Open in a Subbit console</h1>
+    <p id="what" class="dim"></p>
+    <section>
+      <button id="here"></button>
+    </section>
+    <section>
+      <label
+        >Another console
+        <input id="other" type="url" placeholder="https://…" />
+      </label>
+      <button id="there">Use it</button>
+    </section>
+    <section>
+      <label><input id="remember" type="checkbox" checked /> Remember</label>
+      <span id="saved" class="dim"></span>
+      <button id="forget" hidden>Forget</button>
+    </section>
+    <p id="err" class="err"></p>
+    <script>
+      const KEY = "subbit-open.console";
+      const here = new URL("../", location.href).href; // the console this page ships with
+      const $ = (id) => document.getElementById(id);
+      const params = new URLSearchParams(location.search);
+      let provider = params.get("provider");
+      const saved = localStorage.getItem(KEY);
+
+      const httpUrl = (s, https) => {
+        try {
+          const u = new URL(s);
+          const local = ["localhost", "127.0.0.1", "[::1]"].includes(
+            u.hostname,
+          );
+          return u.protocol === "https:" ||
+            (u.protocol === "http:" && (local || !https))
+            ? u
+            : null;
+        } catch {
+          return null;
+        }
+      };
+      const target = (console) => {
+        const t = new URL(console);
+        t.search = "?open=" + encodeURIComponent(provider);
+        t.hash = "";
+        return t.href;
+      };
+      const go = (console) =>
+        provider ? (location.href = target(console)) : location.reload();
+      const choose = (console) => {
+        if ($("remember").checked) localStorage.setItem(KEY, console);
+        go(console);
+      };
+
+      if (provider && !httpUrl(provider, false)) {
+        $("err").textContent = `Not a provider URL: ${provider}`;
+        provider = null;
+      }
+      if (provider && saved) location.replace(target(saved));
+
+      $("what").textContent = provider
+        ? `Open a channel with ${provider}.`
+        : "Which console provider links open in.";
+      $("here").textContent = provider ? `Open in ${here}` : `Use ${here}`;
+      $("here").onclick = () => choose(here);
+      $("there").onclick = () => {
+        const u = httpUrl($("other").value.trim(), true);
+        if (!u) return ($("err").textContent = "A console URL is https://…");
+        choose(u.href);
+      };
+      if (saved) {
+        $("saved").textContent = `Saved: ${saved}`;
+        $("forget").hidden = false;
+        $("forget").onclick = () => (
+          localStorage.removeItem(KEY),
+          location.reload()
+        );
+      }
+    </script>
+  </body>
+</html>

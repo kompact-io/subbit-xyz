@@ -17,7 +17,7 @@ import Modal from "../components/Modal.vue";
 const providers = view((s) => J(s.providersJson()).filter(([, e]) => e.terms));
 const ious = view((s) => J(s.iouEffectiveJson()));
 const consumers = view((s) => J(s.consumersEffectiveJson()));
-const provider = ref("");
+const provider = ref(nav.dialog?.provider ?? ""); // set by a link (link.js)
 const iou = ref("");
 const consumer = ref("");
 const amount = ref("");

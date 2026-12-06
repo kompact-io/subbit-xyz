@@ -1,0 +1,4 @@
+floe_endpoint = "https://grpc.floe.kompact.io"
+l2_seed_hex_file = "secrets/canary-seed.key"
+network = "Preprod"
+wallet_skey_file = "secrets/canary-wallet.key"

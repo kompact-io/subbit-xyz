@@ -85,6 +85,8 @@ const saveKnown = () => {
 };
 
 const remove = (l) => store.value.keyringRemove(l); // Items has already asked
+const reveal = (l) =>
+  run(() => (secret.value = { what: l, hex: store.value.keyringReveal(l) }));
 const fromKey = (l) => note(`"${l}" comes from a key -- remove that instead`);
 import Icon from "../components/Icon.vue";
 import Info from "../components/Info.vue";
@@ -163,7 +165,12 @@ import Info from "../components/Info.vue";
         :text="(l) => l"
         warn="The signing key is deleted from this browser. Without a backup it cannot be recovered, and channels it owns can no longer be acted on."
         @remove="(l) => run(() => remove(l))"
-      />
+        v-slot="{ item }"
+      >
+        <button class="small" @click="reveal(item)">
+          <Icon name="eye" /><span class="lbl">Reveal</span>
+        </button>
+      </Items>
       <div class="row">
         <button @click="editing = 'key'">
           <Icon name="plus" /><span class="lbl">Add key…</span>

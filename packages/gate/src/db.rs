@@ -48,8 +48,10 @@ pub struct Config {
     #[n(0)]
     pub db_path: String,
     #[n(1)]
+    #[serde(default)]
     pub exposure: ExposureConfig,
     #[n(2)]
+    #[serde(default)]
     pub buffer: BufferConfig,
 }
 

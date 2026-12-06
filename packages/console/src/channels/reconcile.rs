@@ -80,7 +80,7 @@ mod tests {
                 resources: vec![(
                     "/{*rest}".to_string(),
                     ResourceInfo {
-                        cost: Cost::ByRequest(0),
+                        cost: Cost::Flat(0),
                         description: String::new(),
                         mime_type: String::new(),
                         max_timeout_seconds: 0,

@@ -86,7 +86,7 @@ fn print_environment() {
 
 fn gate_config() -> Config {
     let mut config = Config::default();
-    config.terms.catalog.resources[0].1.cost = Cost::ByRequest(1);
+    config.terms.catalog.resources[0].1.cost = Cost::Flat(1);
     config
 }
 

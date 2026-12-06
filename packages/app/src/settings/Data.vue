@@ -10,9 +10,12 @@ import {
   replaceStore,
   startOver,
   download,
+  fetchProvider,
+  J,
   requestPersistence,
 } from "../engine.js";
 import Wizard from "../components/Wizard.vue";
+import { devStore } from "../dev.js";
 
 const editing = ref(null); // null | "import" | "dev" | "wipe"
 const file = ref(null);
@@ -29,13 +32,19 @@ const finish = async () => {
   if (editing.value === "import") {
     replaceStore(new JsConsole(await file.value.text()));
     note("imported");
+    // An essentials export carries URLs, not fetched terms.
+    for (const p of J(store.value.providersRowsJson()))
+      if (!p.has_terms && p.base_url)
+        run(() => fetchProvider(p.label, p.base_url));
   } else if (editing.value === "dev") {
-    replaceStore(
-      new JsConsole(
-        await (await fetch("./dev-store.json", { cache: "no-store" })).text(),
-      ),
-    );
-    note("loaded dev-store.json");
+    if (devStore) {
+      replaceStore(
+        new JsConsole(
+          await (await fetch("./dev-store.json", { cache: "no-store" })).text(),
+        ),
+      );
+      note("loaded dev-store.json");
+    }
   } else {
     startOver(); // no store at all: the setup wizard runs again
   }
@@ -73,7 +82,11 @@ import Info from "../components/Info.vue";
       <Help>
         A file made by Export, or by <code>subbit-console export</code>.
       </Help>
-      <input type="file" @change="file = $event.target.files[0]" />
+      <input
+        type="file"
+        accept="application/json,.json"
+        @change="file = $event.target.files[0]"
+      />
       <p class="err">
         This replaces everything here, including keys. Export first if you need
         the current data.
@@ -99,7 +112,7 @@ import Info from "../components/Info.vue";
     <h2>
       Data
       <Info
-        text="Settings and keys are stored in this browser only. Export to back them up; the file contains your keys."
+        text="Settings and keys are stored in this browser only. Export to back them up; the file contains your keys. Export essentials keeps only what nothing else can restore (keys, address book, provider URLs, settings): channels come back from the chain and terms from the providers."
       />
     </h2>
     <dl class="kv">
@@ -131,6 +144,13 @@ import Info from "../components/Info.vue";
     <div class="row">
       <button @click="download('subbit-console.json', store.toJson())">
         <Icon name="download" /><span class="lbl">Export</span>
+      </button>
+      <button
+        @click="
+          download('subbit-console-essentials.json', store.essentialsJson())
+        "
+      >
+        <Icon name="download" /><span class="lbl">Export essentials</span>
       </button>
       <button @click="open('import')">
         <Icon name="upload" /><span class="lbl">Import…</span>

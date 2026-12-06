@@ -7,6 +7,7 @@
     "wasm": "bash build-wasm.sh",
     "dev": "vite",
     "build": "vite build",
+    "build:e2e": "vite build --mode e2e",
     "preview": "vite preview",
     "test:e2e": "node test/e2e.mjs"
   },

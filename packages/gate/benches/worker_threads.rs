@@ -49,7 +49,7 @@ fn catalog_dto() -> CatalogDto {
         resources: vec![(
             "/{*rest}".to_string(),
             ResourceInfo {
-                cost: Cost::ByRequest(1),
+                cost: Cost::Flat(1),
                 description: "bench resource".to_string(),
                 mime_type: "application/octet-stream".to_string(),
                 max_timeout_seconds: 60,

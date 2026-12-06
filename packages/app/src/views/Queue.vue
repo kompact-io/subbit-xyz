@@ -11,6 +11,7 @@ import {
   short,
   goSettings,
   submitQueue,
+  submitting,
 } from "../engine.js";
 import Mono from "../components/Mono.vue";
 import { ask } from "../confirm.js";
@@ -29,12 +30,7 @@ const drop = async (what, fn, label = "Drop") => {
 
 const cfg = view((s) => J(s.configJson()));
 const q = view((s) => J(s.queueJson()));
-const result = ref("");
-
-const submit = async () => {
-  result.value = `submitted ${await submitQueue()}`;
-  note(result.value);
-};
+const submit = submitQueue; // its steps and outcome: `submitting`, the log, a toast
 
 // Provider mode: claims
 const kind = ref("claim");
@@ -195,10 +191,13 @@ import Info from "../components/Info.vue";
     <div v-if="q.open_rows.length || q.actions.length" class="row">
       <button
         class="primary"
-        :disabled="!host.session || !q.ready"
+        :disabled="submitting.busy || !host.session || !q.ready"
+        :aria-busy="submitting.busy"
         @click="run(submit)"
       >
-        <Icon name="send" /><span class="lbl">Submit</span>
+        <Icon name="send" /><span class="lbl">{{
+          submitting.busy ? "Submitting…" : "Submit"
+        }}</span>
       </button>
       <button
         v-if="q.open_rows.length"
@@ -235,7 +234,17 @@ import Info from "../components/Info.vue";
         to submit.
       </small>
     </div>
-    <pre v-if="result">{{ result }}</pre>
+    <div v-if="submitting.steps.length" class="progress" role="status">
+      <ol>
+        <li v-for="(p, i) in submitting.steps" :key="i" :class="{ err: p.bad }">
+          {{ p.line }}
+        </li>
+      </ol>
+      <p v-if="submitting.busy" class="dim">
+        Working until it is final: this can take a few minutes. Keep this page
+        open.
+      </p>
+    </div>
   </section>
 
   <section v-if="cfg.provider_mode">

@@ -11,6 +11,15 @@ use cardano_sdk::{Hash, SigningKey, Transaction, transaction::state::ReadyForSig
 )]
 pub struct KeyHex(#[serde(with = "hex::serde")] [u8; 32]);
 
+impl KeyHex {
+    pub fn vkh(&self) -> Hash<28> {
+        Hash::<28>::new(SigningKey::from(self.0).to_verification_key())
+    }
+}
+
+/// The `keys` label of the provider's own key, the one `terms.provider` names.
+pub const PROVIDER: &str = "provider";
+
 impl From<KeyHex> for SigningKey {
     fn from(value: KeyHex) -> Self {
         SigningKey::from(value.0)

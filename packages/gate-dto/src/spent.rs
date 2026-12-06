@@ -12,9 +12,8 @@ pub struct Spent {
     pub channel_id: ChannelId,
     #[n(1)]
     pub status: ChannelStatus,
-    /// Price depends on what is served (`ByEgress`, `ByClaim`): refund with
-    /// the response's `Content-Length` / `SUBBIT_COST`. When false the quote
-    /// stands, and a refund call would return all of it.
+    /// `Cost::reconciles`: report what was served (`gate-client::report`).
+    /// When false the quote stands, and a refund call would return all of it.
     #[n(2)]
     pub reconcile: bool,
 }

@@ -86,20 +86,19 @@ impl Client {
             // x402's first request on an unpaid path always returns a bare 402, surfaced as a
             // middleware error: expected, so retry once now the terms are learned.
             match self.post(url.clone(), body.clone()).await {
-                Ok(resp) => resp,
-                Err(_first_discovers_terms) => self.post(url, body).await?,
+                Ok(resp) => Ok(resp),
+                Err(_first_discovers_terms) => self.post(url, body).await,
             }
         } else {
-            self.post(url, body).await?
+            self.post(url, body).await
         };
-
-        let text = resp
+        // Whatever the outcome: the stamp may have minted an IOU the gate now holds.
+        self.persist_cache()?;
+        let text = resp?
             .error_for_status()
             .context("server returned an error status")?
             .text()
             .await?;
-
-        self.persist_cache()?;
         Ok(text)
     }
 

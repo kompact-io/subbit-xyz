@@ -31,7 +31,6 @@ server = [
   "dep:tokio",
   "dep:axum",
   "dep:clap",
-  "dep:toml",
   "dep:subbit-config",
   "subbit-telemetry/http",
   "floe-client/grpc",
@@ -58,7 +57,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-toml = { workspace = true, optional = true }
 
 subbit-config = { workspace = true, features = ["clap"], optional = true }
 subbit-telemetry.workspace = true

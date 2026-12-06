@@ -60,6 +60,7 @@ impl Default for Cardano {
 pub struct Config {
     pub cardano: Cardano,
     pub listen: String,
+    #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
     /// Blocks behind the tip that lines are trimmed to and clients can resume
     /// from (storage follows `floe_k`). Must be >= every consumer's
@@ -86,6 +87,10 @@ pub struct Config {
     /// `/health/*` and `/metrics`; separate from `listen` as it is internal.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
+}
+
+fn default_poll_interval_secs() -> u64 {
+    30
 }
 
 fn default_retained_depth() -> u64 {
@@ -116,6 +121,23 @@ pub struct TelemetryConfig {
 }
 
 impl Config {
+    /// Keys the deployer sets, as env; never written to a config file (docs/design/deploy.md).
+    pub const WIRING: &[&str] = &["listen", "telemetry"];
+
+    /// What the provider joins across services; the rest defaults, wiring at placeholders.
+    pub fn new(floe_endpoint: String, validator_hash: Hash28, min_ada_buffer: u64) -> Self {
+        Self {
+            cardano: Cardano {
+                endpoint: floe_endpoint,
+                // The endpoint is shared with claim, which speaks only gRPC.
+                scheme: FloeScheme::Grpc,
+                validator_hash,
+                min_ada_buffer,
+            },
+            ..Default::default()
+        }
+    }
+
     pub fn state_config(&self) -> crate::state::StateConfig {
         crate::state::StateConfig {
             retained_depth: self.retained_depth,
@@ -130,7 +152,7 @@ impl Default for Config {
         Self {
             cardano: Default::default(),
             listen: "127.0.0.1:7823".to_string(),
-            poll_interval_secs: 30,
+            poll_interval_secs: default_poll_interval_secs(),
             retained_depth: default_retained_depth(),
             reorg_margin: default_reorg_margin(),
             max_page_size: default_max_page_size(),

@@ -65,7 +65,7 @@ const restore = (e) =>
     </div>
     <h3>Restore a backup</h3>
     <p class="dim">A file made by Export. It replaces the unreadable data.</p>
-    <input type="file" @change="restore" />
+    <input type="file" accept="application/json,.json" @change="restore" />
     <h3>Start over</h3>
     <p class="dim">
       Erases the unreadable data and starts the setup again. Download it first

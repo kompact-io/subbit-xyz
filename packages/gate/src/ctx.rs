@@ -9,9 +9,7 @@ use std::{
 
 use http::HeaderMap;
 use subbit_core::Iou;
-use subbit_l2_dto::{
-    ChannelStatus, Commit, Cost, Error, KeyTagTtl, MacTtl, PopMacTtl, Request, Terms,
-};
+use subbit_l2_dto::{ChannelStatus, Commit, Error, KeyTagTtl, MacTtl, PopMacTtl, Request, Terms};
 
 use crate::{
     Channel, ChannelSummary, Config, Db, Keytag, Metrics,
@@ -264,7 +262,7 @@ impl Ctx {
             Ok((status, mac)) => {
                 let keytag = Self::keytag_of(&payload);
                 let wire = dialect.spend_ok(quote, &keytag, status.clone(), mac);
-                let reconcile = !matches!(self.resource_info(url).cost, Cost::ByRequest(_));
+                let reconcile = self.resource_info(url).cost.reconciles();
                 Outcome::Ok(crate::wire::with_spent(
                     wire, &keytag, &status, reconcile, headers,
                 ))

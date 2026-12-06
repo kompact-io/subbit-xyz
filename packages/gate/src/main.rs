@@ -24,38 +24,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Write a starter config.toml (default values) to --config and exit
-    Init {
-        /// Overwrite the file if it already exists
-        #[arg(long)]
-        force: bool,
-    },
     /// Run the server
     Serve,
 }
 
 impl Command {
     async fn run(self, sources: subbit_config::Sources<'_>) -> anyhow::Result<()> {
-        if let Command::Init { force } = self {
-            return Self::init(sources.first(), force);
-        }
         let config: Config = sources.load()?;
         match self {
-            Command::Init { .. } => unreachable!(),
             Command::Serve => Self::serve(config).await,
         }
-    }
-
-    fn init(base: &std::path::Path, force: bool) -> anyhow::Result<()> {
-        if base.exists() && !force {
-            anyhow::bail!(
-                "{} already exists, pass --force to overwrite",
-                base.display()
-            );
-        }
-        write_config(base)?;
-        println!("wrote starter config to {}", base.display());
-        Ok(())
     }
 
     /// Either listener ending ends the process.
@@ -135,13 +113,4 @@ fn main() -> anyhow::Result<()> {
         "SUBBIT_GATE_",
     );
     build_runtime()?.block_on(cli.command.run(sources))
-}
-
-fn write_config(path: &std::path::Path) -> anyhow::Result<()> {
-    // The secret as a file reference, relative to the config.
-    let toml = subbit_config::template(&Config::default(), &[("mac_key", "secrets/gate-mac.key")])
-        .map_err(|e| anyhow::anyhow!("serializing default config: {e}"))?;
-    std::fs::write(path, toml)
-        .map_err(|e| anyhow::anyhow!("writing config {}: {e}", path.display()))?;
-    Ok(())
 }

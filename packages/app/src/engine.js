@@ -12,6 +12,7 @@
 
 import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { toast, clear as clearToasts } from "./toast.js";
+import { devStore } from "./dev.js";
 import { defineCheck, reachable, report } from "./health.js";
 import init, {
   JsConsole,
@@ -132,16 +133,8 @@ const read = () => {
   }
 };
 const saved = read();
-try {
-  // from before prefs were one object
-  if (
-    saved.showLogs === undefined &&
-    localStorage.getItem("subbit-console.showLogs") === "1"
-  )
-    saved.showLogs = true;
-} catch {}
 export const prefs = reactive({
-  showLogs: saved.showLogs === true, // the Log tab (off by default)
+  showLogs: saved.showLogs !== false, // the Log tab (on by default)
   iconsOnly: (saved.iconsOnly ?? saved.hideNavText) === true, // icons only, everywhere
   hideStart: saved.hideStart === true, // the "Getting started" card, dismissed
   expandHelp: saved.expandHelp !== false, // help text shown by default (newcomers)
@@ -169,8 +162,12 @@ export const view = (fn) =>
 
 // Something happened: keep it in the log (the Log tab) and say so, briefly, as
 // a toast. Errors are toasts of kind "error".
-export function note(msg, bad = false) {
+// The Log tab only (progress, say); `note` also toasts.
+export function log(msg, bad = false) {
   logs.value.unshift({ at: new Date().toLocaleTimeString(), msg, bad });
+}
+export function note(msg, bad = false) {
+  log(msg, bad);
   toast(msg.split("\n")[0], bad ? "error" : "info");
 }
 
@@ -326,15 +323,31 @@ export const withWallet = (fn) =>
   });
 
 // Submits the queue: a working copy goes to the wallet, which builds, signs,
-// submits and waits for landing; the result is folded back. Queue edits are
+// submits and waits until final; the result is folded back. Queue edits are
 // refused meanwhile (the engine says so); everything else stays usable.
+// `submitting` follows it, whatever view is showing: each step the engine
+// reports, also logged; the outcome is a note (toast and log).
+export const submitting = reactive({ busy: false, steps: [] });
 export const submitQueue = () =>
   withWallet(async (w) => {
     const s = store.value;
-    const job = await w.submit(s.submitBegin());
+    const step = (line, bad = false) => {
+      submitting.steps.push({ line, bad });
+      log(line, bad);
+    };
+    submitting.busy = true;
+    submitting.steps = [];
     try {
-      return s.submitFinish(job);
+      const job = await w.submit(s.submitBegin(), (line) => step(line));
+      const hash = s.submitFinish(job);
+      submitting.steps.push({ line: `done: ${fmtShort(hash)} is final` });
+      note(`submitted ${hash}: final`);
+      return hash;
+    } catch (e) {
+      submitting.steps.push({ line: `failed: ${e?.message ?? e}`, bad: true });
+      throw e;
     } finally {
+      submitting.busy = false;
       tick.value++;
     }
   });
@@ -401,7 +414,7 @@ export function startOver() {
     localStorage.removeItem(SESSION_KEY);
   } catch {}
   replaceStore(new JsConsole(undefined));
-  prefs.showLogs = false;
+  prefs.showLogs = true;
   prefs.iconsOnly = false;
   logs.value = [];
   clearToasts();
@@ -582,13 +595,14 @@ export const download = (name, text) => {
 };
 
 // Dev convenience: a served dev-store.json (see dev-store.sh) is offered in
-// Settings -> Data.
-fetch("./dev-store.json", { method: "HEAD" })
-  .then((r) => {
-    host.devStore =
-      r.ok && (r.headers.get("content-type") ?? "").includes("json");
-  })
-  .catch(() => {});
+// Settings -> Data. Dev and e2e builds only (dev.js).
+if (devStore)
+  fetch("./dev-store.json", { method: "HEAD" })
+    .then((r) => {
+      host.devStore =
+        r.ok && (r.headers.get("content-type") ?? "").includes("json");
+    })
+    .catch(() => {});
 
 if (!J(initial.configJson()).floe_url) {
   nav.tab = "settings";

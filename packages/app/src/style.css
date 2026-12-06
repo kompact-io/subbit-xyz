@@ -1,5 +1,11 @@
 /* Plain, in the spirit of subbit.xyz: monospace, black on white, thin rules. */
 :root {
+  color-scheme: light dark;
+  /* Button heights (an icon-only button is as wide as it is high) and icon sizes. */
+  --btn-h: 2.25rem;
+  --btn-h-sm: 1.75rem;
+  --ic: 1em; /* beside text, and inline glyph controls */
+  --ic-lg: 1.25rem; /* standalone: the header's status, the phone tab bar */
   --bg: #fff;
   --fg: #111;
   --dim: #6b7280;
@@ -214,6 +220,29 @@ label.check > input {
 button {
   cursor: pointer;
   flex: none;
+  min-height: var(--btn-h);
+}
+/* An icon and its label: centred, one gap between. With no visible label (none
+   given, or "icons only") the button is square and the icon in its middle. */
+button:has(> .ic) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35em;
+}
+button:has(> .ic):not(:has(> .lbl)),
+[data-icons="only"] button:has(> .ic) {
+  min-width: var(--btn-h);
+  padding-inline: 0;
+}
+button.small:has(> .ic):not(:has(> .lbl)),
+[data-icons="only"] button.small:has(> .ic) {
+  min-width: var(--btn-h-sm);
+}
+/* Chromeless controls (glyphs inside text, the header's status) size to their icon. */
+button:is(.quiet, .info-btn, .conn, .close, .link, .copy) {
+  min-width: 0;
+  min-height: 0;
 }
 button:hover:not(:disabled) {
   border-color: var(--fg);
@@ -228,8 +257,8 @@ button.primary {
   border-color: var(--fg);
 }
 button.small {
-  padding: 0.15rem 0.5rem;
-  min-height: 0;
+  padding: 0 0.5rem;
+  min-height: var(--btn-h-sm);
   font-size: 0.85rem;
 }
 button.link {
@@ -252,8 +281,8 @@ button.danger {
   margin: 0.5rem 0;
 }
 .chips button {
-  padding: 0.1rem 0.6rem;
-  min-height: 0;
+  padding-block: 0;
+  min-height: var(--btn-h-sm);
 }
 .chips button.on {
   background: var(--fg);
@@ -422,13 +451,12 @@ th {
   }
   input,
   select,
-  textarea,
-  button {
+  textarea {
     min-height: 0;
     padding: 0.3rem 0.6rem;
   }
-  button.small {
-    padding: 0.1rem 0.5rem;
+  button {
+    padding-block: 0;
   }
   table {
     display: table;
@@ -515,28 +543,10 @@ code {
 /* icons, info tips, the cog */
 .ic {
   display: inline-block;
-  width: 1em;
-  height: 1em;
+  width: var(--ic);
+  height: var(--ic);
   vertical-align: -0.125em;
   flex: none;
-}
-button .ic {
-  margin-right: 0.25em;
-}
-button.icon {
-  border: 0;
-  background: none;
-  padding: 0.3rem;
-  min-height: 0;
-  line-height: 0;
-}
-button.icon .ic {
-  width: 1.4rem;
-  height: 1.4rem;
-  margin: 0;
-}
-button.icon:hover {
-  color: var(--accent);
 }
 .info {
   display: inline;
@@ -550,11 +560,6 @@ button.info-btn {
   color: var(--dim);
   line-height: 1;
   vertical-align: baseline;
-}
-button.info-btn .ic {
-  margin: 0;
-  width: 0.95em;
-  height: 0.95em;
 }
 button.info-btn:hover {
   color: var(--fg);
@@ -571,9 +576,6 @@ nav button {
   align-items: center;
   gap: 0.4rem;
 }
-nav button .ic {
-  margin: 0;
-}
 @media (max-width: 719px) {
   #tabs button {
     flex-direction: column;
@@ -582,8 +584,8 @@ nav button .ic {
     padding: 0.4rem 0.6rem;
   }
   #tabs button .ic {
-    width: 1.3rem;
-    height: 1.3rem;
+    width: var(--ic-lg);
+    height: var(--ic-lg);
   }
 }
 
@@ -656,9 +658,6 @@ ol.steps-list .t {
 #sections button.on {
   color: var(--fg);
   border-bottom-color: var(--fg);
-}
-#sections .ic {
-  margin: 0;
 }
 nav .count {
   margin-left: 0.15rem;
@@ -754,10 +753,8 @@ tr.subline td {
 .toast button.close {
   border: 0;
   background: none;
-  padding: 0 0.3rem;
-  min-height: 0;
-  font-size: 1.2rem;
-  line-height: 1;
+  padding: 0.2rem;
+  line-height: 0;
   color: var(--dim);
 }
 .toast button.close:hover {
@@ -852,11 +849,6 @@ button.quiet {
   color: var(--dim);
   opacity: 0.45;
 }
-button.quiet .ic {
-  margin: 0;
-  width: 0.85em;
-  height: 0.85em;
-}
 button.quiet:hover,
 button.quiet:focus-visible {
   opacity: 1;
@@ -875,10 +867,6 @@ button.quiet.set::after {
   height: 0.3rem;
   border-radius: 50%;
   background: currentColor;
-}
-/* an icon-only button keeps no gap after its icon */
-button.ico .ic {
-  margin: 0;
 }
 /* toggle first, then the tag: tags line up in a column */
 .tagcell {
@@ -1074,8 +1062,8 @@ button.conn {
   cursor: pointer;
 }
 button.conn .ic {
-  width: 1rem;
-  height: 1rem;
+  width: var(--ic-lg);
+  height: var(--ic-lg);
 }
 button.conn.none {
   color: var(--line);
@@ -1090,12 +1078,6 @@ button.conn.ko {
   color: var(--bad);
 }
 /* The status icons sit right after the title, on its line. */
-header .brand {
-  margin-right: 0;
-}
-header #conn {
-  margin-right: auto;
-}
 /* A titled help: the setting, its (?) beside it, the text underneath. */
 .help.titled {
   display: block;
@@ -1265,16 +1247,20 @@ details.step > dl.pairs {
   .cols {
     --c1: 5.5rem;
     --cn: 4.75rem;
-    grid-template-columns: var(--c1) var(--cn) var(--cn) 0 auto 1fr;
+    grid-template-columns: var(--c1) var(--cn) var(--cn) 0 auto minmax(0, 1fr);
     column-gap: 0.4rem;
   }
   ol.tl.inner .cols {
     grid-template-columns:
       calc(var(--c1) - 0.4rem - 0.9rem - 2px) var(--cn)
-      var(--cn) 0 auto 1fr;
+      var(--cn) 0 auto minmax(0, 1fr);
   }
   .cols .note {
     display: none;
+  }
+  /* Date over time: a phone has no room for both on one line. */
+  .cols .when {
+    white-space: normal;
   }
 }
 
@@ -1290,4 +1276,11 @@ ul.in-flight li {
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
+}
+
+/* A submit's steps (Queue), as the engine reports them. */
+.progress ol {
+  margin: 0.5rem 0;
+  padding-left: 1.5rem;
+  font-size: 0.85rem;
 }

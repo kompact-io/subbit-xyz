@@ -36,10 +36,10 @@ cardano-sdk = { workspace = true, features = ["serde"] }
 floe-client = { workspace = true, default-features = false, features = [
   "grpc",
 ] }
-subbit-config = { workspace = true, features = ["clap"] }
+subbit-config = { workspace = true, features = ["clap", "keygen"] }
 subbit-console = { workspace = true, default-features = false }
 subbit-core = { workspace = true, features = ["serde"] }
-subbit-floe = { workspace = true }
+subbit-floe = { workspace = true, features = ["network"] }
 subbit-wallet = { workspace = true, default-features = false, features = [
   "tokio",
 ] }
@@ -59,5 +59,6 @@ subbit-build-info.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+figment.workspace = true
 http.workspace = true
 minicbor = { workspace = true, features = ["alloc"] }

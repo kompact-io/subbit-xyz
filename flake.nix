@@ -48,6 +48,7 @@
       }: let
         clang-unwrapped = pkgs.llvmPackages_latest.clang-unwrapped;
         wasmBindgenCli = import ./nix/wasm-bindgen-cli.nix {inherit lib pkgs;};
+        ports = import ./nix/ports.nix;
 
         gitHash = self.shortRev or self.dirtyShortRev or "unknown";
         devShell = {
@@ -81,6 +82,7 @@
               pkgs.process-compose
               pkgs.darkhttpd
               pkgs.victoriametrics
+              pkgs.just
             ]
             ++ lib.concatMap (crate: crate.crane.args.nativeBuildInputs) (lib.attrValues config.rust-project.crates);
 
@@ -132,32 +134,46 @@
           inherit pkgs;
           page = ./stack/canary-stats/index.html;
         };
-        process-compose."echo-stack" = {
-          settings.processes = {
-            # Fresh config each run: `subbit-gate`'s and `echo-proxy`'s own `init` defaults
-            # are enough for this demo. Gate's starter config reads its mac key from
-            # `secrets/gate-mac.key` next to it, so that is written fresh too.
-            setup = {
-              command = ''
-                rm -rf .echo-stack-run && mkdir -p .echo-stack-run/secrets
-                (umask 077; ${pkgs.openssl}/bin/openssl rand -hex 32 > .echo-stack-run/secrets/gate-mac.key)
-                ${config.packages.subbit-gate}/bin/subbit-gate \
-                  --config .echo-stack-run/subbit-gate.toml init
-                ${config.packages.subbit-examples-echo-proxy}/bin/echo-proxy \
-                  --config .echo-stack-run/echo-proxy.toml init
-              '';
+        # Its own module so that, being Linux only, it can be absent elsewhere.
+        imports = [
+          {
+            packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              adhoc-deploy = import ./nix/adhoc-deploy.nix {
+                inherit lib pkgs self;
+                inherit (inputs) nixpkgs;
+              };
             };
+          }
+        ];
+        process-compose."echo-stack" = let
+          addr = port: "127.0.0.1:${toString port}";
+          run = ".echo-stack-run";
+        in {
+          # A fresh base each run, of which only the gate runs, without an index.
+          settings.processes = {
+            setup.command = ''
+              rm -rf ${run}
+              ${config.packages.subbit-gate}/bin/subbit-gate-setup setup ${run} --defaults --network preprod
+            '';
             subbit-gate = {
-              command = "${config.packages.subbit-gate}/bin/subbit-gate --config .echo-stack-run/subbit-gate.toml serve";
-              environment.SUBBIT_GATE_LISTEN = "0.0.0.0:7822";
+              command = "${config.packages.subbit-gate}/bin/subbit-gate --config ${run}/gate.toml serve";
+              environment = {
+                SUBBIT_GATE_LISTEN = addr ports.gate;
+                SUBBIT_GATE_DB__DB_PATH = "${run}/gate.redb";
+              };
               depends_on.setup.condition = "process_completed_successfully";
             };
             echo-server = {
-              command = "${config.packages.subbit-examples-echo-server}/bin/echo-server --port 3246";
+              command = "${config.packages.subbit-examples-echo-server}/bin/echo-server --addr 127.0.0.1 --port ${toString ports.echo-server}";
               depends_on.setup.condition = "process_completed_successfully";
             };
             echo-proxy = {
-              command = "${config.packages.subbit-examples-echo-proxy}/bin/echo-proxy --config .echo-stack-run/echo-proxy.toml run";
+              command = "${config.packages.subbit-examples-echo-proxy}/bin/echo-proxy --config /dev/null run";
+              environment = {
+                ECHO_PROXY_LISTEN = addr ports.echo-proxy;
+                ECHO_PROXY_UPSTREAM = addr ports.echo-server;
+                ECHO_PROXY_SUBBIT__GATE = addr ports.gate;
+              };
               depends_on = {
                 setup.condition = "process_completed_successfully";
                 subbit-gate.condition = "process_started";
@@ -288,15 +304,8 @@
         };
       };
       flake = {
-        nixosModules.provider-services = import ./nix/nixos/provider-services.nix {inherit self;};
-        nixosModules.colocated-provider = {
-          imports = [
-            self.nixosModules.provider-services
-            (import ./nix/nixos/colocated-provider.nix)
-          ];
-        };
+        nixosModules.provider = import ./nix/nixos/provider.nix {inherit self;};
         nixosModules.echo = import ./nix/nixos/echo.nix {inherit self;};
-        nixosModules.console-web = import ./nix/nixos/console-web.nix {inherit self;};
       };
     };
 }

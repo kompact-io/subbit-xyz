@@ -5,7 +5,7 @@
   wasmBindgenCli,
 }: let
   bindgen =
-    pkgs.runCommand "subbit-console-web" {
+    pkgs.runCommand "subbit-console-bindgen" {
       nativeBuildInputs = [wasmBindgenCli];
     } ''
       mkdir -p $out

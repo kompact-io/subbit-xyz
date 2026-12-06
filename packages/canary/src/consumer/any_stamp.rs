@@ -210,7 +210,7 @@ fn level_costs(catalog: &Catalog) -> anyhow::Result<BTreeMap<char, u64>> {
             .find(|(p, _)| *p == path)
             .map(|(_, info)| &info.cost)
         {
-            Some(Cost::ByRequest(n)) => {
+            Some(Cost::Flat(n)) => {
                 costs.insert(level, *n);
             }
             other => anyhow::bail!("provider catalog has no flat cost for {path}: {other:?}"),

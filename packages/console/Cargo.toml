@@ -32,6 +32,8 @@ cardano-sdk = { workspace = true, features = ["serde"] }
 subbit-core = { workspace = true, features = ["serde"] }
 subbit-l1-dto = { workspace = true, features = ["serde"] }
 subbit-l2-dto = { workspace = true, features = ["serde"] }
+# `StampSetup` only (the channel page's "Copy stamp setup").
+subbit-stamp = { workspace = true }
 # Lineage comes from `subbit-index` over HTTP (`Ctx::refresh_lineage`): the
 # client picks reqwest on native and gloo-net on wasm32 by target.
 subbit-index-client = { workspace = true, features = ["http-json"] }

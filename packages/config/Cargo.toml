@@ -15,8 +15,12 @@ thiserror.workspace = true
 serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
+hex = { workspace = true, features = ["alloc"], optional = true }
+rand = { workspace = true, optional = true }
 
 
 [features]
 default = ["clap"]
 clap = ["dep:clap"]
+# `key`: generating the secret files `<name>_file` refers to.
+keygen = ["dep:hex", "dep:rand"]

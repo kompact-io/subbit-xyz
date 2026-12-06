@@ -79,6 +79,26 @@ one index per call (`brief::Known`). Re-deriving them per channel was ~11M ed255
 per render on a canary store and froze the page for two minutes; moving work to a worker did
 not help until that was fixed. Profile before moving work around.
 
+## Links
+
+A provider links `<console>/open/?provider=<base URL>` (e.g. the Echo page links
+`https://app.subbit.xyz/open/`). That static page (`packages/app/public/open/`) forwards to
+the console the visitor chose, which it remembers, else offers its own, so a provider links
+one place whatever console its visitors use. `/open/` alone changes or forgets the choice.
+The console takes it as `?open=<base URL>` (`src/link.js`): an unknown provider is added,
+after asking, under its host name, its terms are fetched, and New channel opens with it
+chosen.
+
+The manifest adds `protocol_handlers` for `web+subbit:<base URL>`, which lands as
+`?open=web+subbit:…`, and `launch_handler: navigate-existing`. A web app can't claim a URI
+scheme beyond that: only an installed app in desktop Chromium takes `web+subbit:`. On
+Android an installed app opens its own in-scope links, the forwarding page included.
+
+Back the other way, once a channel's open is final and its IOU signing key is held here, the
+channel page offers "Copy stamp setup": one `subbit-stamp:1:<key>:<tag>` line
+(`subbit_stamp::StampSetup`) that a client's stamp is built from (`JsStamp.fromSetup`). The
+key stays the console's; the client only borrows it to spend.
+
 ## Browser notes
 
 - A `<dialog>` opened with `showModal()` sits in the top layer above any `z-index`. Toasts are a
@@ -96,4 +116,5 @@ not help until that was fixed. Profile before moving work around.
 Floe (and, opt-in, the real one); see `packages/console/README.md` for how to run it. Gotchas:
 `innerText` follows `text-transform`; leaving a view remounts it and resets its filters;
 `pkill -f <pattern>` from a shell whose command line contains the pattern kills that shell; the
-browser logs failed health probes whatever the page does, so the e2e ignores those URLs.
+browser logs failed health probes whatever the page does, so the e2e ignores those URLs; a
+`Page.navigate` that changes only the hash fires no load event (`navigate` reloads instead).

@@ -9,6 +9,9 @@ pub use id::Id;
 pub mod config;
 pub use config::Config;
 
+pub mod setup;
+pub use setup::{SetupError, StampSetup};
+
 pub mod cache;
 pub use cache::Cache;
 

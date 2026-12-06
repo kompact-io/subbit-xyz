@@ -5,7 +5,8 @@
 // this only renders. Back returns to the list as it was (its filters are in
 // the route).
 import { computed, reactive, ref } from "vue";
-import { host, nav, view, J } from "../engine.js";
+import { host, nav, view, run, store, J } from "../engine.js";
+import { copyText } from "../copy.js";
 import Mono from "../components/Mono.vue";
 import Icon from "../components/Icon.vue";
 import StepRow from "../components/StepRow.vue";
@@ -49,6 +50,11 @@ const d = view((s) => {
     return { error: e?.message ?? String(e) };
   }
 });
+// Everything a client's stamp needs for this channel, in one paste.
+const copySetup = () =>
+  run(() =>
+    copyText(store.value.stampSetup(d.value.iou_key_raw, d.value.tag_hex)),
+  );
 </script>
 
 <template>
@@ -163,6 +169,17 @@ const d = view((s) => {
           <dd>{{ d.can.join(", ") }}</dd>
         </div>
       </dl>
+
+      <div v-if="d.stamp_setup" class="stamp-setup">
+        <button type="button" class="small" @click="copySetup">
+          <Icon name="key" /><span class="lbl">Copy stamp setup</span>
+        </button>
+        <p class="dim small">
+          Paste it into the app that pays from this channel. It holds this
+          channel's IOU signing key: whoever has it can spend the channel's
+          funds.
+        </p>
+      </div>
 
       <details class="view-settings">
         <summary class="dim">view settings</summary>

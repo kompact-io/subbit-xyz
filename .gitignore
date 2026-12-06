@@ -38,13 +38,6 @@ echo-proxy-config.toml
 .canary-stack/
 subbit-console.json
 
-# sendit: a filled-in stack config and keys
-examples/sendit/stack/stack.toml
-examples/sendit/stack/provider.env
-
-# sendit demo: generated configs, with keys
-examples/sendit/demo/
-
 # Canary stack state: VictoriaMetrics data and per-run dirs (logs, gate db, snapshots).
 # Its keys live in `stack/<network>/secrets/`, covered by `secrets/` above.
 stack/.state/

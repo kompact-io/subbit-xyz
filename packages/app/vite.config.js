@@ -69,10 +69,16 @@ export default defineConfig({
         name: "Subbit console",
         short_name: "Subbit",
         description: "Manage subbit channels",
-        theme_color: "#ffffff",
-        background_color: "#ffffff",
+        // A manifest cannot follow the colour scheme: dark, as the app in dark mode (style.css
+        // --bg). The page's theme-color metas (index.html) follow it where they can.
+        theme_color: "#111111",
+        background_color: "#111111",
         display: "standalone",
         start_url: "./",
+        // Links (link.js): a followed link lands in the open app window, and in
+        // Chromium an installed app also takes `web+subbit:` links.
+        launch_handler: { client_mode: "navigate-existing" },
+        protocol_handlers: [{ protocol: "web+subbit", url: "./?open=%s" }],
         icons: [
           {
             src: "logo.png",
@@ -87,6 +93,8 @@ export default defineConfig({
       workbox: {
         globPatterns: ["**/*.{js,css,html,wasm,png}"],
         maximumFileSizeToCacheInBytes: 16 * 1024 * 1024, // the wasm engine is ~4 MB
+        // The link page (public/open/) is its own page, not a route of the app.
+        navigateFallbackDenylist: [/\/open\//],
       },
     }),
   ],

@@ -60,7 +60,7 @@ mod tests {
                 resources: vec![(
                     "/{*rest}".to_string(),
                     crate::ResourceInfo {
-                        cost: crate::Cost::ByRequest(1_000),
+                        cost: crate::Cost::Flat(1_000),
                         description: "Access to a metered resource".to_string(),
                         mime_type: "application/octet-stream".to_string(),
                         max_timeout_seconds: 60,

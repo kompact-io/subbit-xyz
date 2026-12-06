@@ -4,6 +4,7 @@
 // focus is on it, so there is time to read (or select) it.
 import { onBeforeUnmount, watch } from "vue";
 import { TTL, dismiss, toasts, toastHost } from "../toast.js";
+import Icon from "./Icon.vue";
 
 const timers = new Map(); // id -> { handle, left, started }
 
@@ -83,7 +84,7 @@ onBeforeUnmount(() => [...timers.keys()].forEach(stop));
             title="Dismiss"
             @click="dismiss(t.id)"
           >
-            ×
+            <Icon name="x" />
           </button>
         </div>
       </TransitionGroup>

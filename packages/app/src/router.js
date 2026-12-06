@@ -78,6 +78,22 @@ function fromHash() {
 }
 
 export function startRouter() {
+  // `?open=` (link.js) is taken off the address and acted on once the app is
+  // showing, so after first-run setup if need be.
+  const link = new URLSearchParams(location.search).get("open");
+  if (link) {
+    history.replaceState(null, "", location.pathname + location.hash);
+    const stop = watch(
+      active,
+      (on) => {
+        if (!on) return;
+        queueMicrotask(() => stop());
+        import("./link.js").then((m) => m.openLink(link));
+      },
+      { immediate: true },
+    );
+  }
+
   // The address bar wins at startup; an unknown or missing hash is replaced
   // by where the app is.
   if (active() && !fromHash()) history.replaceState(null, "", format(nav));

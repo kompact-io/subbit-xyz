@@ -13,6 +13,8 @@ default = []
 # Getting a tx on chain: Floe DTO -> `cardano_sdk` types, submit, landed and
 # spent-input observation, and the `Pending` retry tracker.
 submit = ["dep:cardano-sdk", "dep:minicbor_old", "dep:hex"]
+# Per-network facts: Kompact's public endpoints.
+network = ["dep:cardano-sdk"]
 # Floe DTO -> subbit channel data (needs only `subbit-l1-dto`; no `cardano-sdk`,
 # no `subbit-tx`).
 subbit = ["dep:subbit-l1-dto", "dep:amaru-kernel", "dep:minicbor"]

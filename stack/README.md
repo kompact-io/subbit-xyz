@@ -6,8 +6,9 @@ A process-compose stack for running tests. It is comprised of:
 
 - provider services: `subbit-index`, `subbit-gate`, `subbit-claim`;
 - the consumer load generator: `canary`;
-- auxiliary: `canary-init` (fuels claim), `canary-tidy` (on demand), VictoriaMetrics,
-  `canary-stats`, `vm-snapshot`.
+- auxiliary: `config-check` (`subbit-gate-setup check`, before the providers start),
+  `canary-init` (fuels claim), `canary-tidy` (on demand), VictoriaMetrics, `canary-stats`,
+  `vm-snapshot`.
 
 It is defined in `nix/canary-stack.nix`. Nix users run it with `nix run .#canary-stack`;
 everyone else with `stack/bin/run.sh`, which runs the same stack from
@@ -34,7 +35,7 @@ Each process loads its base file, then its scenario file over it (see
 stack/
   <network>/               a base, e.g. preprod/
     index.toml             Floe, validator
-    gate.toml              mac key, terms.network/script/asset/provider
+    gate.toml              mac key, terms (identity, plus a starter offer)
     claim.toml             network, Floe, wallet and provider keys, addresses
     canary.toml            network, Floe, canary's keys
     secrets/*.key          gitignored: one 32-byte hex key per file
@@ -43,61 +44,38 @@ stack/
     gate.toml              the rest of the terms, the catalog, tuning
     claim.toml             polling, claim thresholds
     index.toml             polling
-  bin/                     scripts: base.sh, secrets.sh, run.sh, and the stack's helpers
+  bin/                     run.sh, and the stack's helpers
   process-compose.yaml     the stack for run.sh; generated, see Run
   victoriametrics.yml      its scrape config; generated
   canary-stats/            the dashboard page
   .state/                  gitignored: VictoriaMetrics data and runs/
 ```
 
-There is some coupling between config files to be aware of. See below.
-
-The scripts need `git`, `jq` and `openssl` on `PATH`, and `subbit-console`: a cargo build
-in `target/` (`cargo build --release -p subbit-console`), or on `PATH`. See
-[Without nix](#without-nix).
+`subbit-console` is needed only for the one-off steps below (funding, the reference
+script): a cargo build in `target/` (`cargo build --release -p subbit-console`), or on
+`PATH`.
 
 ### Configs
 
-A base is four files, `stack/$net/{index,gate,claim,canary}.toml` (see the
-[base reference](#base-reference)). The scenarios in `stack/scenarios/` already exist and
-run on any base. There are three ways to write a base.
-
-**With the script** (recommended):
+A base is four files, `stack/$net/{index,gate,claim,canary}.toml`, and five keys in
+`stack/$net/secrets/` (see the [base reference](#base-reference)). The scenarios in
+`stack/scenarios/` already exist and run on any base. Two commands write a base:
 
 ```sh
-stack/bin/base.sh $net --floe <url>
+subbit-gate-setup setup stack/$net    # index, gate, claim; a walkthrough, or --defaults
+canary init stack/$net                # canary
 ```
 
-It writes the four files: the network, the Floe endpoint, and the validator hash (from
-`packages/tx/plutus.json`). Existing files are kept unless `--force`. Its options:
+`setup` walks through the network, Floe's gRPC endpoint (only preprod's is known), each
+key (keep, generate, or enter one), claim's `ref_script_host` and `change_address`, and the
+gate's offer, then writes nothing until you confirm its review. `--defaults` (or no
+terminal) skips the walkthrough: flags, else the dir's values, else defaults. It derives
+the rest from the code and the keys. Files hold only what differs from the code's
+defaults, so a re-run keeps every value and key and drops only comments
+([deploy.md](../docs/design/deploy.md#subbit-gate-setup) has the details).
 
-- `--network <preprod|preview|mainnet>`: by default the dir name.
-- `--floe <url>`: Floe's gRPC endpoint; only preprod's is known.
-- `--ref-script-host <addr>`, `--change-address <addr>`: where claim finds the validator's
-  reference script, and where claimed funds go. Both default to claim's own wallet.
-
-**From a template.** Each binary's `init` writes a starter config with every key and its
-default:
-
-```sh
-subbit-index --config /tmp/index.toml init
-subbit-gate  --config /tmp/gate.toml  init
-subbit-claim --config /tmp/claim.toml init
-```
-
-Keep only the base keys (the [base reference](#base-reference)) in `stack/$net/`; the rest
-belong to scenarios. Canary has no `init`: copy `stack/preprod/canary.toml`.
-
-**By hand**, from the [base reference](#base-reference) or a copy of `stack/preprod/`.
-
-Either way, the configs point at their secrets by file, relative to the config:
-`mac_key_file = "secrets/gate-mac.key"` sets `mac_key` from that file (see
-[Configuration](#configuration)). The `init` templates do too. Those files are the next
-step.
-
-### Create the secrets
-
-The base names five key files under `stack/$net/secrets/`:
+`canary init`, and `setup` without a walkthrough, generate the keys they need if missing
+and keep existing ones. Each key is 32 bytes, hex:
 
 | File                | Used by                       | What                                   |
 | ------------------- | ----------------------------- | -------------------------------------- |
@@ -107,15 +85,12 @@ The base names five key files under `stack/$net/secrets/`:
 | `canary-seed.key`   | canary `l2_seed_hex`          | every consumer key derives from it     |
 | `canary-wallet.key` | canary `wallet_skey`          | pays for every `Open`, and fuels claim |
 
-Each is 32 bytes, hex. Generate them with helper:
-
-```sh
-stack/bin/secrets.sh $net
-```
-
-It writes each missing key (existing ones are kept), sets `terms.provider` in
-`stack/$net/gate.toml` to the provider key's hash, and prints the two wallets' addresses.
 Commit a changed `terms.provider` only if the key is meant to be shared.
+
+`subbit-gate-setup check stack/$net --overlay stack/scenarios/<name>` checks a base under a
+scenario: what must agree across files (see [values that must agree](#values-that-must-agree)),
+and that no file sets what the stack sets by env. The stack runs it first, as
+`config-check`, and starts no provider if it fails.
 
 ### Fund wallet
 
@@ -123,8 +98,7 @@ Canary's wallet funds all consumers.
 It also can provide initial funds to subbit-claim if required.
 It requires funds. On a testnet this can be done via the [faucet](https://docs.cardano.org/cardano-testnets/tools/faucet)).
 
-`secrets.sh` will print the address to fund.
-Alternatively, subbit-console cna be used.
+`canary init` prints the address to fund. Alternatively, with subbit-console:
 
 ```sh
 export SUBBIT_CONSOLE_PATH=$(mktemp -d)/store.json
@@ -149,14 +123,14 @@ subbit-console reference upload --address <ref_script_host>
 ```
 
 `<ref_script_host>` is the base's `ref_script_host`, or claim's wallet address (printed by
-`secrets.sh`) if it is unset.
+`subbit-gate-setup`) if it is unset.
 
 ## Scenarios
 
 A scenario is a dir of up to four files, one per process, each layered over that process's
 base file. `canary.toml` is required; the others hold what the scenario sets for that
-service. The base holds only the network-fixed terms, and no catalog, polling or tuning,
-so in practice a scenario has all four. None holds keys or network details, so scenarios
+service. The base holds the network-fixed terms and a starter offer, and leaves polling
+and tuning at the code's defaults, so in practice a scenario has all four. None holds keys or network details, so scenarios
 can be committed and run on any base.
 
 | File          | Holds                                                                                                                  |
@@ -248,9 +222,6 @@ It checks for all of them before starting anything, and names what is missing. O
 first run it fetches the dashboard's uPlot into `stack/canary-stats/vendor/` (gitignored),
 at the version and hash nix pins.
 
-`secrets.sh` finds `subbit-console` the same way: `target/release`, else `target/debug`,
-else `PATH`, or `SUBBIT_CONSOLE=<path>`.
-
 `stack/process-compose.yaml` and `stack/victoriametrics.yml` are generated from
 `nix/canary-stack.nix`: don't edit them. The `nix-sync` pre-commit hook rewrites them on
 every commit, so a change to the stack's definition reaches both ways of running it.
@@ -304,26 +275,26 @@ Each process loads its config with `subbit-config`, in this order (later wins):
 **File references.** In any layer, `<key>_file = "<path>"` sets `<key>` to the file's
 contents, whitespace trimmed. A relative path is from the TOML that sets it, or from the
 working directory when set by env. A layer may set `<key>` or `<key>_file`, not both;
-across layers the later wins, whichever form. Every secret in the configs, and in the
-`init` templates, is a file reference. A literal still works, e.g. for a one-off:
+across layers the later wins, whichever form. Every secret in the configs is a file
+reference. A literal still works, e.g. for a one-off:
 `SUBBIT_GATE_MAC_KEY=<hex>`.
 
 ## Base reference
 
-What `base.sh` writes. Keys the stack sets by env are listed so you leave them out.
+What `subbit-gate-setup setup` and `canary init` write. Keys the stack sets by env are
+listed so you leave them out: `check` refuses a file that sets them.
 
 | File          | Key                                                   | Value                                                               |
 | ------------- | ----------------------------------------------------- | ------------------------------------------------------------------- |
 | `index.toml`  | `cardano.endpoint`                                    | the network's Floe                                                  |
-|               | `cardano.scheme`                                      | how to talk to Floe: `grpc`, `http-json` or `http-cbor`             |
-|               | `cardano.validator_hash`                              | the validator's hash (below)                                        |
-|               | `cardano.min_ada_buffer`                              | `subbit_tx::MIN_ADA_BUFFER`, `2_000_000`                            |
+|               | `cardano.validator_hash`                              | `subbit_tx::VALIDATOR`                                              |
+|               | `cardano.min_ada_buffer`                              | `subbit_tx::MIN_ADA_BUFFER`                                         |
 |               | `listen`, `telemetry.listen`                          | stack: set by env                                                   |
 | `gate.toml`   | `mac_key_file`                                        | `secrets/gate-mac.key`                                              |
 |               | `terms.network`                                       | `Preprod`, `Preview` or `Mainnet`                                   |
-|               | `terms.script`                                        | the validator's hash (below)                                        |
-|               | `terms.asset`                                         | what channels are funded in: `Lovelace`                             |
-|               | `terms.provider`                                      | hash of `secrets/provider.key`; `secrets.sh` sets it                |
+|               | `terms.script`                                        | `subbit_tx::VALIDATOR`                                              |
+|               | `terms.provider`                                      | hash of `secrets/provider.key`                                      |
+|               | `terms.{asset,close_period,confirmation_depth,…}`     | the offer: a starter, set per scenario                              |
 |               | `listen`, `metrics.listen`, `index.url`, `db.db_path` | stack: set by env                                                   |
 | `claim.toml`  | `network`                                             | as `terms.network`                                                  |
 |               | `wallet_key_file`                                     | `secrets/claim-wallet.key`                                          |
@@ -340,21 +311,15 @@ What `base.sh` writes. Keys the stack sets by env are listed so you leave them o
 
 ### Values that must agree
 
-| What           | Where                                                              | Checked                                           |
-| -------------- | ------------------------------------------------------------------ | ------------------------------------------------- |
-| network        | gate `terms.network`, claim `network`, canary `network`            | canary vs gate at startup; claim not              |
-| validator hash | index `cardano.validator_hash`, gate `terms.script`                | no                                                |
-| provider       | gate `terms.provider` = hash of claim's `keyring.keys.provider`    | no: claim ignores channels that are not its keys' |
-| history depth  | index `retained_depth` ≥ scenario gate `finality_depth`            | gate stays unready                                |
-| priced routes  | scenario canary personas' `levels` ⊆ scenario gate `terms.catalog` | no: spends on unlisted routes fail                |
-
-`base.sh` and `secrets.sh` write the first four consistently. The validator hash is the
-same on every network: `subbit_tx::VALIDATOR`, the `subbit.subbit.spend` hash in
-`packages/tx/plutus.json`:
-
-```sh
-jq -r '.validators[] | select(.title == "subbit.subbit.spend") | .hash' packages/tx/plutus.json
-```
+| What          | Where                                                              | Checked                            |
+| ------------- | ------------------------------------------------------------------ | ---------------------------------- |
+| network       | gate `terms.network`, claim `network`                              | `check`                            |
+|               | canary `network`                                                   | canary vs gate at startup          |
+| Floe          | index `cardano.endpoint`, claim `floe.endpoint`                    | `check`                            |
+| validator     | index `cardano.validator_hash`, gate `terms.script`, the code      | `check`                            |
+| provider      | gate `terms.provider` = hash of claim's `keyring.keys.provider`    | `check`                            |
+| history depth | index `retained_depth` ≥ gate `finality_depth`                     | `check`; gate also stays unready   |
+| priced routes | scenario canary personas' `levels` ⊆ scenario gate `terms.catalog` | no: spends on unlisted routes fail |
 
 ## Benchmarking
 

@@ -1,6 +1,10 @@
 use wasm_bindgen::prelude::*;
 
-use crate::{Id, Stamp, dialect::vanilla};
+use crate::{
+    Id, Stamp,
+    catalog::{self, Charge},
+    dialect::vanilla,
+};
 
 #[wasm_bindgen]
 pub struct JsStamp(Stamp);
@@ -18,6 +22,14 @@ impl JsStamp {
         let id = Id::new(key, tag);
         let ttl = subbit_core::Duration::from_secs(ttl_relative_secs);
         Ok(JsStamp(Stamp::new(id, ttl)))
+    }
+
+    /// `setup`: a `StampSetup` line, as the console's "Copy stamp setup" gives.
+    #[wasm_bindgen(js_name = fromSetup)]
+    pub fn from_setup(setup: &str, ttl_relative_secs: u64) -> Result<JsStamp, JsError> {
+        let setup: crate::StampSetup = setup.parse().map_err(|e| JsError::new(&format!("{e}")))?;
+        let ttl = subbit_core::Duration::from_secs(ttl_relative_secs);
+        Ok(JsStamp(Stamp::new(setup.into(), ttl)))
     }
 
     /// Base64 request envelope; send it yourself, then pass the reply to `response`.
@@ -53,6 +65,17 @@ impl JsStamp {
         self.0
             .set_catalog(catalog)
             .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// The cached catalog's quote for `path`, matched as the gate does; `None` when out of
+    /// catalog.
+    #[wasm_bindgen(js_name = quote)]
+    pub fn quote(&mut self, path: &str) -> Result<Option<u64>, JsError> {
+        match self.0.resolve_charge(path, &catalog::reject) {
+            Ok(Charge::Priced(cost)) => Ok(Some(cost)),
+            Ok(Charge::Reject | Charge::Unpriced) => Ok(None),
+            Err(e) => Err(JsError::new(&e.to_string())),
+        }
     }
 
     /// JSON, for the JS side to present for consent.

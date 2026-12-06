@@ -94,10 +94,15 @@ async fn dispatch(
             let mut backend = floe(ctx).await?;
             let mut wallet = submitter(ctx, subbit_wallet::Policy::DEFAULT).await?;
             *dirty = true;
-            r.note("submitting -- waiting for it to land");
             let clock = wallet.clock().clone();
-            let hash =
-                crate::sync_and_submit(wallet.wallet_mut(), &mut backend, &clock, ctx).await?;
+            let hash = crate::sync_and_submit(
+                wallet.wallet_mut(),
+                &mut backend,
+                &clock,
+                ctx,
+                &mut |line| r.note(line),
+            )
+            .await?;
             r.out(&json!({ "tx": hash.to_string() }))?;
         }
         Cmd::Providers(p) => match p {
@@ -188,6 +193,10 @@ async fn dispatch(
                 r.out(&json!({ "removed": *dirty }))?;
             }
             KeyringCmd::List => r.out(&ctx.keyring_labels())?,
+            KeyringCmd::Reveal { label } => match ctx.keyring_reveal(&label) {
+                Some(key) => r.secret(&label, &hex::encode(key.to_bytes()))?,
+                None => return Err(Error::LabelNotFound(label)),
+            },
         },
         Cmd::Consumers(c) => match c {
             ConsumersCmd::Add { label, vkh } => {
@@ -338,7 +347,8 @@ async fn dispatch(
             };
             r.out(&json!({ "tx": hash.to_string() }))?;
         }
-        Cmd::Export => r.document(&*ctx)?,
+        Cmd::Export { essentials: false } => r.document(&*ctx)?,
+        Cmd::Export { essentials: true } => r.document(&ctx.essentials())?,
         Cmd::Delete => {
             *ctx = Ctx::default();
             *dirty = true;

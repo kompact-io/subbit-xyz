@@ -118,6 +118,22 @@ impl Providers {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// What a refetch can't restore: every URL, and the terms of hand-entered
+    /// entries (`Ctx::essentials`).
+    pub fn essentials(&self) -> Self {
+        let entries = self.entries.iter().map(|(label, e)| {
+            let entry = ProviderEntry {
+                base_url: e.base_url.clone(),
+                terms: e.terms.clone().filter(|_| e.fetched_at.is_none()),
+                fetched_at: None,
+            };
+            (label.clone(), entry)
+        });
+        Self {
+            entries: entries.collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +155,7 @@ mod tests {
                 resources: vec![(
                     "/{*rest}".to_string(),
                     ResourceInfo {
-                        cost: Cost::ByRequest(0),
+                        cost: Cost::Flat(0),
                         description: String::new(),
                         mime_type: String::new(),
                         max_timeout_seconds: 0,
@@ -202,5 +218,25 @@ mod tests {
         .unwrap();
 
         assert!(book.by_provider(&Hash28::from([9u8; 28])).is_empty());
+    }
+
+    #[test]
+    fn essentials_keep_urls_and_hand_entered_terms_only() {
+        let key = Hash28::from([9u8; 28]);
+        let mut book = Providers::default();
+        book.set(
+            "manual".to_string(),
+            ProviderEntry::manual("https://manual.example".to_string(), terms(key)),
+        );
+        book.set(
+            "fetched".to_string(),
+            ProviderEntry::fetched("https://fetched.example".to_string(), terms(key), 1),
+        );
+
+        let kept = book.essentials();
+        assert!(kept.get("manual").unwrap().terms.is_some());
+        let fetched = kept.get("fetched").unwrap();
+        assert_eq!(fetched.base_url, "https://fetched.example");
+        assert!(fetched.terms.is_none() && fetched.fetched_at.is_none());
     }
 }

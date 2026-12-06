@@ -66,7 +66,12 @@ pub(super) enum Cmd {
     #[command(subcommand)]
     Reference(ReferenceCmd),
     /// The whole store as JSON.
-    Export,
+    Export {
+        /// Only what nothing else can restore: keys, address book, provider
+        /// URLs, settings.
+        #[arg(long)]
+        essentials: bool,
+    },
     /// Permanently clear the store.
     Delete,
 }
@@ -232,6 +237,10 @@ pub(super) enum KeyringCmd {
         label: String,
     },
     List,
+    /// Print a key's seed, for backup.
+    Reveal {
+        label: String,
+    },
 }
 
 #[derive(Subcommand)]

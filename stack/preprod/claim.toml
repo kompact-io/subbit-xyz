@@ -1,18 +1,13 @@
-# subbit-claim, preprod base: what the network and the provider's keys fix. A scenario
-# (`stack/scenarios/<name>/claim.toml`) adds polling and claim thresholds; the stack's env
-# adds the gate URL and the telemetry listener.
+# Written by `subbit-gate-setup setup`: a re-run keeps values, not comments. Wiring
+# (listeners, URLs, the db path) is the deployer's, as env.
 
-network = "Preprod"
-# Claim's own wallet: fees and collateral. canary-init keeps it fuelled.
-wallet_key_file = "secrets/claim-wallet.key"
-# The provider's main wallet: it hosts the validator's reference script and receives
-# what claim claims, beyond the fuel utxos claim keeps for itself.
-ref_script_host = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
 change_address = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
+network = "preprod"
+ref_script_host = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
+wallet_key_file = "secrets/claim-wallet.key"
 
 [floe]
 endpoint = "https://grpc.floe.kompact.io"
 
 [keyring.keys]
-# The provider key: signs Sub/Settle. Its hash is `terms.provider` in gate.toml.
 provider_file = "secrets/provider.key"

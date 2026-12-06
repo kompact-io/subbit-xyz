@@ -102,7 +102,7 @@ pub(crate) mod tests {
                 resources: vec![(
                     "/{*rest}".to_string(),
                     crate::ResourceInfo {
-                        cost: crate::Cost::ByRequest(0),
+                        cost: crate::Cost::Flat(0),
                         description: "Access to a metered resource".to_string(),
                         mime_type: "application/octet-stream".to_string(),
                         max_timeout_seconds: 60,

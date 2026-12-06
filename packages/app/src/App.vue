@@ -115,7 +115,7 @@ const conns = computed(() => {
         `Wallet${host.session ? " " + (host.session.name ?? host.session.backend) : ""}`,
       ),
     },
-  ];
+  ].filter((x) => x.name !== "index" || c.index_url); // optional: unset, Floe stands in
 });
 const current = computed(() =>
   nav.tab === "settings" ? sections[nav.section] : useViews[nav.tab],

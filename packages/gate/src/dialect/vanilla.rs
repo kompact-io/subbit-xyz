@@ -145,6 +145,29 @@ mod tests {
         }
     }
 
+    const PER_KIB: subbit_l2_dto::PerKib = subbit_l2_dto::PerKib {
+        per_kib: 1,
+        max_bytes: 10_240,
+    };
+
+    /// Quote 5 + 10 = 15.
+    fn egress_cost() -> subbit_l2_dto::Cost {
+        subbit_l2_dto::Cost::Bytes(subbit_l2_dto::Bytes {
+            base: 5,
+            ingress: None,
+            egress: Some(PER_KIB),
+        })
+    }
+
+    /// Quote 5 + 10 = 15.
+    fn ingress_cost() -> subbit_l2_dto::Cost {
+        subbit_l2_dto::Cost::Bytes(subbit_l2_dto::Bytes {
+            base: 5,
+            ingress: Some(PER_KIB),
+            egress: None,
+        })
+    }
+
     fn test_terms() -> Terms {
         Terms {
             network: Network::Preprod,
@@ -154,13 +177,13 @@ mod tests {
             close_period: Duration::from_secs(900),
             confirmation_depth: 3,
             min_iou_amount: 0,
-            catalog: catalog_dto(subbit_l2_dto::Cost::ByRequest(0)),
+            catalog: catalog_dto(subbit_l2_dto::Cost::Flat(0)),
             reference_script: None,
         }
     }
 
     fn ctx() -> Ctx {
-        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByRequest(10))).unwrap();
+        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::Flat(10))).unwrap();
         ctx_with_catalog(catalog)
     }
 
@@ -261,12 +284,9 @@ mod tests {
     #[test]
     fn spend_asks_for_a_report_when_the_price_depends_on_what_is_served() {
         for cost in [
-            subbit_l2_dto::Cost::ByEgress(subbit_l2_dto::CostByEgress {
-                base: 5,
-                per_kib: 1,
-                max_bytes: 10_240,
-            }),
-            subbit_l2_dto::Cost::ByClaim(20),
+            egress_cost(),
+            ingress_cost(),
+            subbit_l2_dto::Cost::Custom(20),
         ] {
             let catalog = crate::catalog::Catalog::new(catalog_dto(cost)).unwrap();
             let ctx = ctx_with_catalog(catalog);
@@ -388,14 +408,7 @@ mod tests {
 
     #[test]
     fn refund_gives_back_only_the_unused_portion_of_an_egress_quote() {
-        let catalog = crate::catalog::Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByEgress(
-            subbit_l2_dto::CostByEgress {
-                base: 5,
-                per_kib: 1,
-                max_bytes: 10_240,
-            },
-        )))
-        .unwrap();
+        let catalog = crate::catalog::Catalog::new(catalog_dto(egress_cost())).unwrap();
         let ctx = ctx_with_catalog(catalog);
         let (sk, pk) = cryptoxide::ed25519::keypair(&[9u8; 32]);
         let key = VerifyingKey::from(pk);
@@ -416,15 +429,33 @@ mod tests {
     }
 
     #[test]
+    fn refund_prices_the_reported_request_length_on_an_ingress_route() {
+        let catalog = crate::catalog::Catalog::new(catalog_dto(ingress_cost())).unwrap();
+        let ctx = ctx_with_catalog(catalog);
+        let (sk, pk) = cryptoxide::ed25519::keypair(&[13u8; 32]);
+        let key = VerifyingKey::from(pk);
+        let tag = Tag::from(b"t".to_vec());
+        ctx.seed_channel_for_test(&Keytag::new(key, tag.clone()), 100);
+
+        let payload = auth_only(key, &sk, tag.clone());
+        ctx.handle_spend(&headers_for(&payload), "/resource");
+
+        // A 2 KiB request: actual 5 + 2 = 7 of the 15 quote. The response length is unpriced.
+        let payload = auth_only(key, &sk, tag);
+        let mut headers = headers_for(&payload);
+        headers.insert(
+            subbit_gate_dto::REQUEST_LENGTH_HEADER,
+            "2048".parse().unwrap(),
+        );
+        headers.insert(http::header::CONTENT_LENGTH, "9999".parse().unwrap());
+        let wire = ctx.handle_refund(&headers, "/resource");
+        let response = decode_wire(&wire);
+        assert_eq!(response.status.channel.unwrap().spendable, Some(100 - 7));
+    }
+
+    #[test]
     fn refund_with_no_input_gives_back_the_full_quote() {
-        let catalog = crate::catalog::Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByEgress(
-            subbit_l2_dto::CostByEgress {
-                base: 5,
-                per_kib: 1,
-                max_bytes: 10_240,
-            },
-        )))
-        .unwrap();
+        let catalog = crate::catalog::Catalog::new(catalog_dto(egress_cost())).unwrap();
         let ctx = ctx_with_catalog(catalog);
         let (sk, pk) = cryptoxide::ed25519::keypair(&[10u8; 32]);
         let key = VerifyingKey::from(pk);

@@ -61,7 +61,7 @@ is described in the [terms](#terms).
 ### catalog
 
 The part of the [terms](#terms) that prices each resource: a cost model per route
-(`ByRequest`, `ByEgress`, `ByClaim`).
+(`Flat`, `Bytes`, `Custom`).
 
 ### claim
 

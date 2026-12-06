@@ -1,13 +1,21 @@
-# subbit-gate, preprod base: what the network and the provider's keys fix. A scenario
-# (`stack/scenarios/<name>/gate.toml`) adds the rest of the terms, the catalog and tuning;
-# the stack's env adds the listeners, the index URL and the db path.
+# Written by `subbit-gate-setup setup`: a re-run keeps values, not comments. Wiring
+# (listeners, URLs, the db path) is the deployer's, as env.
 
 mac_key_file = "secrets/gate-mac.key"
 
 [terms]
-network = "Preprod"
-# subbit_tx::VALIDATOR: the `subbit.subbit.spend` hash in packages/tx/plutus.json.
-script = "6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae1159094"
 asset = "Lovelace"
-# Hash of `secrets/provider.key` (claim's `keyring.keys.provider`).
-provider = "f34fc1d8d81d1edc407fcf859ecc642ac59761d5aac7b45de4d5a44d"
+close_period = 900000
+confirmation_depth = 3
+min_iou_amount = 0
+network = "Preprod"
+provider = "e03467bab3f2463faa738e3f39e799f782831107ac5c261e8ce2b023"
+script = "6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae1159094"
+
+[terms.catalog]
+resources = [
+  [
+    "/{*rest}",
+    { cost = { Flat = 0 }, description = "Access to a metered resource", max_timeout_seconds = 60, mime_type = "application/octet-stream" },
+  ],
+]

@@ -51,21 +51,37 @@ counts as claimable.
 The gate owns each route's cost model; an app or proxy declares none.
 
 - The catalog (`subbit-cost`: `Catalog`, `Cost`, `ResourceInfo`) prices each route:
-  `ByRequest(n)`, `ByEgress { base, per_kib, max_bytes }`, or `ByClaim(cap)`.
+  - `Flat(n)`: fixed. The quote stands and nothing is reported.
+  - `Bytes { base, ingress, egress }`: `base` plus, per priced direction, a
+    `PerKib { per_kib, max_bytes }` over the request's (`ingress`) or the response's (`egress`)
+    body, ceil-rounded to KiB, bytes clamped at `max_bytes`. The consumer can check the quote,
+    `base` plus each cap, from the terms. The provider's own limit must reject an oversized
+    request.
+  - `Custom(budget)`: the app prices the request, for any reason, within a budget the consumer
+    consented to, and reports the cost in `SUBBIT_COST`.
 - The price is a maximum, the **quote**, billed in full at spend.
 - **Refund = quote − actual.** Nothing reported means actual = 0; a reported cost is clamped
-  to the quote. A request the app did not serve reports nothing and gets the whole quote back.
-- `ByRequest` never reconciles. `ByEgress` reads the response's `Content-Length`. `ByClaim`
-  reads the app's `SUBBIT_COST` header (`subbit_gate_dto::COST_HEADER`); it is unverifiable by
-  the consumer in general.
-- Costing is request-response only: a response without `Content-Length` (chunked, streamed)
-  is out of scope.
+  to the quote. A priced length missing from a report counts as nothing reported.
+  `Flat`, and a `Bytes` with neither direction priced, never reconcile.
+- Costing is request-response only: a body without `Content-Length` (chunked, streamed) is out
+  of scope. Where its direction is priced, the request is refunded in full.
+
+### Failures
+
+- The price is a maximum, billed up front.
+- A request the provider does not serve is refunded in full. "Not served" is **any non-2xx
+  response**, and that includes a 4xx the consumer caused: an invalid request costs nothing, and
+  only the gate's rate limiter bounds it.
+- "Not served" is the provider's call. A consumer should treat that refund as a promise, not a
+  guarantee: a provider could keep a fee on a failure and nothing in the protocol would show it.
+- Under `Bytes` and `Custom` a served request is refunded down to its cost, capped at the quote.
 
 ## Integration shapes
 
 One protocol, spend then report, in two shapes:
 
-- **In-app:** the app runs a `gate-client` layer (`examples/sendit/server/src/meter.rs`).
+- **In-app:** the app calls `gate-client` itself: `spend_checked` before it serves, `report`
+  after.
 - **Proxy:** a pingora proxy fronts an app that knows nothing of subbit (`examples/echo/proxy`).
 
 A reverse proxy alone (Caddy) can only route: a price that depends on the response is quoted at
@@ -75,19 +91,23 @@ loopback call is cheap.
 
 ## App-facing API (`subbit-gate-dto`)
 
-- `Spent { channel_id, status, reconcile }`: a spend the gate accepted. `reconcile` is true when
-  the price depends on what is served; the app then reports the response's `Content-Length`
-  and any `SUBBIT_COST`. When false the quote stands and the app makes no refund call, since a
-  refund with nothing to price returns the whole quote.
-- `COST_HEADER` (`SUBBIT_COST`): set by the app on its response for a `ByClaim` route. The
-  in-app layer strips it so the consumer never sees it.
+- `Spent { channel_id, status, reconcile }`: a spend the gate accepted. `reconcile` is
+  `Cost::reconciles`: the price depends on what is served, so the app reports it. When false the
+  quote stands and the app makes no refund call, since a refund with nothing to price returns
+  the whole quote.
+- `COST_HEADER` (`SUBBIT_COST`): set by the app on its response for a `Custom` route. It is for
+  the gate, not the consumer.
+- `REQUEST_LENGTH_HEADER` (`SUBBIT_REQUEST_LENGTH`): the request's length in a report, set by
+  `report`.
 - Wire: CBOR (always) or JSON (`serde` feature), chosen by the request's `Accept`, CBOR when
   absent. The dialect's spend success body is empty (status rides in a header), so it carries
   `Spent`. Refunds carry no `Spent`.
 - `gate-client`: `spend_checked(path, headers) -> Result<Admitted, Box<Refused>>`. `Admitted` is
   `Spent` plus the reply headers to relay; `Refused` is the status, headers and body to relay
   (502 for an unreachable gate or an unreadable `Spent`). `report(paid, reconcile, served,
-response)` decides what to send the gate after the app answers, or nothing.
+request, response)` decides what to send the gate after the app answers, or nothing: a
+  request not served reports only `paid`; a served, reconciled one adds the request's length
+  (0 for a request with no body), the response's `Content-Length` and any `SUBBIT_COST`.
 
 ```mermaid
 sequenceDiagram

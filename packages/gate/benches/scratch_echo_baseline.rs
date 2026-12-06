@@ -57,7 +57,7 @@ async fn spawn_echo_server() -> EchoChild {
         .expect("spawn echo-server");
     let base_url = format!("http://{addr}");
     let client = reqwest::Client::new();
-    let ready_url = format!("{base_url}/echo");
+    let ready_url = format!("{base_url}/echo/flat");
     for _ in 0..200 {
         if client.post(&ready_url).body("x").send().await.is_ok() {
             break;
@@ -77,7 +77,7 @@ async fn run_level(base_url: &str, n: usize) {
     for _ in 0..n {
         let stop = stop.clone();
         let total_ops = total_ops.clone();
-        let url = format!("{base_url}/echo");
+        let url = format!("{base_url}/echo/flat");
         handles.push(tokio::spawn(async move {
             let client = reqwest::Client::new();
             let mut local = 0u64;

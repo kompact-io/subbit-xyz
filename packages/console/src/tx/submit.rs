@@ -24,13 +24,45 @@ fn drive_error(e: subbit_wallet::drive::Error) -> Error {
     }
 }
 
+/// One line for a person watching a submit (the app's Queue and Log, the CLI);
+/// `None` for what only a trace wants. `final_at`: confirmations to final.
+pub fn progress_line(event: &Event, final_at: u64) -> Option<String> {
+    let s = |id: &Hash<32>| crate::fmt_short(&id.to_string());
+    Some(match event {
+        Event::Built { id, .. } => format!("{}: built; sign it if your wallet asks", s(id)),
+        Event::Accepted { id } => format!("{}: sent, waiting for a block", s(id)),
+        Event::Rebroadcast { id } => format!("{}: sent again", s(id)),
+        Event::Busy { id, .. } => format!("{}: the node is busy, trying again", s(id)),
+        Event::NotYetValid { id, wait } => format!(
+            "{}: not valid yet, waiting {}",
+            s(id),
+            crate::fmt::duration(wait.as_millis() as u64)
+        ),
+        Event::InBlock { id, depth, .. } => {
+            format!("{}: in a block, {depth}/{final_at} confirmations", s(id))
+        }
+        Event::Final { id } => format!("{}: final", s(id)),
+        Event::RolledBack { id } => format!("{}: its block was rolled back, waiting again", s(id)),
+        Event::Refused { id, message, .. } => format!("{}: refused: {message}", s(id)),
+        Event::Oversize { id, .. } => format!("{}: too big, splitting it", s(id)),
+        Event::Orphaned { id, .. } => format!("{}: dropped by the node, watching for it", s(id)),
+        Event::Abandoned { id } => format!("{}: did not land, building again", s(id)),
+        Event::Dead { id, .. } => format!("{}: another tx got there first, building again", s(id)),
+        Event::Scrapped { .. } | Event::MissingInput { .. } | Event::StillThere { .. } => {
+            return None;
+        }
+    })
+}
+
 /// Fresh Floe snapshot, reference script, then `submit`.
 pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
     wallet: &mut W,
     backend: &mut B,
     clock: &Clock,
     ctx: &mut Ctx,
+    progress: &mut impl FnMut(String),
 ) -> Result<Hash<32>, Error> {
+    progress("syncing with Floe".to_string());
     ctx.refresh(backend).await?;
     if let Err(not_found) = ctx.resolve_reference() {
         // A self-hosted reference script sits at the wallet's address, which
@@ -42,7 +74,7 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
             .unwrap_or_default();
         ctx.resolve_reference_among(&utxos).map_err(|_| not_found)?;
     }
-    submit(wallet, backend, clock, ctx).await
+    submit(wallet, backend, clock, ctx, progress).await
 }
 
 /// Sends everything staged, as many txs as it takes, and follows each until
@@ -57,6 +89,7 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     backend: &mut B,
     clock: &Clock,
     ctx: &mut Ctx,
+    progress: &mut impl FnMut(String),
 ) -> Result<Hash<32>, Error> {
     let change_address = wallet
         .change_address()
@@ -68,6 +101,7 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
         return Err(Error::NothingStaged);
     }
     ctx.apply_lifecycle_config();
+    let final_at = ctx.config().finality_depth;
 
     let mut last_final: Option<Hash<32>> = None;
     let mut refused: Option<String> = None;
@@ -83,7 +117,14 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
         Until::Idle,
         crate::time::pick_bounds,
         |tx| sign(ctx, tx),
-        |n| log(n, &mut last_final, &mut refused, &mut landed),
+        |n| {
+            if let Note::Event(event) = &n
+                && let Some(line) = progress_line(event, final_at)
+            {
+                progress(line);
+            }
+            log(n, &mut last_final, &mut refused, &mut landed)
+        },
     )
     .await;
     *ctx.lifecycle_mut() = lifecycle;
@@ -363,6 +404,7 @@ mod tests {
                     &mut self.ledger,
                     &self.clock,
                     &mut self.ctx,
+                    &mut |_| {},
                 ),
             )
             .await

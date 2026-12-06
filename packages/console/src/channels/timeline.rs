@@ -140,6 +140,9 @@ pub struct ChannelDetail {
     pub can: Vec<&'static str>,
     pub mine: bool,
     pub can_sign: bool,
+    /// `Ctx::stamp_setup` will give one: the IOU signing key is held here and
+    /// the headline line is open, final as open.
+    pub stamp_setup: bool,
     pub confirmation_depth: u32,
     /// Newest first.
     pub lines: Vec<Timeline>,
@@ -407,6 +410,7 @@ impl LineageView {
                 .unwrap_or_default(),
             mine: b.mine,
             can_sign: b.can_sign,
+            stamp_setup: false,
             confirmation_depth: cl.confirmation_depth,
             lines,
         })

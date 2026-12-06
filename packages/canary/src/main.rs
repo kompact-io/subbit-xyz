@@ -3,6 +3,7 @@ mod chain;
 mod config;
 mod consumer;
 mod identity;
+mod init;
 mod metrics;
 mod orchestrator;
 mod reconcile;
@@ -32,6 +33,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write `<DIR>/canary.toml`'s identity (network, Floe, key refs) and the keys, keeping
+    /// the rest of the file. Needs no config.
+    Init {
+        dir: std::path::PathBuf,
+        /// preprod, preview or mainnet [default: the file's, else preprod]
+        #[arg(long, value_parser = parse_network)]
+        network: Option<cardano_sdk::Network>,
+        /// Floe gRPC endpoint [default: the file's, else the network's public one]
+        #[arg(long)]
+        floe: Option<String>,
+    },
     /// Run the scenario.
     Run,
     /// Report which channels on chain are this run's, by stage.
@@ -54,6 +66,22 @@ enum Command {
 async fn main() -> anyhow::Result<()> {
     subbit_telemetry::init_tracing("info");
     let cli = Cli::parse();
+    if let Command::Init { dir, network, floe } = &cli.command {
+        let out = init::init(dir, *network, floe.clone())?;
+        for (path, outcome) in &out.keys {
+            let verb = match outcome {
+                subbit_config::key::Outcome::Kept => "kept ",
+                subbit_config::key::Outcome::Wrote => "wrote",
+            };
+            println!("{verb}  {}", path.display());
+        }
+        println!("wrote  {}", out.path.display());
+        println!(
+            "canary wallet ({}), fund it: it pays for every Open and fuels claim:\n  {}",
+            out.network, out.wallet_address
+        );
+        return Ok(());
+    }
     let metrics = Arc::new(Metrics::default());
 
     // Interrupting abandons the run: nothing is tidied.
@@ -168,6 +196,7 @@ async fn dispatch(
     .await?;
     census.report();
     match command {
+        Command::Init { .. } => unreachable!("handled before any config is loaded"),
         Command::Fund { .. } => unreachable!("handled before the terms are fetched"),
         Command::Status => Ok(()),
         Command::Tidy => {
@@ -202,4 +231,8 @@ async fn dispatch(
                 .await
         }
     }
+}
+
+fn parse_network(s: &str) -> Result<cardano_sdk::Network, String> {
+    cardano_sdk::Network::try_from(s).map_err(|e| e.to_string())
 }

@@ -246,6 +246,14 @@ impl Keyring {
             .map(|e| cardano_sdk::SigningKey::from(e.key.to_bytes()))
     }
 
+    /// The signing key behind an IOU key, for a stamp setup.
+    pub fn signing_key_for_iou(&self, key: &VerifyingKey) -> Option<&SigningKeyHex> {
+        self.entries
+            .values()
+            .find(|e| e.is_iou && &e.verifying_key() == key)
+            .map(|e| &e.key)
+    }
+
     pub fn labels(&self) -> impl Iterator<Item = &String> {
         self.entries.keys()
     }
@@ -262,6 +270,41 @@ impl Keyring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_key_for_iou_finds_only_iou_flagged_keys() {
+        let mut keyring = Keyring::default();
+        let (none, none_ious) = (Consumers::default(), IouKeys::default());
+        let iou = SigningKeyHex::from_seed([1; 32]);
+        let consumer = SigningKeyHex::from_seed([2; 32]);
+        keyring
+            .insert(
+                "i".into(),
+                iou.clone(),
+                false,
+                true,
+                false,
+                &none,
+                &none_ious,
+            )
+            .unwrap();
+        keyring
+            .insert(
+                "c".into(),
+                consumer.clone(),
+                true,
+                false,
+                false,
+                &none,
+                &none_ious,
+            )
+            .unwrap();
+        assert_eq!(
+            keyring.signing_key_for_iou(&iou.verifying_key()),
+            Some(&iou)
+        );
+        assert_eq!(keyring.signing_key_for_iou(&consumer.verifying_key()), None);
+    }
 
     #[test]
     fn duplicate_label_is_rejected() {

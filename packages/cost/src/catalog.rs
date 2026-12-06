@@ -58,11 +58,19 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{Cost, CostByEgress};
+    use crate::dto::{Bytes, Cost, PerKib};
+
+    fn egress(base: u64, per_kib: u64, max_bytes: u64) -> Cost {
+        Cost::Bytes(Bytes {
+            base,
+            ingress: None,
+            egress: Some(PerKib { per_kib, max_bytes }),
+        })
+    }
 
     fn resource_info() -> ResourceInfo {
         ResourceInfo {
-            cost: Cost::ByRequest(10),
+            cost: Cost::Flat(10),
             description: "Access to a metered resource".to_string(),
             mime_type: "application/octet-stream".to_string(),
             max_timeout_seconds: 60,
@@ -131,29 +139,25 @@ mod tests {
     fn by_request_cost_is_the_flat_amount() {
         let index = index(vec![(
             "/{*rest}".to_string(),
-            resource_info_with(Cost::ByRequest(10)),
+            resource_info_with(Cost::Flat(10)),
         )]);
         assert_eq!(index.cost("/resource"), Some(10));
     }
 
     #[test]
-    fn by_egress_cost_is_the_quote_at_max_bytes() {
+    fn bytes_cost_is_the_quote_at_max_bytes() {
         let index = index(vec![(
             "/{*rest}".to_string(),
-            resource_info_with(Cost::ByEgress(CostByEgress {
-                base: 5,
-                per_kib: 2,
-                max_bytes: 10_240,
-            })),
+            resource_info_with(egress(5, 2, 10_240)),
         )]);
         assert_eq!(index.cost("/resource"), Some(25));
     }
 
     #[test]
-    fn by_claim_cost_is_the_cap() {
+    fn custom_cost_is_the_budget() {
         let index = index(vec![(
             "/{*rest}".to_string(),
-            resource_info_with(Cost::ByClaim(42)),
+            resource_info_with(Cost::Custom(42)),
         )]);
         assert_eq!(index.cost("/resource"), Some(42));
     }
@@ -163,19 +167,11 @@ mod tests {
         let index = index(vec![
             (
                 "/{*rest}".to_string(),
-                resource_info_with(Cost::ByEgress(CostByEgress {
-                    base: 5,
-                    per_kib: 2,
-                    max_bytes: 10_240,
-                })),
+                resource_info_with(egress(5, 2, 10_240)),
             ),
             (
                 "/special".to_string(),
-                resource_info_with(Cost::ByEgress(CostByEgress {
-                    base: 1,
-                    per_kib: 1,
-                    max_bytes: 4_096,
-                })),
+                resource_info_with(egress(1, 1, 4_096)),
             ),
         ]);
 

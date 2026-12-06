@@ -324,6 +324,12 @@ impl JsConsole {
         serde_json::to_string(&self.ctx).map_err(js_err)
     }
 
+    /// "Export essentials" (`Ctx::essentials`); imports like `toJson`.
+    #[wasm_bindgen(js_name = essentialsJson)]
+    pub fn essentials_json(&self) -> Result<String, JsError> {
+        serde_json::to_string(&self.ctx.essentials()).map_err(js_err)
+    }
+
     /// Narration since the last `logsClear`, for `app.js` to render.
     #[wasm_bindgen(js_name = logsEntriesJson)]
     pub fn logs_entries_json(&self) -> String {
@@ -378,6 +384,18 @@ impl JsConsole {
     #[wasm_bindgen(js_name = keyringRemove)]
     pub fn keyring_remove(&mut self, label: &str) -> bool {
         self.ctx.keyring_remove(label)
+    }
+
+    #[wasm_bindgen(js_name = keyringReveal)]
+    pub fn keyring_reveal(&mut self, label: &str) -> Option<String> {
+        let key = self
+            .ctx
+            .keyring_reveal(label)
+            .map(|k| hex::encode(k.to_bytes()));
+        if key.is_none() {
+            self.logs.info(format!("reveal: no key labelled {label}"));
+        }
+        key
     }
 
     #[wasm_bindgen(js_name = keyringLabelsJson)]
@@ -745,6 +763,18 @@ impl JsConsole {
             )
             .map_err(js_err)?;
         serde_json::to_string(&detail).map_err(js_err)
+    }
+
+    /// A secret, like `keyringReveal`: a `StampSetup` line for a client's stamp.
+    /// From a `ChannelDetail`'s `iou_key_raw` and `tag_hex`.
+    #[wasm_bindgen(js_name = stampSetup)]
+    pub fn stamp_setup(&mut self, iou_key_hex: &str, tag_hex: &str) -> Result<String, JsError> {
+        let key = VerifyingKey::from_str(iou_key_hex).map_err(js_err)?;
+        let tag = subbit_core::Tag::from(hex::decode(tag_hex).map_err(js_err)?);
+        let setup = self.ctx.stamp_setup(&key, tag).map_err(js_err)?;
+        self.logs
+            .info(format!("stamp setup copied for IOU key {key}"));
+        Ok(setup.to_string())
     }
 
     #[wasm_bindgen(js_name = channelsWithKeytagJson)]
@@ -1188,20 +1218,35 @@ impl JsWallet {
     }
 
     /// Refresh, reference script, build, sign, submit, wait for landing, on the
-    /// job's copy. Never throws: `JsConsole.submitFinish` reports.
-    pub async fn submit(&mut self, mut job: JsSubmit) -> JsSubmit {
-        let result = match floe_client::http::json::Client::connect(&job.work.config().floe_url)
-            .await
-        {
-            Ok(mut client) => {
-                let clock = self.mule.clock().clone();
-                crate::sync_and_submit(self.mule.wallet_mut(), &mut client, &clock, &mut job.work)
+    /// job's copy. Never throws: `JsConsole.submitFinish` reports. `on_progress`
+    /// gets a line per step (`progress_line`).
+    pub async fn submit(
+        &mut self,
+        mut job: JsSubmit,
+        on_progress: Option<js_sys::Function>,
+    ) -> JsSubmit {
+        let mut progress = |line: String| {
+            if let Some(f) = &on_progress {
+                let _ = f.call1(&JsValue::NULL, &JsValue::from_str(&line));
+            }
+        };
+        let result =
+            match floe_client::http::json::Client::connect(&job.work.config().floe_url).await {
+                Ok(mut client) => {
+                    let clock = self.mule.clock().clone();
+                    crate::sync_and_submit(
+                        self.mule.wallet_mut(),
+                        &mut client,
+                        &clock,
+                        &mut job.work,
+                        &mut progress,
+                    )
                     .await
                     .map(|h| h.to_string())
                     .map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e.to_string()),
-        };
+                }
+                Err(e) => Err(e.to_string()),
+            };
         job.result = Some(result);
         job
     }

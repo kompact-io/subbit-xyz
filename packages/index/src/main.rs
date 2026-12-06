@@ -12,11 +12,6 @@ use subbit_index::metrics::Metrics;
 use subbit_index::server::{Ready, router};
 use subbit_index::state::IndexState;
 
-pub fn write_config(config: &Config, path: &Path) -> anyhow::Result<()> {
-    std::fs::write(path, toml::to_string_pretty(config)?)?;
-    Ok(())
-}
-
 #[derive(Parser)]
 #[command(
     name = "subbit-index",
@@ -33,8 +28,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write a demo config (TOML) to start from
-    Init,
     /// Run the lineage poller and server
     Run,
 }
@@ -44,12 +37,6 @@ impl Cli {
         let sources = self
             .config
             .into_sources(Path::new("./subbit-index-config.toml"), "SUBBIT_INDEX_");
-
-        if let Command::Init = self.command {
-            write_config(&Config::default(), sources.first())?;
-            println!("wrote demo config to {}", sources.first().display());
-            return Ok(());
-        }
 
         let config: Config = sources.load()?;
         config.cardano.check()?;

@@ -26,7 +26,7 @@ fi
 
 # Everything the stack runs, checked before anything starts.
 missing=()
-for cmd in subbit-index subbit-gate subbit-claim canary process-compose victoria-metrics darkhttpd jq curl sha256sum; do
+for cmd in subbit-index subbit-gate subbit-gate-setup subbit-claim canary process-compose victoria-metrics darkhttpd jq curl sha256sum; do
   command -v "$cmd" > /dev/null || missing+=("$cmd")
 done
 if [ ${#missing[@]} -gt 0 ]; then

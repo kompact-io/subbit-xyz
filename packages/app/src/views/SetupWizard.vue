@@ -143,7 +143,11 @@ const finish = async () => {
         A file made by Export, or by <code>subbit-console export</code>. It
         replaces nothing: there is nothing here yet.
       </p>
-      <input type="file" @change="file = $event.target.files[0]" />
+      <input
+        type="file"
+        accept="application/json,.json"
+        @change="file = $event.target.files[0]"
+      />
     </template>
     <template #setup>
       <h3>Floe</h3>

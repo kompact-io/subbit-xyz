@@ -57,10 +57,9 @@ $ tree -L 1
 
 ## Deployment
 
-The flake provides NixOS modules for independently running provider services,
-an optional colocated provider profile, and the Echo demo. It also builds the
-console as a static PWA package. See [`deploy/README.md`](deploy/README.md) for
-module usage and host-owned networking, TLS, and secret-file setup.
+`subbit-gate-setup` writes and checks a provider's configs. The flake provides NixOS
+modules for the provider and the Echo demo, and `just push/up/down` runs their units on a
+test host. See [`deploy/README.md`](deploy/README.md).
 
 ## Using Subbit.xyz
 

@@ -1145,11 +1145,14 @@ fn resolve_ref<'a>(
     }
 }
 
-/// Excludes datum-hash utxos: spending one needs datum bytes we never track.
-/// Anything else (inline datum, reference script) is the caller's call.
+/// Excludes datum-hash utxos (spending one needs datum bytes we never track) and reference
+/// scripts (the validator's usually sits in this very wallet; spending it loses it).
 fn usable_fuel(fuel: &Utxos) -> Utxos {
     fuel.iter()
-        .filter(|(_, output)| !matches!(output.datum(), Some(cardano_sdk::Datum::Hash(_))))
+        .filter(|(_, output)| {
+            output.script().is_none()
+                && !matches!(output.datum(), Some(cardano_sdk::Datum::Hash(_)))
+        })
         .map(|(i, o)| (i.clone(), o.clone()))
         .collect()
 }
@@ -1453,6 +1456,27 @@ mod tests {
         let datum_output = Output::new(change_address(), Value::new(90_000_000))
             .with_datum_hash(Hash::<32>::from([1u8; 32]));
         let fuel = BTreeMap::from([(datum_input, datum_output)]);
+
+        let result = queue.pick_and_build(Bounds::default(), &fuel);
+        assert!(matches!(result, Err(BuildError::Fuel(_))));
+    }
+
+    #[test]
+    fn reference_script_fuel_is_never_selected() {
+        let mut queue = Queue::new(network_parameters(), BuildConfig::default());
+        queue.settings_mut().set_change_address(change_address());
+        queue.add_open(Open::new(
+            Channel::new(
+                constants(1),
+                Variables::new(5_000_000, Stage::Opened { subbed: 0 }),
+            ),
+            None,
+        ));
+
+        let script_input = Input::new(Hash::<32>::from([7u8; 32]), 0);
+        let script_output = Output::new(change_address(), Value::new(90_000_000))
+            .with_plutus_script(crate::VALIDATOR.script.clone());
+        let fuel = BTreeMap::from([(script_input, script_output)]);
 
         let result = queue.pick_and_build(Bounds::default(), &fuel);
         assert!(matches!(result, Err(BuildError::Fuel(_))));

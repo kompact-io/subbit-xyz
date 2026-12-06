@@ -196,7 +196,7 @@ mod tests {
             resources: vec![(
                 "/{*rest}".to_string(),
                 subbit_l2_dto::ResourceInfo {
-                    cost: subbit_l2_dto::Cost::ByRequest(10),
+                    cost: subbit_l2_dto::Cost::Flat(10),
                     description: "Access to a metered resource".to_string(),
                     mime_type: "application/octet-stream".to_string(),
                     max_timeout_seconds: 60,

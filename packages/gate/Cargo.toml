@@ -10,17 +10,33 @@ authors.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["main", "vanilla", "x402"]
+default = ["main", "setup", "vanilla", "x402"]
 main = [
   "dep:axum",
   "dep:clap",
   "dep:tokio",
   "dep:anyhow",
-  "dep:toml",
   "dep:subbit-config",
   "subbit-l2-dto/serde",
   "subbit-telemetry/http",
   "subbit-index-client/http-cbor",
+]
+# `subbit-gate-setup`: writes and checks a provider's base configs, built against each
+# service's own config type (docs/design/deploy.md).
+setup = [
+  "dep:clap",
+  "dep:anyhow",
+  "dep:toml",
+  "dep:subbit-config",
+  "dep:figment",
+  "dep:dialoguer",
+  "subbit-config/keygen",
+  "dep:cardano-sdk",
+  "dep:subbit-index",
+  "dep:subbit-claim",
+  "dep:subbit-tx",
+  "dep:subbit-floe",
+  "subbit-l2-dto/serde",
 ]
 # Inherit dialect support straight from `subbit-l2-dto`: the features
 # have the same names and the same meaning here as there, on purpose.
@@ -67,10 +83,18 @@ subbit-telemetry.workspace = true
 tracing.workspace = true
 dashmap.workspace = true
 console-subscriber = { version = "0.4", optional = true }
+cardano-sdk = { workspace = true, optional = true }
+dialoguer = { workspace = true, optional = true }
+figment = { workspace = true, optional = true }
+subbit-claim = { workspace = true, optional = true }
+subbit-floe = { workspace = true, optional = true, features = ["network"] }
+subbit-index = { workspace = true, optional = true }
+subbit-tx = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
 tempfile = "3"
+figment = { workspace = true, features = ["test"] }
 reqwest = { workspace = true, features = ["json"] }
 reqwest-middleware.workspace = true
 ed25519-dalek = { workspace = true, default-features = false, features = [
@@ -87,6 +111,11 @@ subbit-index = { workspace = true, features = ["server"] }
 name = "subbit-gate"
 path = "src/main.rs"
 required-features = ["main"]
+
+[[bin]]
+name = "subbit-gate-setup"
+path = "src/bin/setup.rs"
+required-features = ["setup"]
 
 
 [[bench]]

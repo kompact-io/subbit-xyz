@@ -102,6 +102,8 @@ mod with_subbit {
                 let (status, body) = subbit::terms(client).await.unwrap_or((502, Vec::new()));
                 let mut resp = ResponseHeader::build(status, None)?;
                 resp.insert_header("content-type", "application/json")?;
+                // CORS-open, as the gate serves them: separately hosted apps read terms.
+                resp.insert_header("access-control-allow-origin", "*")?;
                 session.set_keepalive(None);
                 session.write_response_header(Box::new(resp), false).await?;
                 session
@@ -163,6 +165,7 @@ mod with_subbit {
                     &ctx.auth_headers,
                     ctx.reconcile,
                     resp.status.is_success(),
+                    &session.req_header().headers,
                     &resp.headers,
                 )
             {

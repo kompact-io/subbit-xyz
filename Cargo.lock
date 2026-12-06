@@ -1631,6 +1631,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dialoguer"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25f104b501bf2364e78d0d3974cbc774f738f5865306ed128e1e0d7499c0ad96"
+dependencies = [
+ "console",
+ "shell-words",
+]
+
+[[package]]
 name = "digest"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1855,7 +1865,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1896,8 +1906,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cb01cd46b0cf372153850f4c6c272d9cbea2da513e07538405148f95bd789f3"
 dependencies = [
  "atomic",
+ "parking_lot",
  "pear",
  "serde",
+ "tempfile",
  "toml 0.8.23",
  "uncased",
  "version_check",
@@ -2300,10 +2312,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
- "allocator-api2",
-]
 
 [[package]]
 name = "hashbrown"
@@ -2333,6 +2341,8 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -2550,7 +2560,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -2752,7 +2762,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3310,7 +3320,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3909,7 +3919,7 @@ dependencies = [
  "serde",
  "serde_yaml",
  "sfv",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "strum",
  "strum_macros",
  "tokio",
@@ -3991,7 +4001,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6705a26ad89d241a989a5395641931ba37076f5ab5fbd19ee92402414a43af32"
 dependencies = [
  "arrayvec 0.7.8",
- "hashbrown 0.14.5",
+ "hashbrown 0.17.1",
  "parking_lot",
  "rand 0.8.8",
 ]
@@ -4436,7 +4446,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4475,9 +4485,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4890,7 +4900,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4949,7 +4959,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5299,6 +5309,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "shell-words"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5507,6 +5523,7 @@ dependencies = [
  "cardano-sdk",
  "clap",
  "ed25519-dalek 3.0.0",
+ "figment",
  "floe-client",
  "futures-util",
  "hex",
@@ -5560,7 +5577,6 @@ dependencies = [
  "subbit-wallet",
  "thiserror 2.0.20",
  "tokio",
- "toml 1.1.5+spec-1.1.0",
  "tracing",
  "url",
 ]
@@ -5571,6 +5587,8 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "figment",
+ "hex",
+ "rand 0.10.2",
  "serde",
  "thiserror 2.0.20",
  "toml 1.1.5+spec-1.1.0",
@@ -5619,6 +5637,7 @@ dependencies = [
  "subbit-index-dto-http",
  "subbit-l1-dto",
  "subbit-l2-dto",
+ "subbit-stamp",
  "subbit-tx",
  "subbit-wallet",
  "thiserror 2.0.20",
@@ -5748,12 +5767,15 @@ dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
  "blake3",
+ "cardano-sdk",
  "clap",
  "console-subscriber",
  "criterion 0.5.1",
  "cryptoxide 0.5.3",
  "dashmap",
+ "dialoguer",
  "ed25519-dalek 3.0.0",
+ "figment",
  "hex",
  "http",
  "minicbor 2.3.0",
@@ -5764,9 +5786,11 @@ dependencies = [
  "serde",
  "serde_json",
  "subbit-build-info",
+ "subbit-claim",
  "subbit-config",
  "subbit-core",
  "subbit-cost",
+ "subbit-floe",
  "subbit-gate-dto",
  "subbit-index",
  "subbit-index-client",
@@ -5775,6 +5799,7 @@ dependencies = [
  "subbit-l2-dto",
  "subbit-stamp",
  "subbit-telemetry",
+ "subbit-tx",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -5830,7 +5855,6 @@ dependencies = [
  "subbit-telemetry",
  "thiserror 2.0.20",
  "tokio",
- "toml 1.1.5+spec-1.1.0",
  "tower 0.5.3",
  "tracing",
 ]
@@ -6067,7 +6091,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6077,7 +6101,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6990,7 +7014,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

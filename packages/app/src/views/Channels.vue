@@ -335,7 +335,7 @@ import Info from "../components/Info.vue";
             <td v-else class="num empty"></td>
             <td class="act">
               <button
-                class="small ico"
+                class="small"
                 title="Details: every line and txo"
                 aria-label="Details"
                 data-details

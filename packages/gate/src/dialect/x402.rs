@@ -220,6 +220,20 @@ mod tests {
         }
     }
 
+    const PER_KIB: subbit_l2_dto::PerKib = subbit_l2_dto::PerKib {
+        per_kib: 1,
+        max_bytes: 10_240,
+    };
+
+    /// Quote 5 + 10 = 15.
+    fn egress_cost() -> subbit_l2_dto::Cost {
+        subbit_l2_dto::Cost::Bytes(subbit_l2_dto::Bytes {
+            base: 5,
+            ingress: None,
+            egress: Some(PER_KIB),
+        })
+    }
+
     fn test_terms() -> Terms {
         Terms {
             network: Network::Preprod,
@@ -229,13 +243,13 @@ mod tests {
             close_period: subbit_core::Duration::from_secs(900),
             confirmation_depth: 3,
             min_iou_amount: 0,
-            catalog: catalog_dto(subbit_l2_dto::Cost::ByRequest(0)),
+            catalog: catalog_dto(subbit_l2_dto::Cost::Flat(0)),
             reference_script: None,
         }
     }
 
     fn ctx() -> Ctx {
-        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByRequest(10))).unwrap();
+        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::Flat(10))).unwrap();
         ctx_with_catalog(catalog)
     }
 
@@ -436,7 +450,7 @@ mod tests {
 
     #[test]
     fn challenge_resource_is_fully_qualified_with_a_configured_base_url() {
-        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByRequest(10))).unwrap();
+        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::Flat(10))).unwrap();
         let ctx = ctx_with_catalog_and_base_url(catalog, Some("https://example.com".to_string()));
         let wire = ctx.handle_spend(&http::HeaderMap::new(), "/resource");
         let required = decode_required(&wire);
@@ -483,14 +497,7 @@ mod tests {
 
     #[test]
     fn refund_gives_back_only_the_unused_portion_of_an_egress_quote() {
-        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByEgress(
-            subbit_l2_dto::CostByEgress {
-                base: 5,
-                per_kib: 1,
-                max_bytes: 10_240,
-            },
-        )))
-        .unwrap();
+        let catalog = Catalog::new(catalog_dto(egress_cost())).unwrap();
         let ctx = ctx_with_catalog(catalog);
         let (sk, pk) = cryptoxide::ed25519::keypair(&[11u8; 32]);
         let key = VerifyingKey::from(pk);
@@ -513,7 +520,7 @@ mod tests {
 
     #[test]
     fn refund_gives_back_the_quote_minus_a_claimed_cost() {
-        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::ByClaim(20))).unwrap();
+        let catalog = Catalog::new(catalog_dto(subbit_l2_dto::Cost::Custom(20))).unwrap();
         let ctx = ctx_with_catalog(catalog);
         let (sk, pk) = cryptoxide::ed25519::keypair(&[12u8; 32]);
         let key = VerifyingKey::from(pk);

@@ -1,7 +1,6 @@
-use std::path::Path;
-
-use anyhow::{Context, Result, bail};
-use cardano_sdk::{Network, NetworkId, ProtocolParameters, address::kind};
+use cardano_sdk::{
+    Address, Hash, Network, NetworkId, ProtocolParameters, SigningKey, address::kind,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -26,15 +25,20 @@ pub struct Config {
     pub keyring: crate::keyring::Config,
     /// `subbit-gate`'s `GET /v1/a/channels` endpoint.
     pub server_endpoint: Url,
+    #[serde(default = "defaults::poll_interval_secs")]
     pub poll_interval_secs: u64,
     /// See `decide::DecisionConfig`.
+    #[serde(default = "defaults::min_total")]
     pub min_total: u64,
+    #[serde(default = "defaults::min_single")]
     pub min_single: u64,
+    #[serde(default = "defaults::panic_settle_ms")]
     pub panic_settle_ms: u64,
     #[serde(default = "build_config")]
     pub build_config: subbit_tx::queue::BuildConfig,
     /// Resubmit interval for our mempool txs: Floe has no mempool query, so resubmitting
     /// is how we learn the node still holds them. See `subbit_tx::lifecycle`.
+    #[serde(default = "defaults::wait_interval_secs")]
     pub wait_interval_secs: u64,
     /// Cap on claim batches in the mempool. Keep under the node's mempool (amaru: about
     /// 11 full-size txs) to leave room for other services.
@@ -61,12 +65,12 @@ impl Default for Config {
             keyring: Default::default(),
             server_endpoint: Url::parse("http://127.0.0.1:7822/v1/a/channels")
                 .expect("static URL always parses"),
-            poll_interval_secs: 30,
-            min_total: 1_000_000,
-            min_single: 100_000,
-            panic_settle_ms: 5 * 60 * 1000,
+            poll_interval_secs: defaults::poll_interval_secs(),
+            min_total: defaults::min_total(),
+            min_single: defaults::min_single(),
+            panic_settle_ms: defaults::panic_settle_ms(),
             build_config: build_config(),
-            wait_interval_secs: 10,
+            wait_interval_secs: defaults::wait_interval_secs(),
             max_in_flight: MAX_IN_FLIGHT,
             telemetry: None,
         }
@@ -74,26 +78,54 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            bail!(
-                "no config at {}; run `init --config {}` to scaffold one",
-                path.display(),
-                path.display()
-            );
+    /// Keys the deployer sets, as env; never written to a config file (docs/design/deploy.md).
+    pub const WIRING: &[&str] = &["server_endpoint", "telemetry"];
+
+    /// What the provider joins across services; the rest defaults, wiring at placeholders.
+    pub fn new(
+        network: Network,
+        floe_endpoint: String,
+        wallet_key: KeyHex,
+        provider_key: KeyHex,
+        ref_script_host: Option<Address<kind::Shelley>>,
+        change_address: Option<Address<kind::Shelley>>,
+    ) -> Self {
+        Self {
+            floe: crate::floe::Config {
+                endpoint: floe_endpoint,
+            },
+            network,
+            wallet_key,
+            ref_script_host,
+            change_address,
+            keyring: crate::keyring::Config {
+                keys: [(crate::keyring::PROVIDER.to_string(), provider_key)].into(),
+            },
+            ..Default::default()
         }
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
-    pub fn write_default(path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let text = subbit_config::template(&Self::default(), SECRET_FILES)?;
-        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    /// This service's own wallet, to fund.
+    pub fn wallet_address(&self) -> Address<kind::Any> {
+        Self::wallet_address_of(self.network, self.wallet_key.clone())
+    }
+
+    /// The wallet address `wallet_key` gives on `network`.
+    pub fn wallet_address_of(network: Network, wallet_key: KeyHex) -> Address<kind::Any> {
+        let key = SigningKey::from(wallet_key);
+        subbit_wallet::derive_address(
+            NetworkId::from(network),
+            &subbit_wallet::credential_of(key.to_verification_key()),
+            None,
+        )
+    }
+
+    /// The provider key's hash: the gate's `terms.provider`. `None` without that key.
+    pub fn provider_vkh(&self) -> Option<Hash<28>> {
+        self.keyring
+            .keys
+            .get(crate::keyring::PROVIDER)
+            .map(KeyHex::vkh)
     }
 
     pub fn network_parameters(&self) -> subbit_tx::NetworkParameters {
@@ -103,12 +135,6 @@ impl Config {
         }
     }
 }
-
-/// Where a starter config (`init`) points each secret, relative to the config.
-pub const SECRET_FILES: &[(&str, &str)] = &[
-    ("wallet_key", "secrets/claim-wallet.key"),
-    ("keyring.keys.provider", "secrets/provider.key"),
-];
 
 /// Each in-flight batch locks one fuel utxo until it lands, so this bounds concurrent
 /// batches. Topped up out of claimed proceeds.
@@ -125,4 +151,23 @@ pub use subbit_tx::lifecycle::MAX_IN_FLIGHT;
 
 fn max_in_flight() -> usize {
     MAX_IN_FLIGHT
+}
+
+/// Tuning defaults: serde's for an absent key, and `Config::default`'s.
+mod defaults {
+    pub fn poll_interval_secs() -> u64 {
+        30
+    }
+    pub fn min_total() -> u64 {
+        1_000_000
+    }
+    pub fn min_single() -> u64 {
+        100_000
+    }
+    pub fn panic_settle_ms() -> u64 {
+        5 * 60 * 1000
+    }
+    pub fn wait_interval_secs() -> u64 {
+        10
+    }
 }

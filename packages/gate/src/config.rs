@@ -11,6 +11,7 @@ pub struct Config {
 
     /// Not yet consumed -- see the comment in `Ctx::from_config`.
     #[n(1)]
+    #[serde(default)]
     pub limiter: limiter::Config,
 
     #[n(2)]
@@ -18,6 +19,7 @@ pub struct Config {
 
     /// Which dialects' routes to mount.
     #[n(3)]
+    #[serde(default)]
     pub dialects: Dialects,
 
     /// Served at `.well-known/subbit`; x402 embeds it in every 402.
@@ -32,6 +34,7 @@ pub struct Config {
     /// Blocks below the index tip before a lineage item can back a channel
     /// (`index_output::choose_backings`); guards against rollback.
     #[n(6)]
+    #[serde(default = "Config::default_finality_depth")]
     pub finality_depth: u64,
 
     /// Private `/metrics` listener; never expose publicly. Absent, no
@@ -150,12 +153,12 @@ impl Default for Config {
                 close_period: subbit_core::Duration::from_secs(900),
                 confirmation_depth: 3,
                 min_iou_amount: 0,
-                // Starter value for `init`; `Catalog` has no fallback.
+                // A starter: `Catalog` has no fallback.
                 catalog: Catalog {
                     resources: vec![(
                         "/{*rest}".to_string(),
                         ResourceInfo {
-                            cost: Cost::ByRequest(0),
+                            cost: Cost::Flat(0),
                             description: "Access to a metered resource".to_string(),
                             mime_type: "application/octet-stream".to_string(),
                             max_timeout_seconds: 60,
@@ -168,7 +171,7 @@ impl Default for Config {
                 reference_script: None,
             },
             public_base_url: None,
-            finality_depth: 10,
+            finality_depth: Self::default_finality_depth(),
             metrics: None,
             health: HealthConfig::default(),
             index: None,
@@ -178,7 +181,34 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Keys the deployer sets, as env; never written to a config file (docs/design/deploy.md).
+    pub const WIRING: &[&str] = &["listen", "metrics", "index", "db.db_path"];
+
+    /// What the provider joins across services; the rest defaults, wiring at placeholders.
+    pub fn new(
+        network: Network,
+        script: subbit_core::Hash28,
+        provider: subbit_core::Hash28,
+        mac_key: mac::Key,
+    ) -> Self {
+        let default = Self::default();
+        Self {
+            mac_key,
+            terms: Terms {
+                network,
+                script,
+                provider,
+                ..default.terms
+            },
+            ..default
+        }
+    }
+
     fn default_listen() -> String {
         "127.0.0.1:7822".to_string()
+    }
+
+    fn default_finality_depth() -> u64 {
+        10
     }
 }

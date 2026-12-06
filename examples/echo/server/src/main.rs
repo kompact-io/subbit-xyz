@@ -15,9 +15,9 @@ async fn run(addr: String, port: u16) {
         .await
         .expect("bind failed");
     let app = Router::new()
-        .route("/echo", post(echo))
-        .route("/echo/egress", post(echo))
-        .route("/echo/claim", post(echo_claim));
+        .route("/echo/flat", post(echo))
+        .route("/echo/bytes", post(echo))
+        .route("/echo/custom", post(echo_custom));
     tracing::info!(listen=%bind, "Starting");
     axum::serve(listener, app).await.expect("server error");
 }
@@ -29,8 +29,8 @@ async fn echo(body: axum::body::Bytes) -> axum::body::Bytes {
 }
 
 /// Reports a claimed cost, standing in for a provider's own usage metric (e.g. AI tokens):
-/// what `Cost::ByClaim` is for.
-async fn echo_claim(body: axum::body::Bytes) -> axum::response::Response {
+/// what `Cost::Custom` is for.
+async fn echo_custom(body: axum::body::Bytes) -> axum::response::Response {
     tracing::info!(body_len = body.len(), "request in");
     let claimed = 1 + body.len() as u64 / 4;
     tracing::info!(

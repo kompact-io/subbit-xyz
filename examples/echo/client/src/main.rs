@@ -26,8 +26,8 @@ enum Command {
         /// data to send; use @file to read from a file
         #[arg(short = 'd', long = "data", default_value_t = default_data())]
         data: String,
-        /// path to send against, e.g. /echo, /echo/egress, /echo/claim
-        #[arg(short = 'p', long = "path", default_value = "/echo")]
+        /// path to send against: /echo/flat, /echo/bytes or /echo/custom, one per cost model
+        #[arg(short = 'p', long = "path", default_value = "/echo/flat")]
         path: String,
     },
 }

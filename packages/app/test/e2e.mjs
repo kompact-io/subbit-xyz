@@ -4,7 +4,7 @@
 // ownership flows. With E2E_REAL=1 (default when reachable) it also pipes the
 // page through a real Floe, read-only.
 //
-//   (cd packages/app && npm run wasm && npm run build)   # wasm engine, then dist/
+//   (cd packages/app && npm run wasm && npm run build:e2e)   # wasm engine, then dist/ (e2e mode)
 //   cargo build -p subbit-console                         # the CLI, used to make fixtures
 //   CHROMIUM=/path/to/chromium node packages/app/test/e2e.mjs
 //
@@ -21,7 +21,19 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = path.resolve(here, "..");
 const www = path.join(app, "dist"); // the built app, served as-is
-if (!fs.existsSync(www)) throw new Error("no dist/: run `npm run build` first");
+if (!fs.existsSync(www))
+  throw new Error("no dist/: run `npm run build:e2e` first");
+// A production build has no dev store (src/dev.js), which this tests.
+if (
+  !fs
+    .readdirSync(path.join(www, "assets"))
+    .some((f) =>
+      fs
+        .readFileSync(path.join(www, "assets", f), "utf8")
+        .includes("dev-store.json"),
+    )
+)
+  throw new Error("dist/ is a production build: run `npm run build:e2e`");
 const CHROMIUM = process.env.CHROMIUM ?? "chromium";
 const CLI =
   process.env.CLI ?? path.resolve(app, "../../target/debug/subbit-console");
@@ -98,7 +110,7 @@ const site = http.createServer((req, res) => {
   }
   const file = path.join(
     www,
-    url.pathname === "/" ? "index.html" : url.pathname,
+    url.pathname.endsWith("/") ? `${url.pathname}index.html` : url.pathname,
   );
   if (
     !file.startsWith(www) ||
@@ -129,8 +141,25 @@ const mock = http.createServer((req, res) => {
         .end(mockResponse),
     );
   }
+  // A provider for the link tests: MOCK/prov.
+  if (req.url === "/prov/.well-known/subbit")
+    return res
+      .writeHead(200, { ...cors, "content-type": "application/json" })
+      .end(JSON.stringify(provTerms));
+  if (req.url === "/prov") return res.writeHead(200, cors).end(); // its health probe
   res.writeHead(404, cors).end();
 });
+const provTerms = {
+  network: "Preprod",
+  script: "00".repeat(28),
+  asset: "Lovelace",
+  provider: "03".repeat(28),
+  close_period: 900000,
+  confirmation_depth: 3,
+  min_iou_amount: 0,
+  catalog: { resources: [] },
+  reference_script: null,
+};
 
 const listen = (s) =>
   new Promise((ok) => s.listen(0, "127.0.0.1", () => ok(s.address().port)));
@@ -302,26 +331,25 @@ const waitFor = async (expr, what = expr, ms = 20000) => {
     `timed out waiting for: ${what}${last ? ` (${last.message})` : ""}\n--- page text ---\n${await evaluate("document.body.innerText").catch(() => "?")}`,
   );
 };
-const goto = async (url) => {
+// A real load. A URL differing only in its hash navigates within the document,
+// which fires no load event (no `loaderId`): reload it instead.
+const navigate = async (url) => {
   const loaded = new Promise((ok) =>
     listeners.push(
       (m) =>
         m.method === "Page.loadEventFired" && m.sessionId === sessionId && ok(),
     ),
   );
-  await cdp("Page.navigate", { url });
+  const { loaderId } = await cdp("Page.navigate", { url });
+  if (!loaderId) await cdp("Page.reload");
   await loaded;
+};
+const goto = async (url) => {
+  await navigate(url);
   await waitFor(`document.querySelector('#tabs button')`, "app shell");
 };
 const goto0 = async (url) => {
-  const loaded = new Promise((ok) =>
-    listeners.push(
-      (m) =>
-        m.method === "Page.loadEventFired" && m.sessionId === sessionId && ok(),
-    ),
-  );
-  await cdp("Page.navigate", { url });
-  await loaded;
+  await navigate(url);
   await waitFor(`document.querySelector('.page')`, "app shell");
 };
 const shot = async (name) => {
@@ -483,7 +511,7 @@ await test("first run (no store): the setup wizard is the whole app; Start new, 
   );
 });
 
-await test("loads cleanly in use mode: two tabs (logs hidden) and a cog Settings button", async () => {
+await test("loads cleanly in use mode: three tabs (Log included) and a cog Settings button", async () => {
   await goto(SITE);
   expect(
     await evaluate(`!document.querySelector('.toast')`),
@@ -492,7 +520,7 @@ await test("loads cleanly in use mode: two tabs (logs hidden) and a cog Settings
   const tabs = await evaluate(
     `[...document.querySelectorAll('#tabs button')].map((b) => b.textContent.trim())`,
   );
-  expect(tabs.join() === "Channels,Queue,Settings", `tabs: ${tabs}`);
+  expect(tabs.join() === "Channels,Queue,Log,Settings", `tabs: ${tabs}`);
   expect((await evaluate(`T.mode()`)) === "use", "starts in use mode");
   const gs = await evaluate(`T.sec('Getting started')?.textContent ?? ''`);
   expect(
@@ -598,17 +626,14 @@ await test("routing: the hash follows the app and the app follows the hash; Back
     `T.sec('Asset classes')`,
     "a link opens the right settings section on load",
   );
-  // nonsense falls back to where the app is; Log needs the logs preference
+  // nonsense falls back to where the app is
   await evaluate(`location.hash = '#/nonsense'`);
   await waitFor(
     `location.hash === '#/settings/assets'`,
     "an unknown hash is replaced by the current place",
   );
   await evaluate(`location.hash = '#/log'`);
-  await waitFor(
-    `location.hash === '#/settings/assets'`,
-    "#/log without the Log tab falls back too",
-  );
+  await waitFor(`T.mode() === 'log' || T.sec('Log')`, "#/log opens the Log");
   await use("channels");
 });
 
@@ -647,7 +672,7 @@ await test("help (?): expanded by default for newcomers; a setting folds it all;
   await sec("Display", `T.check(s, 'expand help by default', true)`);
 });
 
-await test("show logs: off by default, a toggle in Mode adds the Log tab, and it persists", async () => {
+await test("show logs: on by default, a toggle in Display hides the Log tab, and it persists", async () => {
   const tabs = () =>
     evaluate(
       `[...document.querySelectorAll('#tabs button')].map((b) => b.textContent.trim())`,
@@ -657,21 +682,25 @@ await test("show logs: off by default, a toggle in Mode adds the Log tab, and it
     await sec("Display", `T.check(s, 'show logs', ${on})`);
   };
   await use("channels");
-  expect(!(await tabs()).includes("Log"), "Log tab hidden by default");
+  expect((await tabs()).includes("Log"), "Log tab shown by default");
+  await use("log");
+  expect(await evaluate(`!!T.sec("Log")`), "the Log view renders");
+  await setLogs(false);
+  await use("channels");
+  expect(!(await tabs()).includes("Log"), "Log tab hidden");
+  await evaluate(`location.hash = '#/log'`);
+  await waitFor(
+    `location.hash.startsWith('#/channels')`,
+    "#/log without the Log tab falls back",
+  );
+  await goto(SITE);
+  expect(!(await tabs()).includes("Log"), "preference survives a reload");
   await setLogs(true);
   await use("channels");
   await waitFor(
     `[...document.querySelectorAll('#tabs button')].some((b) => b.textContent.trim() === 'Log')`,
-    "Log tab appears",
+    "Log tab back",
   );
-  await use("log");
-  expect(await evaluate(`!!T.sec("Log")`), "the Log view renders");
-  await goto(SITE);
-  expect((await tabs()).includes("Log"), "preference survives a reload");
-  await use("log");
-  await setLogs(false);
-  await use("channels");
-  expect(!(await tabs()).includes("Log"), "Log tab hidden again");
 });
 
 await test("settings: point Floe at the mock (one page)", async () => {
@@ -720,6 +749,19 @@ await test("keys: generate shows the secret once", async () => {
     `return s.querySelector('pre').textContent`,
   );
   expect(/^[0-9a-f]{64}$/.test(hex), `seed: ${hex}`);
+  await sec("Key: gen", `T.click(s, 'Done')`);
+  await waitFor(`!T.sec('Key: gen')`, "secret dismissed");
+  // ...and can be revealed again later.
+  await sec(
+    "Keys",
+    `[...s.querySelectorAll('li')].find((li) => li.querySelector('.t').textContent === 'gen').querySelector('button').click()`,
+  );
+  await waitFor(`T.sec('Key: gen')`, "revealed card");
+  const again = await sec(
+    "Key: gen",
+    `return s.querySelector('pre').textContent`,
+  );
+  expect(again === hex, `revealed ${again}, generated ${hex}`);
   await sec("Key: gen", `T.click(s, 'Done')`);
   await waitFor(`!T.sec('Key: gen')`, "secret dismissed");
 });
@@ -804,16 +846,16 @@ await test("channels: refresh via mock Floe shows my channel with formatted amou
   await waitFor(`/Add\\s*Close/.test(${row1}.innerText)`, "the row's actions");
   expect(mockHits > before, "mock Floe was queried");
   // The header shows a status icon per connection; a sync that worked turns
-  // Floe green, and the index (not set here) stays grey.
+  // Floe green; the index (optional, not set here) has none.
   await waitFor(
     `document.querySelector('#conn button.conn')?.classList.contains('ok')`,
     "Floe icon ok",
   );
   expect(
     await evaluate(
-      `document.querySelectorAll('#conn button.conn').length === 4 && document.querySelectorAll('#conn button.conn')[1].classList.contains('none')`,
+      `(() => { const b = [...document.querySelectorAll('#conn button.conn')]; return b.length === 3 && !b.some((x) => x.title.startsWith('Index')) })()`,
     ),
-    "four icons; the unset index is grey",
+    "three icons: no index while it is unset",
   );
   const row = await evaluate(`${row1}.innerText`);
   expect(row.includes("★") && row.includes("alice"), `mine + labelled: ${row}`);
@@ -1080,12 +1122,6 @@ await test("channels: a channel has its own page (#/channel/<keytag>); Back retu
     await evaluate(`!${page}.querySelector('details.view-settings').open`),
     "view settings folded",
   );
-  // A reload stays on the channel.
-  await goto(SITE + "#" + (await evaluate(`location.hash.slice(1)`)));
-  await waitFor(
-    `document.querySelector('section.channel-page ol.tl')`,
-    "reload keeps the channel page",
-  );
   await shot("channel-page");
   await cdp("Emulation.setDeviceMetricsOverride", {
     width: 360,
@@ -1099,7 +1135,10 @@ await test("channels: a channel has its own page (#/channel/<keytag>); Back retu
     const [sw, cw] = await evaluate(
       `[document.documentElement.scrollWidth, document.documentElement.clientWidth]`,
     );
-    expect(sw <= cw, `the page fits a phone: ${sw} > ${cw}`);
+    const wide = await evaluate(
+      `[...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > document.documentElement.clientWidth + 1).slice(-4).map((e) => e.tagName + '.' + e.className + ' "' + e.textContent.slice(0, 30) + '"').join(' | ')`,
+    );
+    expect(sw <= cw, `the page fits a phone: ${sw} > ${cw}: ${wide}`);
   } finally {
     await cdp("Emulation.clearDeviceMetricsOverride");
   }
@@ -1133,6 +1172,18 @@ await test("channels: a channel has its own page (#/channel/<keytag>); Back retu
   await new Promise((r) => setTimeout(r, 300));
   await shot("mobile-channels-tags");
   await cdp("Emulation.clearDeviceMetricsOverride");
+  // A reload stays on the channel (the list's filters are in memory: a reload drops them).
+  await evaluate(`${row1}.querySelector('[data-details]').click()`);
+  await waitFor(
+    `location.hash.startsWith('#/channel/')`,
+    "the channel's route",
+  );
+  await goto(SITE + "#" + (await evaluate(`location.hash.slice(1)`)));
+  await waitFor(
+    `document.querySelector('section.channel-page ol.tl')`,
+    "reload keeps the channel page",
+  );
+  await use("channels");
 });
 
 await test("getting started: its × hides it, recorded in Display, which brings it back", async () => {
@@ -1641,6 +1692,20 @@ await test("submit is gated: needs a wallet, then reports a missing reference sc
     `${errShown} && ${toastHas("reference script")}`,
     "reference-script error",
   );
+  // Its steps stay on the Queue, and the Log has them too.
+  expect(
+    await sec(
+      "Queue",
+      `const t = s.querySelector('.progress')?.textContent ?? ''; return t.includes('syncing with Floe') && t.includes('failed:') && T.btn(s, 'Submit') && !T.btn(s, 'Submitting…')`,
+    ),
+    "the submit's steps, ending in the failure",
+  );
+  await use("log");
+  expect(
+    await evaluate(`T.sec("Log").textContent.includes("syncing with Floe")`),
+    "steps are logged",
+  );
+  await use("queue");
   await shot("submit-error");
 });
 
@@ -1849,6 +1914,56 @@ await test("CIP-30: the connected extension is remembered; a reload reconnects (
   }
 });
 
+await test("links: ?open=<provider> asks, fetches its terms, opens New channel with it chosen; /open/ forwards", async () => {
+  const prov = `${MOCK}/prov`;
+  const newChannelFor = async (label) => {
+    await waitFor(
+      `T.dlg()?.querySelector('select')?.value === ${JSON.stringify(label)}`,
+      `New channel with ${label} chosen`,
+    );
+    expect(!(await evaluate(`location.search`)), "?open= is taken off");
+    await dlg(`T.click(s, 'Cancel')`);
+    await waitFor(`!T.dlg()`, "dialog closed");
+  };
+  await goto(`${SITE}?open=${encodeURIComponent(prov)}`);
+  await waitFor(
+    `document.querySelector('dialog[open] [data-confirm]')`,
+    "an unknown provider is asked about first",
+  );
+  await evaluate(
+    `document.querySelector('dialog[open] [data-confirm]').click()`,
+  );
+  await newChannelFor("127.0.0.1");
+  // Known now: no question; the web+subbit: form (protocol_handlers) is the same.
+  await goto(`${SITE}?open=${encodeURIComponent(`web+subbit:${prov}`)}`);
+  await newChannelFor("127.0.0.1");
+  await settings("providers");
+  await waitFor(
+    `T.sec('Providers')?.textContent.includes('127.0.0.1: ${prov} (terms known')`,
+    "the provider is listed with its terms",
+  );
+  expect(
+    !(await evaluate(`T.sec('Providers').textContent.includes('127.0.0.1-2')`)),
+    "one provider entry, not a second",
+  );
+  // The provider-facing link: first a choice (this console), then it forwards by itself.
+  await navigate(`${SITE}open/?provider=${encodeURIComponent(prov)}`);
+  await evaluate(`document.getElementById('here').click()`);
+  await waitFor(`T.dlg()`, "forwarded to the console");
+  await newChannelFor("127.0.0.1");
+  await navigate(`${SITE}open/?provider=${encodeURIComponent(prov)}`);
+  await waitFor(`T.dlg()`, "remembered: forwarded straight away");
+  await newChannelFor("127.0.0.1");
+  // /open/ alone shows the choice and forgets it.
+  await navigate(`${SITE}open/`);
+  await evaluate(`document.getElementById('forget').click()`);
+  await waitFor(
+    `document.getElementById('forget')?.hidden && !localStorage.getItem('subbit-open.console')`,
+    "forgotten",
+  );
+  await goto(SITE);
+});
+
 await test("dev store: button appears when served, loads keys, replaces the store", async () => {
   serveDevStore = true;
   await goto(SITE);
@@ -1938,6 +2053,23 @@ await test("icons only: every label goes, in the navbar, settings strip and butt
     e2.shown === 0 && e2.anon === 0,
     `same on Channels (Refresh, New channel): ${JSON.stringify(e2)}`,
   );
+  // A bordered button with only its icon is square, at a standard size, the icon in its middle.
+  const off = await evaluate(`(() => {
+    const bad = [];
+    for (const b of document.querySelectorAll('main button:has(> .ic), section button:has(> .ic)')) {
+      const r = b.getBoundingClientRect();
+      if (!r.width || getComputedStyle(b).borderTopStyle === 'none') continue;
+      const i = b.querySelector(':scope > .ic').getBoundingClientRect();
+      const name = b.getAttribute('aria-label');
+      if (Math.abs(r.width - r.height) > 1) bad.push(name + ' is ' + r.width + 'x' + r.height);
+      if (![28, 36].includes(Math.round(r.height))) bad.push(name + ' is ' + r.height + ' high');
+      const dx = i.left + i.width / 2 - (r.left + r.width / 2);
+      const dy = i.top + i.height / 2 - (r.top + r.height / 2);
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) bad.push(name + ' icon off by ' + dx.toFixed(1) + ',' + dy.toFixed(1));
+    }
+    return bad;
+  })()`);
+  expect(!off.length, `icon buttons: ${off.join("; ")}`);
   await settings("display");
   await shot("navbar-icons");
   await goto(SITE);

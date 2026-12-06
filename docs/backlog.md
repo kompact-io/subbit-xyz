@@ -62,18 +62,10 @@ Blocks production.
 
 ## Cost models
 
-- **Rename** `ByEgress` → `Bytes`, `ByClaim` → `Custom` (quote is the minimum budget; the app
-  decides the cost). CBOR indices stay; JSON keys change (terms JSON, sendit's `logic.js`).
-  `ByRequest` stays separate so a flat route never reconciles.
-- **`Bytes` in both directions:** `Bytes { base, ingress: Option<PerKib>, egress: Option<PerKib> }`,
-  quote = base + both caps, the request length reported under a new `gate-dto` header. Then
-  sendit's `/post` becomes verifiable `Bytes { base, ingress }`.
-- **State the failure rule** in the `Cost` doc comment: price is a maximum billed up front; an
-  unserved request is refunded in full at the provider's word. Pick one definition of "not
-  served" (sendit: 2xx + app marker; echo proxy: any non-2xx) and say whether consumer-caused 4xx
-  is refunded.
-- Small: the in-app layer buffers up to 1 MiB to measure `Content-Length` (`size_hint().exact()`
-  would avoid it); the raw `gate-client` `Client::spend` has no caller.
+- **Stamp on a non-2xx app response:** the reqwest middleware reads any non-2xx as the gate
+  refusing and errors, though the gate accepted and the proxy relayed its status header. The
+  refund lands on the gate; the stamp only learns it from the next reply.
+- Small: the raw `gate-client` `Client::spend` has no caller.
 
 ## x402
 
@@ -106,16 +98,6 @@ Blocks production.
   shims (`sleep.rs`, `time.rs`) and no host transport.
 - **Decide:** rename `actions`/`intents` to `steps` in the engine; make "Cancelled: nothing was
   sent." a silent return.
-
-## sendit
-
-- ETag for board updates (check a 304 prices near the base); same styling as subbit; explain the
-  configuration.
-- Validate the Caddyfile; a CLI client; installability check; a manual CIP-30 checklist.
-- Images: PNG/JPEG/WebP/GIF checked by magic bytes (no SVG), their own byte budget, priced by the
-  byte, catalog and server flags generated from one place.
-- `examples/sendit` is not a workspace member, so `cargo -p subbit-examples-sendit-*` fails from
-  the root.
 
 ## Canary
 

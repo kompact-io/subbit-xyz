@@ -200,6 +200,28 @@ impl Ctx {
         self.keyring.labels().collect()
     }
 
+    /// For backup, like `wallet_reveal`.
+    pub fn keyring_reveal(&self, label: &str) -> Option<&SigningKeyHex> {
+        self.keyring.get(label)
+    }
+
+    /// A backup of only what nothing else can restore: keys, the address book,
+    /// provider URLs (`Providers::essentials`) and settings. Channels come back
+    /// from the chain and terms from the providers; the queue, asset symbols and
+    /// channel display extras are dropped. Imports like a full export.
+    pub fn essentials(&self) -> Ctx {
+        Ctx {
+            keyring: self.keyring.clone(),
+            wallet: self.wallet.clone(),
+            consumers: self.consumers.clone(),
+            iou_keys: self.iou_keys.clone(),
+            providers: self.providers.essentials(),
+            whitelist: self.whitelist.clone(),
+            config: self.config.clone(),
+            ..Ctx::default()
+        }
+    }
+
     pub fn keyring_signing_key_for_consumer(
         &self,
         vkh: cardano_sdk::Hash<28>,
@@ -766,8 +788,33 @@ impl Ctx {
             .ok_or_else(|| Error::UnknownChannel(id.to_string()))?;
         if let Some(c) = view.channels.iter().find(|c| c.id() == id) {
             detail.asset_text = self.asset_text(c.constants.asset());
+            let opened = |i: &Option<subbit_index_dto_http::Item>| {
+                i.as_ref().is_some_and(|i| {
+                    matches!(i.stage, subbit_index_dto_http::Stagish::Opened { .. })
+                })
+            };
+            detail.stamp_setup = self
+                .keyring
+                .signing_key_for_iou(c.constants.iou_key())
+                .is_some()
+                && c.ordered_lines()
+                    .first()
+                    .is_some_and(|l| opened(&l.current) && opened(&l.finalized));
         }
         Ok(detail)
+    }
+
+    /// For a channel on `iou_key`/`tag` whose IOU signing key is held here.
+    pub fn stamp_setup(
+        &self,
+        iou_key: &VerifyingKey,
+        tag: Tag,
+    ) -> Result<subbit_stamp::StampSetup, Error> {
+        let key = self
+            .keyring
+            .signing_key_for_iou(iou_key)
+            .ok_or_else(|| Error::Key(format!("no signing key held for IOU key {iou_key}")))?;
+        Ok(subbit_stamp::StampSetup::new(key.to_bytes(), tag))
     }
 
     /// Usually one; a keytag can recur under another consumer, provider or close period.

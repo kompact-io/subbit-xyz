@@ -45,5 +45,8 @@ mod buffer;
 pub mod db;
 pub use db::Db;
 
+#[cfg(feature = "setup")]
+pub mod setup;
+
 pub mod time;
 pub use time::now;

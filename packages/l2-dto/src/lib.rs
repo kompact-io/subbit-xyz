@@ -1,7 +1,7 @@
 //! L2 wire types shared by both dialects, plus the feature-gated dialects.
 //! Wire shapes only: the compiled `subbit_cost::Catalog` is deliberately not re-exported.
 
-pub use subbit_cost::dto::{Catalog, Cost, CostByEgress, ResourceInfo};
+pub use subbit_cost::dto::{Bytes, Catalog, Cost, PerKib, ResourceInfo};
 
 mod channel_id;
 pub use channel_id::ChannelId;

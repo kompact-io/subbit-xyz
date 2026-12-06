@@ -39,58 +39,58 @@ min_iou_amount = 0
 resources = [
   [
     "/roman/i",
-    { cost = { ByRequest = 5 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 5 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/i",
-    { cost = { ByRequest = 5 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 5 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/roman/v",
-    { cost = { ByRequest = 25 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 25 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/v",
-    { cost = { ByRequest = 25 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 25 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/roman/x",
-    { cost = { ByRequest = 50 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 50 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/x",
-    { cost = { ByRequest = 50 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 50 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/roman/l",
-    { cost = { ByRequest = 250 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 250 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/l",
-    { cost = { ByRequest = 250 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 250 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/roman/c",
-    { cost = { ByRequest = 500 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 500 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/c",
-    { cost = { ByRequest = 500 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 500 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/roman/d",
-    { cost = { ByRequest = 2500 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 2500 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/d",
-    { cost = { ByRequest = 2500 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 2500 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/roman/m",
-    { cost = { ByRequest = 5000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 5000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
   [
     "/v1/spend/roman/m",
-    { cost = { ByRequest = 5000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
+    { cost = { Flat = 5000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
   ],
 ]

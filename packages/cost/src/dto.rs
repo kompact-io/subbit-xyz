@@ -5,36 +5,56 @@ use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
 /// Consumers consent to a cost model up front and keep their own accounting
-/// to disengage a misbehaving provider.
+/// to disengage a misbehaving provider. What is refunded, and when: "Failures"
+/// in docs/design/gate.md.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Cost {
+    /// Fixed: the quote stands.
     #[n(0)]
-    ByRequest(#[n(0)] u64),
-    /// Paid at max upfront; the unspent balance is refunded afterwards.
+    Flat(#[n(0)] u64),
+    /// Priced by the request's and the response's lengths.
     #[n(1)]
-    ByEgress(#[n(0)] CostByEgress),
-    /// Capped, but the provider's metric is unverifiable by the consumer
-    /// (e.g. AI "internal tokens").
+    Bytes(#[n(0)] Bytes),
+    /// A budget: the provider prices the request, for any reason, at most this.
     #[n(2)]
-    ByClaim(#[n(0)] u64),
+    Custom(#[n(0)] u64),
 }
 
-/// `base` plus `per_kib` per ceil-rounded KiB, bytes capped at `max_bytes`.
+/// `base`, plus each priced direction: `ingress` the request body, `egress`
+/// the response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct CostByEgress {
+pub struct Bytes {
     #[n(0)]
     pub base: u64,
     #[n(1)]
-    pub per_kib: u64,
+    pub ingress: Option<PerKib>,
     #[n(2)]
+    pub egress: Option<PerKib>,
+}
+
+/// `per_kib` per ceil-rounded KiB, bytes capped at `max_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PerKib {
+    #[n(0)]
+    pub per_kib: u64,
+    #[n(1)]
     pub max_bytes: u64,
 }
 
-impl CostByEgress {
+impl PerKib {
     pub fn cost(&self, bytes: u64) -> u64 {
-        self.base + self.per_kib * bytes.min(self.max_bytes).div_ceil(1024)
+        self.per_kib * bytes.min(self.max_bytes).div_ceil(1024)
+    }
+}
+
+impl Bytes {
+    /// An unpriced direction's length is ignored.
+    pub fn cost(&self, ingress: u64, egress: u64) -> u64 {
+        let priced = |rule: Option<PerKib>, bytes| rule.map_or(0, |r| r.cost(bytes));
+        self.base + priced(self.ingress, ingress) + priced(self.egress, egress)
     }
 }
 
@@ -42,9 +62,18 @@ impl Cost {
     /// The most a request could be charged; billed in full upfront.
     pub fn quote(&self) -> u64 {
         match self {
-            Cost::ByRequest(amount) => *amount,
-            Cost::ByEgress(rule) => rule.cost(rule.max_bytes),
-            Cost::ByClaim(amount) => *amount,
+            Cost::Flat(amount) => *amount,
+            Cost::Bytes(rule) => rule.cost(u64::MAX, u64::MAX),
+            Cost::Custom(budget) => *budget,
+        }
+    }
+
+    /// The price depends on what is served, so the provider reports it.
+    pub fn reconciles(&self) -> bool {
+        match self {
+            Cost::Flat(_) => false,
+            Cost::Bytes(rule) => rule.ingress.is_some() || rule.egress.is_some(),
+            Cost::Custom(_) => true,
         }
     }
 }
@@ -89,49 +118,94 @@ mod tests {
 
     #[test]
     fn by_request_roundtrips() {
-        let cost = Cost::ByRequest(7);
+        let cost = Cost::Flat(7);
         assert_eq!(cost, roundtrip(&cost));
     }
 
-    #[test]
-    fn by_egress_roundtrips() {
-        let cost = Cost::ByEgress(CostByEgress {
+    const INGRESS: PerKib = PerKib {
+        per_kib: 3,
+        max_bytes: 4_096,
+    };
+    const EGRESS: PerKib = PerKib {
+        per_kib: 2,
+        max_bytes: 10_240,
+    };
+
+    fn bytes(ingress: Option<PerKib>, egress: Option<PerKib>) -> Bytes {
+        Bytes {
             base: 5,
-            per_kib: 2,
-            max_bytes: 1_048_576,
-        });
-        assert_eq!(cost, roundtrip(&cost));
+            ingress,
+            egress,
+        }
     }
 
     #[test]
-    fn by_claim_roundtrips() {
-        let cost = Cost::ByClaim(1_000);
+    fn bytes_roundtrips() {
+        for rule in [
+            bytes(None, None),
+            bytes(Some(INGRESS), None),
+            bytes(None, Some(EGRESS)),
+            bytes(Some(INGRESS), Some(EGRESS)),
+        ] {
+            let cost = Cost::Bytes(rule);
+            assert_eq!(cost, roundtrip(&cost));
+        }
+    }
+
+    #[test]
+    fn custom_roundtrips() {
+        let cost = Cost::Custom(1_000);
         assert_eq!(cost, roundtrip(&cost));
     }
 
     #[test]
     fn by_request_quote_is_the_flat_amount() {
-        assert_eq!(Cost::ByRequest(10).quote(), 10);
+        assert_eq!(Cost::Flat(10).quote(), 10);
     }
 
     #[test]
-    fn by_egress_quote_is_the_formula_at_max_bytes() {
-        let cost = Cost::ByEgress(CostByEgress {
-            base: 5,
-            per_kib: 2,
-            max_bytes: 10_240,
-        });
-        assert_eq!(cost.quote(), 25);
+    fn bytes_quote_is_base_plus_each_priced_cap() {
+        // ingress cap 3 * 4 = 12, egress cap 2 * 10 = 20.
+        assert_eq!(Cost::Bytes(bytes(None, None)).quote(), 5);
+        assert_eq!(Cost::Bytes(bytes(Some(INGRESS), None)).quote(), 5 + 12);
+        assert_eq!(Cost::Bytes(bytes(None, Some(EGRESS))).quote(), 5 + 20);
+        assert_eq!(
+            Cost::Bytes(bytes(Some(INGRESS), Some(EGRESS))).quote(),
+            5 + 12 + 20
+        );
     }
 
     #[test]
-    fn by_claim_quote_is_the_cap() {
-        assert_eq!(Cost::ByClaim(42).quote(), 42);
+    fn bytes_cost_prices_both_lengths_ceil_rounded_and_capped() {
+        let rule = bytes(Some(INGRESS), Some(EGRESS));
+        assert_eq!(rule.cost(0, 0), 5);
+        assert_eq!(rule.cost(1, 2_048), 5 + 3 + 2 * 2);
+        assert_eq!(rule.cost(1_000_000, 1_000_000), 5 + 12 + 20);
+    }
+
+    #[test]
+    fn bytes_cost_ignores_an_unpriced_direction() {
+        assert_eq!(bytes(Some(INGRESS), None).cost(1_024, 1_000_000), 5 + 3);
+        assert_eq!(bytes(None, Some(EGRESS)).cost(1_000_000, 1_024), 5 + 2);
+    }
+
+    #[test]
+    fn custom_quote_is_the_budget() {
+        assert_eq!(Cost::Custom(42).quote(), 42);
+    }
+
+    #[test]
+    fn only_a_price_that_depends_on_what_is_served_reconciles() {
+        assert!(!Cost::Flat(10).reconciles());
+        assert!(!Cost::Bytes(bytes(None, None)).reconciles());
+        assert!(Cost::Bytes(bytes(Some(INGRESS), None)).reconciles());
+        assert!(Cost::Bytes(bytes(None, Some(EGRESS))).reconciles());
+        assert!(Cost::Custom(42).reconciles());
     }
 
     fn resource_info() -> ResourceInfo {
         ResourceInfo {
-            cost: Cost::ByRequest(10),
+            cost: Cost::Flat(10),
             description: "Access to a metered resource".to_string(),
             mime_type: "application/octet-stream".to_string(),
             max_timeout_seconds: 60,

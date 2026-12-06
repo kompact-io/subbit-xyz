@@ -1,24 +1,33 @@
 //! Provider side of `subbit-cost`: `actual_cost` settles a quote against
-//! the real response.
+//! what was served.
 
 use http::HeaderMap;
-use subbit_gate_dto::COST_HEADER;
+use subbit_gate_dto::{COST_HEADER, REQUEST_LENGTH_HEADER};
 use subbit_l2_dto::Cost;
 
 pub use subbit_cost::{Catalog, CatalogError as Error, dto::Catalog as CatalogDto};
 pub use subbit_l2_dto::ResourceInfo;
 
-/// `ByEgress` from `Content-Length`, `ByClaim` from `COST_HEADER` as-is.
-/// `None` (also `ByRequest`, or no catalog entry) means nothing served:
-/// `Ctx::refund_amount` refunds the full quote.
+/// `Bytes` from `REQUEST_LENGTH_HEADER` and `Content-Length`, each read only
+/// if its direction is priced; `Custom` from `COST_HEADER` as-is. `None` (a
+/// priced length or the cost missing, `Flat`, or no catalog entry) means
+/// nothing served: `Ctx::refund_amount` refunds the full quote.
 pub fn actual_cost(catalog: &Catalog, path: &str, headers: &HeaderMap) -> Option<u64> {
     match &catalog.resolve(path)?.cost {
-        Cost::ByEgress(rule) => {
-            let len = parse_u64_header(headers, http::header::CONTENT_LENGTH.as_str())?;
-            Some(rule.cost(len))
+        Cost::Bytes(rule) => {
+            let length = |priced: bool, name: &str| {
+                if priced {
+                    parse_u64_header(headers, name)
+                } else {
+                    Some(0)
+                }
+            };
+            let ingress = length(rule.ingress.is_some(), REQUEST_LENGTH_HEADER)?;
+            let egress = length(rule.egress.is_some(), http::header::CONTENT_LENGTH.as_str())?;
+            Some(rule.cost(ingress, egress))
         }
-        Cost::ByClaim(_) => parse_u64_header(headers, COST_HEADER),
-        Cost::ByRequest(_) => None,
+        Cost::Custom(_) => parse_u64_header(headers, COST_HEADER),
+        Cost::Flat(_) => None,
     }
 }
 
@@ -29,7 +38,12 @@ fn parse_u64_header(headers: &HeaderMap, name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subbit_l2_dto::CostByEgress;
+    use subbit_l2_dto::{Bytes, PerKib};
+
+    const PER_KIB: PerKib = PerKib {
+        per_kib: 2,
+        max_bytes: 10_240,
+    };
 
     fn resource_info(cost: Cost) -> ResourceInfo {
         ResourceInfo {
@@ -50,21 +64,35 @@ mod tests {
         .unwrap()
     }
 
-    fn egress_catalog() -> Catalog {
-        catalog(resource_info(Cost::ByEgress(CostByEgress {
+    fn bytes_catalog(ingress: Option<PerKib>, egress: Option<PerKib>) -> Catalog {
+        catalog(resource_info(Cost::Bytes(Bytes {
             base: 5,
-            per_kib: 2,
-            max_bytes: 10_240,
+            ingress,
+            egress,
         })))
     }
 
-    fn content_length(bytes: u64) -> HeaderMap {
+    fn egress_catalog() -> Catalog {
+        bytes_catalog(None, Some(PER_KIB))
+    }
+
+    fn lengths(request: Option<u64>, response: Option<u64>) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_LENGTH,
-            http::HeaderValue::from_str(&bytes.to_string()).unwrap(),
-        );
+        let mut put = |name: &str, bytes: Option<u64>| {
+            if let Some(bytes) = bytes {
+                headers.insert(
+                    http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    http::HeaderValue::from_str(&bytes.to_string()).unwrap(),
+                );
+            }
+        };
+        put(REQUEST_LENGTH_HEADER, request);
+        put(http::header::CONTENT_LENGTH.as_str(), response);
         headers
+    }
+
+    fn content_length(bytes: u64) -> HeaderMap {
+        lengths(None, Some(bytes))
     }
 
     #[test]
@@ -101,13 +129,43 @@ mod tests {
         assert_eq!(actual_cost(&catalog, "/resource", &HeaderMap::new()), None);
     }
 
-    fn claim_catalog() -> Catalog {
-        catalog(resource_info(Cost::ByClaim(42)))
+    #[test]
+    fn ingress_actual_cost_reads_the_request_length_only() {
+        let catalog = bytes_catalog(Some(PER_KIB), None);
+        assert_eq!(
+            actual_cost(&catalog, "/resource", &lengths(Some(2048), Some(9_999))),
+            Some(5 + 2 * 2)
+        );
+        assert_eq!(
+            actual_cost(&catalog, "/resource", &content_length(9_999)),
+            None
+        );
     }
 
     #[test]
-    fn claim_actual_cost_reads_the_claim_header() {
-        let catalog = claim_catalog();
+    fn bytes_actual_cost_prices_both_lengths_capped() {
+        let catalog = bytes_catalog(Some(PER_KIB), Some(PER_KIB));
+        assert_eq!(
+            actual_cost(&catalog, "/resource", &lengths(Some(1), Some(2048))),
+            Some(5 + 2 + 2 * 2)
+        );
+        assert_eq!(
+            actual_cost(
+                &catalog,
+                "/resource",
+                &lengths(Some(1_000_000), Some(1_000_000))
+            ),
+            catalog.cost("/resource")
+        );
+        assert_eq!(
+            actual_cost(&catalog, "/resource", &lengths(Some(1), None)),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_actual_cost_reads_the_cost_header() {
+        let catalog = catalog(resource_info(Cost::Custom(42)));
         let mut headers = HeaderMap::new();
         headers.insert(COST_HEADER, http::HeaderValue::from_static("7"));
         assert_eq!(actual_cost(&catalog, "/resource", &headers), Some(7));

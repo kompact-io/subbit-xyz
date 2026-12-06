@@ -163,7 +163,7 @@ fn catalog_of_ten() -> Catalog {
         resources: vec![(
             "/{*rest}".to_string(),
             ResourceInfo {
-                cost: Cost::ByRequest(COST),
+                cost: Cost::Flat(COST),
                 description: String::new(),
                 mime_type: String::new(),
                 max_timeout_seconds: 60,

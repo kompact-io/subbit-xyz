@@ -8,6 +8,7 @@ pub use subbit_gate_client::{Admitted, Client, Refused, TermsError};
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub gate: SocketAddr,
+    #[serde(default = "Config::default_timeout_ms")]
     pub timeout_ms: u64,
 }
 
@@ -15,12 +16,16 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             gate: "0.0.0.0:7822".parse().unwrap(),
-            timeout_ms: 200,
+            timeout_ms: Self::default_timeout_ms(),
         }
     }
 }
 
 impl Config {
+    fn default_timeout_ms() -> u64 {
+        200
+    }
+
     pub fn into_client(self) -> Client {
         Client::new(self.gate, std::time::Duration::from_millis(self.timeout_ms))
             .expect("bad subbit gate-client config")

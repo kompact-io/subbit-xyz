@@ -178,17 +178,19 @@ impl Refused {
 /// there is nothing to refund.
 ///
 /// `paid` is the caller's payment headers, as sent to the spend. `reconcile`
-/// is [`Spent::reconcile`]. `response` is the application's response
-/// headers: its `Content-Length` and any `SUBBIT_COST` are what the gate
-/// prices.
+/// is [`Spent::reconcile`]. `request` and `response` are the consumer's
+/// request headers and the application's response headers: their lengths and
+/// any `SUBBIT_COST` are what the gate prices.
 ///
 /// A request that was not `served` reports nothing but `paid`, and the gate
 /// returns the whole quote. A served one on a route whose price depends on
-/// what is served reports the response; the gate returns the overshoot.
+/// what is served reports both lengths and the cost; the gate returns the
+/// overshoot.
 pub fn report(
     paid: &HeaderMap,
     reconcile: bool,
     served: bool,
+    request: &HeaderMap,
     response: &HeaderMap,
 ) -> Option<HeaderMap> {
     let mut report = paid.clone();
@@ -198,17 +200,30 @@ pub fn report(
     if !reconcile {
         return None;
     }
+    if let Some(len) = request_length(request) {
+        report.insert(header_name(subbit_gate_dto::REQUEST_LENGTH_HEADER), len);
+    }
     if let Some(len) = response.get(http::header::CONTENT_LENGTH) {
         report.insert(http::header::CONTENT_LENGTH, len.clone());
     }
     if let Some(cost) = response.get(subbit_gate_dto::COST_HEADER) {
-        report.insert(
-            http::HeaderName::from_bytes(subbit_gate_dto::COST_HEADER.as_bytes())
-                .expect("a valid header name"),
-            cost.clone(),
-        );
+        report.insert(header_name(subbit_gate_dto::COST_HEADER), cost.clone());
     }
     Some(report)
+}
+
+/// No `Content-Length` and no `Transfer-Encoding` is an empty body. A chunked
+/// one has no length to report (out of scope, see docs/design/gate.md).
+fn request_length(request: &HeaderMap) -> Option<http::HeaderValue> {
+    match request.get(http::header::CONTENT_LENGTH) {
+        Some(len) => Some(len.clone()),
+        None if request.contains_key(http::header::TRANSFER_ENCODING) => None,
+        None => Some(http::HeaderValue::from_static("0")),
+    }
+}
+
+fn header_name(name: &str) -> http::HeaderName {
+    http::HeaderName::from_bytes(name.as_bytes()).expect("a valid header name")
 }
 
 #[cfg(test)]
@@ -324,6 +339,17 @@ mod tests {
         h
     }
 
+    fn request(length: Option<&'static str>) -> HeaderMap {
+        let mut h = auth();
+        if let Some(length) = length {
+            h.insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_static(length),
+            );
+        }
+        h
+    }
+
     fn response() -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(
@@ -339,21 +365,36 @@ mod tests {
 
     #[test]
     fn a_flat_success_keeps_its_quote() {
-        assert!(report(&auth(), false, true, &response()).is_none());
+        assert!(report(&auth(), false, true, &request(Some("3")), &response()).is_none());
     }
 
     #[test]
-    fn a_reconciled_success_reports_what_the_response_says() {
-        let r = report(&auth(), true, true, &response()).unwrap();
+    fn a_reconciled_success_reports_both_lengths_and_the_cost() {
+        let r = report(&auth(), true, true, &request(Some("3")), &response()).unwrap();
         assert_eq!(r.get("subbit").unwrap(), "stamp");
+        assert_eq!(r.get(subbit_gate_dto::REQUEST_LENGTH_HEADER).unwrap(), "3");
         assert_eq!(r.get(http::header::CONTENT_LENGTH).unwrap(), "42");
         assert_eq!(r.get(subbit_gate_dto::COST_HEADER).unwrap(), "7");
     }
 
     #[test]
+    fn a_request_without_a_length_reports_an_empty_body_unless_chunked() {
+        let r = report(&auth(), true, true, &request(None), &response()).unwrap();
+        assert_eq!(r.get(subbit_gate_dto::REQUEST_LENGTH_HEADER).unwrap(), "0");
+
+        let mut chunked = request(None);
+        chunked.insert(
+            http::header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+        let r = report(&auth(), true, true, &chunked, &response()).unwrap();
+        assert!(r.get(subbit_gate_dto::REQUEST_LENGTH_HEADER).is_none());
+    }
+
+    #[test]
     fn a_request_not_served_reports_nothing_so_the_whole_quote_returns() {
         for reconcile in [false, true] {
-            let r = report(&auth(), reconcile, false, &response()).unwrap();
+            let r = report(&auth(), reconcile, false, &request(Some("3")), &response()).unwrap();
             assert_eq!(r, auth());
         }
     }

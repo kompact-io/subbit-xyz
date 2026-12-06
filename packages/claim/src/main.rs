@@ -44,8 +44,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write a demo config (TOML) to start from
-    Init,
     /// Run the claiming poller
     Run,
     /// Print this service's own wallet address and the fuel it keeps there, as one JSON
@@ -287,27 +285,15 @@ impl Cli {
             .config
             .into_sources(Path::new("./subbit-claim-config.toml"), "SUBBIT_CLAIM_");
 
-        if let Command::Init = self.command {
-            Config::write_default(sources.first())?;
-            println!("wrote demo config to {}", sources.first().display());
-            return Ok(());
-        }
-
         let config: Config = sources.load()?;
         let network_parameters = config.network_parameters();
         let network_id = network_parameters.network_id;
 
         if let Command::Fuel = self.command {
-            let key: SigningKey = config.wallet_key.clone().into();
-            let address = subbit_wallet::derive_address(
-                network_id,
-                &subbit_wallet::credential_of(key.to_verification_key()),
-                None,
-            );
             println!(
                 "{}",
                 serde_json::json!({
-                    "address": address.to_string(),
+                    "address": config.wallet_address().to_string(),
                     "utxos": config.build_config.fuel_utxos,
                     "lovelace": config.build_config.fuel_lovelace(),
                 })
