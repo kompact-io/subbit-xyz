@@ -1,0 +1,39 @@
+[package]
+name = "subbit-index-client"
+description = "Client for subbit-index: transports plus the pure incremental follower"
+documentation.workspace = true
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "subbit_index_client"
+path = "src/lib.rs"
+
+[features]
+default = ["http-json", "http-cbor"]
+http-json = ["subbit-index-dto-http/json", "dep:serde_json", "dep:reqwest"]
+http-cbor = ["dep:reqwest"]
+
+[dependencies]
+# `cbor`: the follower persists itself (`Follower::export`) with the dto's own encoding.
+subbit-index-dto-http = { workspace = true, features = ["std", "cbor"] }
+thiserror = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, optional = true }
+minicbor = { workspace = true, features = ["alloc", "std", "derive"] }
+
+# Native transport. Wasm32 uses gloo-net (global `fetch`: browsers and
+# worker runtimes alike).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gloo-net = { workspace = true, features = ["http"] }
+js-sys = { workspace = true }
+
+[dev-dependencies]
+subbit-core = { workspace = true, features = ["std"] }
+subbit-l1-dto = { workspace = true, features = ["std"] }

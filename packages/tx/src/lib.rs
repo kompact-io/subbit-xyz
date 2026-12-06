@@ -10,8 +10,10 @@ pub use channel::Channel;
 mod open;
 pub use open::Open;
 
+pub mod accounting;
+pub mod lifecycle;
+pub mod queue;
 pub mod step;
-pub mod tx;
 
 pub mod iou;
 
@@ -32,7 +34,7 @@ pub type Lovelace = u64;
 
 pub const FEE_BUFFER: Lovelace = 3_000_000;
 
-// Utils
-// TODO :: No longer usign this.
-// Might want to later if upstream gets encode decode
-pub mod old_cbor_bridge;
+pub(crate) fn to_plutus_data(value: impl minicbor::Encode<()>) -> cardano_sdk::PlutusData<'static> {
+    let bytes = minicbor::to_vec(value).expect("encode");
+    minicbor_old::decode(&bytes).expect("valid cbor round-trips into PlutusData")
+}

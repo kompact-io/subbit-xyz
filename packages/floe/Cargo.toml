@@ -1,0 +1,32 @@
+[package]
+name = "subbit-floe"
+description = "Subbit-side Floe helpers: DTO conversion to cardano_sdk and subbit channel data, rejection wording from non-Floe sources, public endpoints. Searching, sighting and typed rejections are floe-client's."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Getting a tx on chain: Floe DTO -> `cardano_sdk` types, and rejection
+# wording from non-Floe sources (a CIP-30 wallet).
+submit = ["dep:cardano-sdk", "dep:minicbor_old", "dep:hex"]
+# Per-network facts: Kompact's public endpoints.
+network = ["dep:cardano-sdk"]
+# Floe DTO -> subbit channel data (needs only `subbit-l1-dto`; no `cardano-sdk`,
+# no `subbit-tx`).
+subbit = ["dep:subbit-l1-dto", "dep:amaru-kernel", "dep:minicbor"]
+
+[dependencies]
+floe-client = { workspace = true, default-features = false }
+floe-dto-http.workspace = true
+thiserror.workspace = true
+hex = { workspace = true, optional = true }
+
+amaru-kernel = { workspace = true, optional = true }
+cardano-sdk = { workspace = true, optional = true }
+minicbor = { workspace = true, features = ["alloc", "derive"], optional = true }
+minicbor_old = { workspace = true, optional = true }
+subbit-l1-dto = { workspace = true, optional = true }

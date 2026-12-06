@@ -1,0 +1,216 @@
+# Generated from nix/canary-stack.nix by the nix-sync hook: do not edit.
+---
+processes:
+  canary:
+    availability:
+      restart: 'no'
+    command: stack/bin/pin.sh canary canary --config "stack/$STACK_NETWORK/canary.toml" --config "$STACK_SCENARIO_DIR/canary.toml" run
+    depends_on:
+      subbit-claim:
+        condition: process_healthy
+      subbit-gate:
+        condition: process_healthy
+      subbit-index:
+        condition: process_healthy
+    environment:
+    - LOG_FORMAT=json
+    - SUBBIT_CANARY_GATE_URL=http://127.0.0.1:7822
+    - SUBBIT_CANARY_INDEX_URL=http://127.0.0.1:7823
+    - SUBBIT_CANARY_TELEMETRY__LISTEN=127.0.0.1:9825
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/canary.log
+    shutdown:
+      signal: 2
+      timeout_seconds: 120
+  canary-init:
+    availability:
+      restart: 'no'
+    command: stack/bin/canary-init.sh
+    environment:
+    - LOG_FORMAT=json
+    - SUBBIT_CANARY_GATE_URL=http://127.0.0.1:7822
+    - SUBBIT_CANARY_INDEX_URL=http://127.0.0.1:7823
+    - SUBBIT_CLAIM_SERVER_ENDPOINT=http://127.0.0.1:7822/v1/a/channels
+    - SUBBIT_CLAIM_TELEMETRY__LISTEN=127.0.0.1:9824
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/canary-init.log
+  canary-stats:
+    command: stack/bin/pin.sh observe darkhttpd stack/canary-stats --addr 127.0.0.1 --port 7826
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/canary-stats.log
+  canary-tidy:
+    availability:
+      restart: 'no'
+    command: stack/bin/pin.sh canary canary --config "stack/$STACK_NETWORK/canary.toml" --config "$STACK_SCENARIO_DIR/canary.toml" tidy
+    depends_on:
+      subbit-claim:
+        condition: process_healthy
+      subbit-gate:
+        condition: process_healthy
+      subbit-index:
+        condition: process_healthy
+    disabled: true
+    environment:
+    - LOG_FORMAT=json
+    - SUBBIT_CANARY_GATE_URL=http://127.0.0.1:7822
+    - SUBBIT_CANARY_INDEX_URL=http://127.0.0.1:7823
+    - SUBBIT_CANARY_TELEMETRY__LISTEN=127.0.0.1:9825
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/canary-tidy.log
+    shutdown:
+      signal: 2
+      timeout_seconds: 120
+  config-check:
+    availability:
+      restart: 'no'
+    command: subbit-gate-setup check "stack/$STACK_NETWORK" --overlay "$STACK_SCENARIO_DIR"
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/config-check.log
+  subbit-claim:
+    command: stack/bin/pin.sh providers subbit-claim --config "stack/$STACK_NETWORK/claim.toml" --config "$STACK_SCENARIO_DIR/claim.toml" run
+    depends_on:
+      canary-init:
+        condition: process_completed_successfully
+      config-check:
+        condition: process_completed_successfully
+      subbit-gate:
+        condition: process_healthy
+    environment:
+    - LOG_FORMAT=json
+    - SUBBIT_CLAIM_SERVER_ENDPOINT=http://127.0.0.1:7822/v1/a/channels
+    - SUBBIT_CLAIM_TELEMETRY__LISTEN=127.0.0.1:9824
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/subbit-claim.log
+    readiness_probe:
+      failure_threshold: 90
+      http_get:
+        host: 127.0.0.1
+        path: /health/ready
+        port: 9824
+      period_seconds: 2
+      timeout_seconds: 5
+  subbit-gate:
+    command: stack/bin/pin.sh providers subbit-gate --config "stack/$STACK_NETWORK/gate.toml" --config "$STACK_SCENARIO_DIR/gate.toml" serve
+    depends_on:
+      config-check:
+        condition: process_completed_successfully
+      subbit-index:
+        condition: process_healthy
+    environment:
+    - LOG_FORMAT=json
+    - SUBBIT_GATE_DB__DB_PATH=stack/.state/runs/current/gate.redb
+    - SUBBIT_GATE_INDEX__URL=http://127.0.0.1:7823
+    - SUBBIT_GATE_LISTEN=127.0.0.1:7822
+    - SUBBIT_GATE_METRICS__LISTEN=127.0.0.1:9822
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/subbit-gate.log
+    readiness_probe:
+      failure_threshold: 90
+      http_get:
+        host: 127.0.0.1
+        path: /health/ready
+        port: 7822
+      period_seconds: 2
+      timeout_seconds: 5
+  subbit-index:
+    command: stack/bin/pin.sh providers subbit-index --config "stack/$STACK_NETWORK/index.toml" --config "$STACK_SCENARIO_DIR/index.toml" run
+    depends_on:
+      config-check:
+        condition: process_completed_successfully
+    environment:
+    - LOG_FORMAT=json
+    - SUBBIT_INDEX_LISTEN=127.0.0.1:7823
+    - SUBBIT_INDEX_TELEMETRY__LISTEN=127.0.0.1:9823
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/subbit-index.log
+    readiness_probe:
+      failure_threshold: 90
+      http_get:
+        host: 127.0.0.1
+        path: /health/ready
+        port: 9823
+      period_seconds: 2
+      timeout_seconds: 5
+  victoriametrics:
+    command: stack/bin/pin.sh observe victoria-metrics -httpListenAddr=127.0.0.1:8428 -storageDataPath=stack/.state/vm -retentionPeriod=7d -promscrape.config=stack/victoriametrics.yml -promscrape.suppressScrapeErrors -search.latencyOffset=5s
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/victoriametrics.log
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        path: /health
+        port: 8428
+  vm-snapshot:
+    availability:
+      restart: 'no'
+    command: stack/bin/vm-snapshot.sh
+    depends_on:
+      canary:
+        condition: process_completed
+      victoriametrics:
+        condition: process_healthy
+    environment:
+    - STACK_VM=http://127.0.0.1:8428
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/vm-snapshot.log
+version: '0.5'

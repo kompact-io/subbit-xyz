@@ -12,63 +12,74 @@ subscriptions_.
 For more about Subbit.xyz, check out the [site](https://subbit.xyz) for an
 overview.
 
-Status: alpha.
-
-## Roadmap/TODOs
-
-We are very excited to have been successful with our F13 proposal.
-
-The proposal tracker is
-[here](https://milestones.projectcatalyst.io/projects/1300174). The first three
-milestones concern Subbit.xyz. The subsequent two concern a real world
-application with our partners at [Orcfax](https://orcfax.io). The final
-milestone will be polishing, and outreach.
-
-The output of the first three milestones will be mainly found here:
-
-- [x] M1: Spec & validator
-- [x] M2: Tx builders
-- [x] M3: Integration toolkit/ SDK and e2e example
-- [x] M4: ?
-- [x] M5: ?
-- [ ] M6: ?
+Status: alpha, under active development.
 
 ## Repo
 
-This repo uses flakes. If you don't use flakes, you'll probably want aiken on
-path along with other dependencies.
+This repo uses flakes. If you don't use flakes, you'll want Rust and Aiken on
+path along with other dependencies -- see `flake.nix` for the full list.
 
 ```
-$tree -L 1
+$ tree -L 1
 .
-├── aik  # Aiken, on-chain code
-├── docs # Docs
+├── aiken     # Aiken on-chain validators
+├── docs      # ADRs, designs, glossary, backlog
+├── examples  # Example integrations (echo demo, vanilla + x402)
+├── packages  # Rust workspace: gate, console, canary, etc.
 ├── flake.lock
-├── flake.nix
-└── js   # Javascript based tx builders
+└── flake.nix
 ```
+
+## Orientation
+
+- **`packages/`** -- a mostly Rust workspace.
+  - Provider side: `gate` (L2 request authentication/accounting, run as an axum
+    service), `gate-client`, `claim` (settles channels on L1, spawned
+    independently of `gate`), and the chain indexer `subbit-index` (plus
+    `mock-index`, and `subbit_index::fake` for tests).
+  - (Mostly) Consumer side: `console` (wallet + tx-building engine and CLI -- the
+    shared library the CLI, wasm web UI, and `canary` all build on) and
+    `stamp` (the client-side library that authenticates requests against a
+    `gate`).
+  - Shared: `core`, `cost`, `config`, `tx`, `wallet`, `floe`, `telemetry`,
+    `l1-dto`, `l2-dto`, `gate-dto`, `index-dto-http`, `index-client`, `build-info`.
+  - Testing: `canary` (load-test/e2e harness against real Cardano preprod --
+    see `docs/design/canary.md`, `results.md`), `conformance` (Aiken/Rust cross-checks).
+- **`docs/`** -- `adrs/` (design decisions and their rationale), `design/`
+  (specs and component designs), `glossary.md` (shared terminology),
+  `backlog.md` (open work).
+- **`examples/echo`** -- a minimal echo service, with and without Subbit
+  wrapping it, in both the vanilla and x402 dialects.
+
+## Running `canary`
+
+`canary` runs against the provider stack `canary-stack`; see `stack/README.md`.
+
+## Deployment
+
+`subbit-gate-setup` writes and checks a provider's configs. The flake provides NixOS
+modules for the provider and the Echo demo, and `just push/up/down` runs their units on a
+test host. See [`deploy/README.md`](deploy/README.md).
 
 ## Using Subbit.xyz
 
-If you think Subbit.xyz is a good fit for you needs, please get in touch via a
-github issue, or otherwise.
+If you think Subbit.xyz is a good fit for your needs, please get in touch via
+a github issue, or otherwise.
 
 While we're still cooking is a great time to share potential applications.
 
 Once we're ready, there will be docs and examples for self on-boarding.
 
-For the brave: head to `./js/packages/jobs/`
+## Catalyst & partners
 
-## Partners & Sponsors
+Subbit.xyz was built with the support of a
+[Project Catalyst](https://projectcatalyst.io) F13 proposal -- now concluded.
+We're very grateful for that support, and for our partners and the wider
+community who backed it along the way.
 
 ![kompact-io-logo](./.assets/kompact-io-logo.svg)
-
-[Kompact.io](https://kompact.io)
-
 ![orcfax-logo](./.assets/orcfax-logo.svg)
-
-[Orcfax](https://orcfax.io)
-
 ![catalyst-logo](./.assets/catalyst-logo.webp)
 
+[Kompact.io](https://kompact.io) · [Orcfax](https://orcfax.io) ·
 [Project Catalyst](https://projectcatalyst.io)

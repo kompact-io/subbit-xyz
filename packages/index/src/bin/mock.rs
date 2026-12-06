@@ -1,61 +1,55 @@
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
-use url::Url;
+use subbit_index::metrics::Metrics;
+use subbit_index::server::{Fixed, router};
+use subbit_index_dto_http::{Point, SearchChannelsResponse};
 
-use subbit_index::client::Client;
-use subbit_index::wire::{Row, parse_row, parse_rows};
-
-/// Mock client for pushing (keytag -> backing) rows to the server.
+/// Mock index server: answers every `POST /query/search-channels` with
+/// one fixed page (an empty, ready index by default).
 #[derive(Parser)]
 struct Args {
-    /// File of rows, one per line (no header unless --header is set)
+    /// Address to serve on.
+    #[arg(long, default_value = "127.0.0.1:7823")]
+    listen: SocketAddr,
+    /// JSON file holding the `SearchChannelsResponse` to serve.
     #[arg(long)]
-    file: Option<PathBuf>,
-    #[arg(long, requires = "file")]
-    header: bool,
-    /// Inline row, same format as a file line. Repeatable.
-    #[arg(long = "row")]
-    rows: Vec<String>,
-    /// Base server URL, e.g. http://127.0.0.1:7822/v1/b
-    #[arg(long, default_value = "http://127.0.0.1:7822/v1/a/backings", value_parser = Url::parse)]
-    endpoint: Url,
+    response: Option<PathBuf>,
 }
 
-fn load_file(path: &Path, header: bool) -> anyhow::Result<Vec<Row>> {
-    Ok(parse_rows(&std::fs::read(path)?, header)?)
+fn empty_response() -> SearchChannelsResponse {
+    let tip = Point {
+        slot: 1,
+        hash: [0u8; 32].into(),
+        height: 1,
+    };
+    SearchChannelsResponse {
+        intersect: None,
+        items: vec![],
+        point: tip,
+        more: false,
+        ledger_tip: tip,
+        retained_depth: 2160,
+    }
 }
 
 impl Args {
-    fn collect(&self) -> anyhow::Result<Vec<Row>> {
-        let mut rows = Vec::new();
-        if let Some(path) = &self.file {
-            rows.extend(load_file(path, self.header)?);
-        }
-        for r in &self.rows {
-            rows.push(parse_row(r)?);
-        }
-        Ok(rows)
-    }
-
     async fn run(self) -> anyhow::Result<()> {
-        if self.file.is_none() && self.rows.is_empty() {
-            anyhow::bail!("pass --file <path> and/or --row \"hex,amount,subbed\"");
-        }
-        let rows = self.collect()?;
-        let result = Client::new(self.endpoint.clone()).send(rows).await?;
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        let response = match &self.response {
+            Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+            None => empty_response(),
+        };
+        let app = router(Arc::new(Fixed(response)), Arc::new(Metrics::default()));
+        println!("mock-index serving on {}", self.listen);
+        subbit_telemetry::serve(self.listen, app).await?;
         Ok(())
     }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
+    subbit_telemetry::init_tracing("info");
     Args::parse().run().await
 }

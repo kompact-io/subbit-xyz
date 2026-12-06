@@ -1,0 +1,147 @@
+[package]
+name = "subbit-console"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "subbit_console"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "subbit-console"
+path = "src/bin/cli.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# Native test-driving bin -- "native build for testing / test-driving",
+# not the shipped frontend. Mirrors `subbit-stamp`'s own `cli` feature.
+cli = ["dep:clap"]
+# Talk to Floe over gRPC (as the canary does) instead of HTTP/JSON, for a Floe
+# whose HTTP side does not route `/submit`. Native CLI only.
+grpc = ["floe-client/grpc"]
+
+[dependencies]
+cardano-sdk = { workspace = true, features = ["serde"] }
+subbit-core = { workspace = true, features = ["serde"] }
+subbit-l1-dto = { workspace = true, features = ["serde"] }
+subbit-l2-dto = { workspace = true, features = ["serde"] }
+# `StampSetup` only (the channel page's "Copy stamp setup").
+subbit-stamp = { workspace = true }
+# Lineage comes from `subbit-index` over HTTP (`Ctx::refresh_lineage`): the
+# client picks reqwest on native and gloo-net on wasm32 by target.
+subbit-index-client = { workspace = true, features = ["http-json"] }
+# Floe-mode lineage (`Ctx::refresh_*` with no index URL): the index's own
+# `state` + `ingest::tick`, run in-process; no `server` feature (wasm-safe).
+subbit-index = { workspace = true }
+subbit-index-dto-http = { workspace = true, features = ["std", "json"] }
+subbit-tx = { workspace = true, default-features = false, features = ["serde"] }
+subbit-floe = { workspace = true, features = ["submit", "subbit"] }
+# `subbit-tx` never touches a real clock (`Bounds` is a caller-supplied
+# window, nothing more) -- the one spot in this crate that actually needs
+# "now" (`tx::submit`'s own pick loop, also driven from `ui::wasm`) reads it
+# via this directly, same wasm32-safe drop-in for `std::time` as everywhere
+# else in this workspace that needs a clock on wasm.
+web-time.workspace = true
+floe-dto-http = { workspace = true, features = ["json", "cbor"] }
+# `src/floe.rs`'s own Floe-wire-DTO -> `cardano_sdk::PlutusData` datum
+# conversion -- the same decode `subbit_tx::tx::Tx::outputs` uses in
+# production for a continuing output's own datum.
+minicbor_old.workspace = true
+# `Syncer::run` fetches the live set alongside the lineage (`future::join`).
+futures-util.workspace = true
+# The persisted sync state's envelope (`refresh::Envelope`).
+minicbor = { workspace = true, features = ["alloc", "derive"] }
+# Bare here (just the `Backend` trait + DTOs); the `[target.'cfg(
+# target_arch = "wasm32")'.dependencies]` entry below adds `http-json`
+# on top for wasm32 specifically, giving `floe_client::http::json::
+# Client` a real transport there (`gloo-net`) -- Cargo unions features
+# across a plain and a target-specific declaration of the same crate.
+floe-client = { workspace = true, default-features = false }
+# Wallet tab: `subbit_wallet::Store` lives
+# inside `Ctx` itself (`src/ctx.rs` -- no separate `Store` type any
+# more); the `Embedded` backend itself is constructed in `ui::wasm`
+# where a live `Backend` already exists, never inside `Ctx` (which
+# stays I/O-free, same rule as everywhere else in this crate).
+subbit-wallet = { workspace = true, default-features = false, features = [
+  "serde",
+] }
+ed25519-dalek = { workspace = true, default-features = false }
+hex.workspace = true
+tracing.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+clap = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Entropy for the engine's constructors is the *host's* job (`ui::cli`
+# draws it here; the browser uses `crypto.getRandomValues`).
+rand.workspace = true
+# Provider-terms GET (`ui::cli`); the wasm side uses `gloo-net`.
+reqwest.workspace = true
+# `tx::submit`'s retry/backoff sleep (`src/sleep.rs`) -- every native
+# caller (`subbit-canary`, a future async `ui::cli`) already runs
+# under a tokio runtime, so this just borrows it rather than this
+# crate owning its own.
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }
+# `http-json` gives `ui::cli` the same Floe transport (and so the same
+# configured URL) the browser uses. Unions onto the bare `floe-client` dependency
+# above (same pattern as the wasm32 block below adding `http-json`).
+floe-client = { workspace = true, default-features = false, features = [
+  "http-json",
+] }
+
+# `packages/app`'s wasm-bindgen bundle (`src/ui/wasm.rs`) --
+# gated by target, not a Cargo feature: `ui::wasm`'s module declaration
+# is `#[cfg(target_arch = "wasm32")]` in `src/ui.rs`, so these are only
+# ever pulled in for that target in the first place, with nothing to
+# opt into/out of separately.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+# Needed by `#[wasm_bindgen]`'s own macro expansion over `async fn`
+# (`fetchLiveTxos`/`fetchHistory`), not called directly ourselves.
+wasm-bindgen-futures = { workspace = true }
+# `providers_fetch`'s own `fetched_at` timestamp (`js_sys::Date::now()`)
+# -- *where* to get wall-clock time is a wasm-boundary concern, same
+# class as `web-sys`'s `localStorage` access right below, never `Ctx`'s.
+js-sys = { workspace = true }
+# `ui::wasm`'s own `localStorage` access (`load`/`save`).
+web-sys = { workspace = true, features = ["Window", "Storage"] }
+floe-client = { workspace = true, default-features = false, features = [
+  "http-json",
+] }
+# `ui::wasm::providers_fetch`'s plain GET against a provider's own
+# `.well-known/subbit` -- not a Floe server, so `floe_client::Backend`
+# doesn't apply here. Same crate/version `floe-client` itself already
+# uses for its own wasm32 transport (see that crate's `Cargo.toml`), not
+# a second, independent choice of wasm HTTP client for this workspace.
+gloo-net = { workspace = true, features = ["http"] }
+
+[dev-dependencies]
+subbit-wallet = { workspace = true, default-features = false, features = [
+  "serde",
+  "testing",
+] }
+# `test-util` gives `tx::submit`'s own tests `#[tokio::test(start_paused =
+# true)]` + `tokio::time::advance` -- `wait_for_landing_tenaciously`'s real
+# backoff sleeps would otherwise make that test suite take real wall-clock
+# seconds for no reason.
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+# `admin`'s own tests: encode a `Channel`'s datum and round-trip it into
+# a `cardano_sdk::PlutusData` to fabricate a real existing-channel
+# `Output` -- the exact same encode/decode pair `subbit_tx::tx::Tx::
+# outputs` uses in production for a continuing output, never used
+# outside tests here. `minicbor_old` itself is a real (non-dev)
+# dependency already, for `src/floe.rs`'s own use.
+# (`minicbor` itself is a regular dependency now: see above.)
+# Signs a real IOU for `admin`'s tests, so `try_verify` (real Ed25519)
+# actually passes -- same crate `subbit-core`'s own crypto tests sign
+# with directly.
+cryptoxide.workspace = true

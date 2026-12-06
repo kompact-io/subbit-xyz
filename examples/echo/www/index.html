@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#ffffff" />
+    <title>Echo / Subbit playground</title>
+    <style>
+      /* Trimmed copy of packages/app/src/style.css: keep in step. */
+      :root {
+        --bg: #fff;
+        --fg: #111;
+        --dim: #6b7280;
+        --line: #d1d5db;
+        --accent: #111;
+        --ok: #15803d;
+        --warn: #b45309;
+        --bad: #b91c1c;
+        --mono:
+          "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111;
+          --fg: #eee;
+          --dim: #9ca3af;
+          --line: #333;
+          --accent: #eee;
+          --ok: #4ade80;
+          --warn: #fbbf24;
+          --bad: #f87171;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.5 var(--mono);
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 0;
+      }
+      h2 {
+        font-size: 1rem;
+        font-weight: 600;
+        margin: 0 0 0.5rem;
+      }
+      .dim,
+      small {
+        color: var(--dim);
+      }
+      .err {
+        color: var(--bad);
+      }
+      .mono {
+        font-family: var(--mono);
+        white-space: nowrap;
+      }
+      .wrap {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .page {
+        max-width: 1024px;
+        margin: 0 auto;
+        padding: 0 0.75rem calc(1rem + env(safe-area-inset-bottom));
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 1rem;
+        padding: 0.75rem 0;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        text-decoration: none;
+        font-weight: 600;
+        margin-right: auto;
+      }
+      section {
+        padding: 0.75rem 0;
+        border-bottom: 1px solid var(--line);
+      }
+      section:last-child {
+        border-bottom: 0;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        align-items: center;
+        margin: 0.4rem 0;
+      }
+      input,
+      select,
+      textarea,
+      button {
+        font: inherit;
+        color: inherit;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 0;
+        padding: 0.4rem 0.6rem;
+        min-height: 2.25rem;
+      }
+      input,
+      select {
+        min-width: 0;
+        flex: 1 1 100%;
+        font-size: 16px;
+      } /* 16px stops iOS zooming on focus */
+      textarea {
+        width: 100%;
+      }
+      label {
+        display: block;
+        margin: 0.4rem 0;
+      }
+      label > input,
+      label > select {
+        display: block;
+        margin-top: 0.2rem;
+        width: 100%;
+      }
+      button {
+        cursor: pointer;
+        flex: none;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--fg);
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      button.primary {
+        background: var(--fg);
+        color: var(--bg);
+        border-color: var(--fg);
+      }
+      dl.kv {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 0.25rem 0.75rem;
+        margin: 0.4rem 0;
+      }
+      dl.kv dt {
+        color: var(--dim);
+      }
+      dl.kv dd {
+        margin: 0;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      pre {
+        border: 1px solid var(--line);
+        padding: 0.5rem;
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-all;
+        margin: 0.4rem 0;
+      }
+      details {
+        margin: 0.5rem 0;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--dim);
+        padding: 0.25rem 0;
+      }
+      #log div {
+        padding: 0.2rem 0;
+        border-bottom: 1px solid var(--line);
+        font-size: 0.85rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      @media (min-width: 720px) {
+        input,
+        select {
+          flex: 1 1 10rem;
+          font-size: inherit;
+        }
+        input,
+        select,
+        textarea,
+        button {
+          min-height: 0;
+          padding: 0.3rem 0.6rem;
+        }
+      }
+      .ic {
+        display: inline-block;
+        width: 1em;
+        height: 1em;
+        vertical-align: -0.125em;
+        flex: none;
+      }
+      button.info-btn {
+        border: 0;
+        background: none;
+        padding: 0 0.15rem;
+        min-height: 0;
+        color: var(--dim);
+        line-height: 1;
+        vertical-align: baseline;
+      }
+      button.info-btn .ic {
+        margin: 0;
+        width: 0.95em;
+        height: 0.95em;
+      }
+      button.info-btn:hover {
+        color: var(--fg);
+      }
+      :focus-visible {
+        outline: 2px solid var(--fg);
+        outline-offset: 2px;
+      }
+      input:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible {
+        outline-offset: 0;
+      }
+      .help.titled {
+        display: block;
+        margin: 0.4rem 0;
+      }
+      .help-head {
+        display: flex;
+        align-items: flex-end;
+        gap: 0.35rem;
+      }
+      .help.titled .help-head > label {
+        flex: 1 1 auto;
+        margin: 0;
+      }
+      .help.titled .help-head > .info-btn {
+        margin-bottom: 0.45rem;
+      }
+      .help.titled > p {
+        margin: 0.15rem 0 0;
+      }
+      select {
+        appearance: none;
+        -webkit-appearance: none;
+        padding-right: 1.8rem;
+        background-image:
+          linear-gradient(45deg, transparent 50%, var(--fg) 50%),
+          linear-gradient(135deg, var(--fg) 50%, transparent 50%);
+        background-position:
+          calc(100% - 0.9rem) 55%,
+          calc(100% - 0.6rem) 55%;
+        background-size: 0.3rem 0.3rem;
+        background-repeat: no-repeat;
+      }
+      .toasts {
+        margin: 0;
+        padding: 0;
+        position: fixed;
+        z-index: 30;
+        display: flex;
+        flex-direction: column;
+        gap: 0.4rem;
+        pointer-events: none;
+        left: 0.75rem;
+        right: 0.75rem;
+        bottom: calc(4.5rem + env(safe-area-inset-bottom));
+        align-items: stretch;
+      }
+      @media (min-width: 720px) {
+        .toasts {
+          left: auto;
+          right: 1rem;
+          bottom: 1rem;
+          width: min(24rem, calc(100vw - 2rem));
+        }
+      }
+      .toast {
+        pointer-events: auto;
+        display: flex;
+        align-items: flex-start;
+        gap: 0.6rem;
+        padding: 0.5rem 0.6rem 0.5rem 0.75rem;
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--fg);
+        border-left-width: 4px;
+        box-shadow: 0 2px 10px rgb(0 0 0 / 0.18);
+        font-size: 0.9rem;
+      }
+      .toast.success {
+        border-left-color: var(--ok);
+      }
+      .toast.error {
+        border-color: var(--bad);
+        border-left-color: var(--bad);
+      }
+      .toast .msg {
+        flex: 1;
+        overflow-wrap: anywhere;
+      }
+      .toast button.close {
+        border: 0;
+        background: none;
+        padding: 0 0.3rem;
+        min-height: 0;
+        font-size: 1.2rem;
+        line-height: 1;
+        color: var(--dim);
+      }
+      .toast button.close:hover {
+        color: var(--fg);
+      }
+      .copy {
+        cursor: copy;
+        border-radius: 3px;
+      }
+      button.copy {
+        border: 0;
+        background: none;
+        padding: 0;
+        min-height: 0;
+        font: inherit;
+        color: inherit;
+        text-align: left;
+      }
+      .copy:hover {
+        background: color-mix(in srgb, var(--fg) 8%, transparent);
+      }
+      .copy.copied {
+        animation: copy-pop 0.6s ease-out;
+      }
+      @keyframes copy-pop {
+        0% {
+          transform: scale(1);
+          background: color-mix(in srgb, var(--ok) 45%, transparent);
+        }
+        25% {
+          transform: scale(1.06);
+        }
+        100% {
+          transform: scale(1);
+          background: transparent;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .copy.copied {
+          animation: copy-flash 0.6s;
+        }
+        @keyframes copy-flash {
+          from {
+            background: color-mix(in srgb, var(--ok) 45%, transparent);
+          }
+          to {
+            background: transparent;
+          }
+        }
+      }
+
+      /* Echo's own: no bottom tab bar to clear, and `hidden` beats display rules. */
+      @media (max-width: 719px) {
+        .toasts {
+          bottom: calc(0.75rem + env(safe-area-inset-bottom));
+        }
+      }
+      [hidden] {
+        display: none !important;
+      }
+      label > textarea {
+        display: block;
+        margin-top: 0.2rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <hr />
+      <header>
+        <span class="brand">Echo playground</span>
+        <span class="dim">Subbit · test network</span>
+      </header>
+      <hr />
+      <main>
+        <section>
+          <h2>Pay a little, echo a lot</h2>
+          <p class="dim">
+            Metered requests from your browser: open a channel in a Subbit
+            console, paste its stamp setup here, fetch the provider's terms, and
+            send.
+          </p>
+          <p>
+            <a id="open-console" href="#"
+              >Open a real channel in a Subbit console</a
+            >
+          </p>
+        </section>
+
+        <section>
+          <h2>Provider</h2>
+          <div class="help titled">
+            <div class="help-head">
+              <label
+                >Base URL
+                <input id="base-url" placeholder="this site" />
+              </label>
+              <button type="button" class="info-btn"></button>
+            </div>
+            <p class="dim">
+              Leave empty to use this site, which relays to the Subbit proxy.
+            </p>
+          </div>
+          <label
+            >Terms route
+            <select id="terms-path">
+              <option value="/.well-known/subbit">/.well-known/subbit</option>
+              <option value="/v1/terms">/v1/terms</option>
+            </select>
+          </label>
+          <div class="row"><button id="fetch-terms">Fetch terms</button></div>
+          <p id="terms-err" class="err" role="alert" hidden></p>
+          <details id="terms" hidden>
+            <summary>Terms</summary>
+            <pre id="terms-out" class="copy"></pre>
+          </details>
+        </section>
+
+        <section>
+          <h2>Stamp</h2>
+          <div class="help titled">
+            <div class="help-head">
+              <label
+                >Stamp setup
+                <input
+                  id="setup"
+                  placeholder="subbit-stamp:1:…"
+                  autocomplete="off"
+                  autocorrect="off"
+                  spellcheck="false"
+                />
+              </label>
+              <button type="button" class="info-btn"></button>
+            </div>
+            <p class="dim">
+              From the console: open the channel's page and use "Copy stamp
+              setup". It holds the channel's IOU signing key, stays in this
+              page's memory and is never saved.
+            </p>
+          </div>
+          <label
+            >Pop TTL (seconds)
+            <input id="ttl" value="3600" inputmode="numeric" />
+          </label>
+          <div class="row"><button id="create-stamp">Create stamp</button></div>
+          <p id="stamp-err" class="err" role="alert" hidden></p>
+          <dl id="stamp-out" class="kv" hidden>
+            <dt>Committed</dt>
+            <dd id="committed"></dd>
+          </dl>
+        </section>
+
+        <section>
+          <h2>Catalog</h2>
+          <p class="dim">The stamp's cached copy, from the terms.</p>
+          <div class="row">
+            <button id="show-catalog">Show cached catalog</button>
+          </div>
+          <p id="catalog-err" class="err" role="alert" hidden></p>
+          <pre id="catalog-out" class="copy" hidden></pre>
+        </section>
+
+        <section>
+          <h2>Send a request</h2>
+          <label
+            >Route
+            <!-- The page's only naming of cost models. -->
+            <select id="path">
+              <option value="/echo/flat">/echo/flat (Flat)</option>
+              <option value="/echo/bytes">/echo/bytes (Bytes)</option>
+              <option value="/echo/custom">/echo/custom (Custom)</option>
+            </select>
+          </label>
+          <div class="help titled">
+            <div class="help-head">
+              <label
+                >Cost
+                <input
+                  id="cost"
+                  placeholder="quote from the catalog"
+                  inputmode="numeric"
+                />
+              </label>
+              <button type="button" class="info-btn"></button>
+            </div>
+            <p class="dim">
+              Leave empty to pay the cached catalog's quote for the route; a
+              number overrides it.
+            </p>
+          </div>
+          <label
+            >Body
+            <textarea id="body" rows="2" spellcheck="false">"hello"</textarea>
+          </label>
+          <div class="row">
+            <button id="send-request" class="primary" disabled>
+              Send request
+            </button>
+          </div>
+          <p id="request-err" class="err" role="alert" hidden></p>
+          <div id="request-out" hidden>
+            <dl class="kv">
+              <dt>Status</dt>
+              <dd id="status"></dd>
+              <dt>Cost</dt>
+              <dd id="cost-sent"></dd>
+              <dt>Reply</dt>
+              <dd><button id="envelope" class="mono copy wrap"></button></dd>
+            </dl>
+            <pre id="reply-body" class="copy"></pre>
+          </div>
+        </section>
+
+        <section id="log">
+          <h2>Log</h2>
+        </section>
+      </main>
+    </div>
+    <div
+      id="toasts"
+      class="toasts"
+      role="region"
+      aria-label="Notifications"
+      aria-live="polite"
+    ></div>
+
+    <script type="module">
+      import init, { JsStamp } from "./pkg/subbit_stamp.js";
+
+      await init();
+
+      const $ = (id) => document.getElementById(id);
+      let stamp = null;
+      let cachedCatalog = null;
+
+      const STORAGE_KEYS = ["base-url"];
+      for (const id of STORAGE_KEYS) {
+        const saved = localStorage.getItem(`echo-demo.${id}`);
+        if (saved !== null) $(id).value = saved;
+      }
+      $("base-url").addEventListener("input", () => consoleLink());
+
+      // Toasts, copy and help as the console app has them (packages/app/src/toast.js, copy.js, Help.vue).
+      const TTL = { info: 3500, success: 2200, error: 9000 };
+      function toast(text, kind = "info") {
+        const t = document.createElement("div");
+        t.className = `toast ${kind}`;
+        t.setAttribute("role", kind === "error" ? "alert" : "status");
+        const msg = document.createElement("span");
+        msg.className = "msg";
+        msg.textContent = text;
+        const close = document.createElement("button");
+        close.className = "close";
+        close.type = "button";
+        close.ariaLabel = close.title = "Dismiss";
+        close.textContent = "×";
+        close.onclick = () => t.remove();
+        t.append(msg, close);
+        $("toasts").append(t);
+        setTimeout(() => t.remove(), TTL[kind]);
+      }
+
+      function log(msg, bad = false) {
+        const div = document.createElement("div");
+        if (bad) div.className = "err";
+        div.textContent = `${new Date().toLocaleTimeString()} ${msg}`;
+        $("log").querySelector("h2").after(div);
+      }
+
+      /// A message in passing: logged and toasted.
+      function note(msg, bad = false) {
+        log(msg, bad);
+        toast(msg, bad ? "error" : "info");
+      }
+
+      /// Runs one form's action: its error shows under its button, and in the log.
+      async function run(errId, fn) {
+        $(errId).hidden = true;
+        try {
+          await fn();
+        } catch (e) {
+          const msg = e?.message ?? String(e);
+          $(errId).textContent = msg;
+          $(errId).hidden = false;
+          note(msg, true);
+        }
+      }
+
+      function pop(el) {
+        el.classList.remove("copied");
+        void el.offsetWidth;
+        el.classList.add("copied");
+      }
+      for (const el of document.querySelectorAll(".copy")) {
+        el.title = "Click to copy";
+        el.addEventListener("click", async () => {
+          pop(el);
+          try {
+            await navigator.clipboard.writeText(el.textContent);
+            toast("Copied", "success");
+          } catch {
+            toast("Could not copy", "error");
+          }
+        });
+      }
+
+      const HELP_ICON =
+        '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+      for (const help of document.querySelectorAll(".help")) {
+        const btn = help.querySelector(".info-btn");
+        const text = help.querySelector(":scope > p");
+        btn.innerHTML = HELP_ICON;
+        const show = (open) => {
+          text.hidden = !open;
+          btn.ariaExpanded = open;
+          btn.ariaLabel = open ? "Hide help" : "Show help";
+          btn.title = open ? "Hide help" : "Help";
+        };
+        btn.onclick = () => show(text.hidden);
+        show(true);
+      }
+
+      const base = () =>
+        $("base-url").value.replace(/\/$/, "") || location.origin;
+      // The console's link page forwards to whichever console the visitor uses.
+      const OPEN_IN_CONSOLE = "https://app.subbit.xyz/open/";
+      const consoleLink = () =>
+        ($("open-console").href =
+          OPEN_IN_CONSOLE + "?provider=" + encodeURIComponent(base()));
+      consoleLink();
+      const pretty = (text) => {
+        try {
+          return JSON.stringify(JSON.parse(text), null, 2);
+        } catch {
+          return text;
+        }
+      };
+
+      /// A gate refusal's body is CBOR, not text.
+      const bodyText = (bytes) => {
+        try {
+          return (
+            new TextDecoder("utf-8", { fatal: true }).decode(bytes) || "(empty)"
+          );
+        } catch {
+          return `(${bytes.length} bytes, binary)`;
+        }
+      };
+
+      $("fetch-terms").addEventListener("click", () =>
+        run("terms-err", async () => {
+          const resp = await fetch(`${base()}${$("terms-path").value}`);
+          const text = await resp.text();
+          $("terms-out").textContent = pretty(text);
+          $("terms").hidden = false;
+          if (!resp.ok)
+            throw new Error(`fetch terms: server returned ${resp.status}`);
+          cachedCatalog = JSON.parse(text).catalog;
+          if (stamp) {
+            stamp.setCatalog(JSON.stringify(cachedCatalog));
+            note("fetch terms: ok, catalog cached into stamp");
+          } else {
+            note("fetch terms: ok, catalog held pending stamp creation");
+          }
+        }),
+      );
+
+      $("create-stamp").addEventListener("click", () =>
+        run("stamp-err", () => {
+          stamp = JsStamp.fromSetup($("setup").value, BigInt($("ttl").value));
+          if (cachedCatalog) stamp.setCatalog(JSON.stringify(cachedCatalog));
+          localStorage.setItem("echo-demo.base-url", $("base-url").value);
+          $("committed").textContent = stamp.balance();
+          $("stamp-out").hidden = false;
+          $("send-request").disabled = false;
+          note("stamp created");
+        }),
+      );
+
+      $("show-catalog").addEventListener("click", () =>
+        run("catalog-err", () => {
+          if (!stamp) throw new Error("show catalog: no stamp yet");
+          const catalog = stamp.catalog();
+          $("catalog-out").textContent = catalog
+            ? pretty(catalog)
+            : "(none cached)";
+          $("catalog-out").hidden = false;
+        }),
+      );
+
+      $("send-request").addEventListener("click", () =>
+        run("request-err", async () => {
+          const path = $("path").value;
+          const costInput = $("cost").value.trim();
+          const cost = costInput !== "" ? BigInt(costInput) : stamp.quote(path);
+          if (cost === undefined)
+            throw new Error(
+              `${path} has no quote in the cached catalog: fetch terms, or set a cost`,
+            );
+          const envelope = stamp.spend(cost);
+          const resp = await fetch(`${base()}${path}`, {
+            method: "POST",
+            headers: { subbit: envelope },
+            body: $("body").value,
+          });
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const replyEnvelope = resp.headers.get("subbit");
+          $("status").textContent = resp.status;
+          $("cost-sent").textContent = cost;
+          $("envelope").textContent = replyEnvelope ?? "(none)";
+          $("reply-body").textContent = bodyText(bytes);
+          $("request-out").hidden = false;
+          // A refusal carries the channel status: `failure` resyncs a stamp that is behind, then throws.
+          try {
+            if (replyEnvelope) stamp.response(replyEnvelope);
+            else stamp.failure(resp.status, bytes);
+          } finally {
+            $("committed").textContent = stamp.balance();
+          }
+          note(
+            `send request: status ${resp.status}, committed now ${stamp.balance()}`,
+          );
+        }),
+      );
+
+      log("ready");
+    </script>
+  </body>
+</html>

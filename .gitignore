@@ -1,3 +1,7 @@
+# defacto standard config
+_configs/
+subbit-*-config.toml
+
 _demo
 secrets/
 
@@ -16,6 +20,30 @@ result
 debug/
 target/
 
+# wasm-pack output
+examples/echo/www/pkg/
+packages/app/pkg/
+packages/app/dist/
+packages/app/node_modules/
+
 # Envs
 .env
 .env.*
+
+# Local run configs and output: contain real or key-like values, never commit
+canary-*.toml
+canary-*-metrics.jsonl
+echo-proxy-config.toml
+.echo-stack-run/
+.canary-stack/
+subbit-console.json
+
+# Canary stack state: VictoriaMetrics data and per-run dirs (logs, gate db, snapshots).
+# Its keys live in `stack/<network>/secrets/`, covered by `secrets/` above.
+stack/.state/
+# Older layouts
+_runs/
+
+# Downloaded third-party assets (uPlot for canary's dashboard)
+.cache/
+stack/canary-stats/vendor/

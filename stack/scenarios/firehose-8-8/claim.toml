@@ -1,0 +1,9 @@
+# subbit-claim, firehose-8-8 scenario: how often claim looks, and when it claims. Layered over the
+# network's base (`stack/<network>/claim.toml`).
+
+poll_interval_secs = 5
+wait_interval_secs = 10
+# Lovelace: a Sub batch must claim at least `min_total`, each channel in it `min_single`.
+min_total = 10_000_000
+min_single = 700_000
+panic_settle_ms = 3_600_000

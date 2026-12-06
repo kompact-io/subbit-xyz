@@ -1,0 +1,28 @@
+[package]
+name = "subbit-gate-dto"
+description.workspace = true
+documentation.workspace = true
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "subbit_gate_dto"
+path = "src/lib.rs"
+
+[features]
+default = ["serde"]
+# JSON as an alternative to CBOR. CBOR (minicbor) is always available.
+serde = ["dep:serde", "subbit-l2-dto/serde"]
+
+[dependencies]
+subbit-l2-dto = { workspace = true, features = ["vanilla"] }
+minicbor = { workspace = true, features = ["alloc", "derive"] }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+subbit-core.workspace = true
+serde_json.workspace = true

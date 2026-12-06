@@ -14,3 +14,14 @@ pub fn git_hash() -> String {
         })
         .unwrap_or_else(|| "unknown".into())
 }
+
+/// `<version> (<git hash>)`, e.g. `0.0.0 (abd5742-dirty)`: what every
+/// executable's `--version` and a server's `/health/version` print.
+/// Expands in the calling crate, so it needs that crate's `build.rs` to
+/// set `GIT_HASH` (from [`git_hash`]).
+#[macro_export]
+macro_rules! version_line {
+    () => {
+        concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")")
+    };
+}

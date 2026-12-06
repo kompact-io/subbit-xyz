@@ -6,15 +6,17 @@ description.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 rust-version.workspace = true
 
 [features]
 default = ["serde"]
-serde = ["dep:serde", "cardano-sdk/serde", "subbit-core/serde"]
-web = ["dep:web-time"]
-
+serde = [
+  "dep:serde",
+  "cardano-sdk/serde",
+  "subbit-core/serde",
+  "subbit-l1-dto/serde",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -22,8 +24,16 @@ cardano-sdk = { workspace = true }
 hex.workspace = true
 serde_json.workspace = true
 subbit-core.workspace = true
+subbit-l1-dto.workspace = true
+# `Rejection` (a submit answer, read once) and `Sighting` (what Floe shows): the inputs of
+# `lifecycle`. Types only: no transport is chosen here.
+subbit-floe = { workspace = true, features = ["submit"] }
+floe-client = { workspace = true, default-features = false }
 minicbor = { workspace = true, features = ["half"] }
 minicbor_old.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 serde = { workspace = true, optional = true }
-web-time = { workspace = true, optional = true }
+
+[dev-dependencies]
+floe-dto-http.workspace = true

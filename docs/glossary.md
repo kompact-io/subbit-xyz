@@ -40,11 +40,33 @@ that this step does not change the stage.
 The preferred term for an integer representing an amount of [funds](#funds). It
 is preferred over alternatives such as `value` and `quantity`.
 
+### asset
+
+In relation to a [subbit](#subbit), the single asset class it holds: lovelace or
+one native asset (`Asset { Lovelace, Native { hash, name } }`). Fixed in the
+[constants](#constants).
+
+### backing
+
+The channel utxo a [gate](#gate) relies on for a [keytag](#keytag): an open
+[line](#line) deep enough (at least the finality depth) with the greatest
+redeemable funds. A keytag with no backing is not served.
+
 ### bit
 
 In relation to service, a bit of service is quanta of service for which the
 consumer recompenses the provider with an [iou](#iou). How much each bit costs
-is described in the [tos](#tos).
+is described in the [terms](#terms).
+
+### catalog
+
+The part of the [terms](#terms) that prices each resource: a cost model per route
+(`Flat`, `Bytes`, `Custom`).
+
+### claim
+
+The provider service (`subbit-claim`) that [subs](#sub) and [settles](#settle)
+channels on the L1 from the latest ious the [gate](#gate) holds.
 
 ### close
 
@@ -54,14 +76,20 @@ end the [subbit](#subbit).
 
 ### close period
 
-The time period that must pass between [close](#close) and a [drain](#drain).
-The provider must check the L1 at time intervals smaller than the closer period
-not to miss the opportunity to do a final [sub](#sub).
+The time that must pass between a [close](#close) and an [elapse](#elapse). The
+provider must check the L1 at intervals shorter than the close period not to miss
+its chance to [settle](#settle).
 
 ### closed
 
 The second [stage](#stage). It occurs after a [close](#close) step. The
 participants are no longer transacting off-chain (at least for long).
+
+### constants
+
+The values fixed for the life of a [subbit](#subbit), held in its datum beside
+the [stage](#stage): [tag](#tag), [asset](#asset), [iou key](#iou-key),
+consumer and provider key hashes, and the [close period](#close-period).
 
 ### consumer
 
@@ -69,35 +97,70 @@ One of the [subbit](#subbit) [participant](#participant)s, the other being the
 [provider](#provider). The consumer is consuming the service, and paying for it
 via Subbit.xyz. The consumer sends [iou](#iou)s to the provider for each
 [bit](#bit) of service. The consumer does the [step](#step)s [open](#open),
-[add](#add), [close](#close), [end](#end) and [expire](#expire).
+[add](#add), [close](#close), [end](#end) and [elapse](#elapse).
 
-### currency
+### defer
 
-In relation to a [subbit](#subbit), the asset class which is being exchanged.
-The default currency is ada.
+The redeemer of every subbit input in a tx except the [main](#main) one. A
+deferring input only checks that the main input exists and is well formed.
 
-### eol
+### dialect
 
-"End of life" [step](#step)s of a [subbit](#subbit). These are: [close](#close),
-[settle](#settle), [expire](#expire), [end](#end).
+A wire format for the L2: `vanilla` (Subbit's own CBOR) or `x402`. Both drive the
+same logic.
+
+### elapse
+
+A terminal [step](#step) in which the [consumer](#consumer) recovers the
+remaining funds of a [closed](#closed) [subbit](#subbit) once the
+[close period](#close-period) has passed. This happens if the provider failed to
+[settle](#settle).
 
 ### end
 
 A terminal [step](#step) in which the [consumer](#consumer) recovers the
 remaining funds of a [settled](#settled) [subbit](#subbit).
 
-### expire
+### eol
 
-A terminal [step](#step) in which the [consumer](#consumer) recovers the
-remaining funds of a [closed](#closed) [subbit](#subbit) in which the
-[close period](#close-period) has expired. This may happen if the provider has
-failed to [settle](#settle).
+"End of life" [step](#step)s of a [subbit](#subbit): the terminal steps
+[end](#end) and [elapse](#elapse), which leave no continuing output.
 
 ### funds
 
 The preferred term for amount of assets in the subbit that are locked as
 collateral on the L1. Use the term 'funds' over alternatives such as 'value',
 'assets', 'tokens', _etc_.
+
+### gate
+
+The provider service (`subbit-gate`) that checks each request's iou or session
+against its [backing](#backing), charges it, and tells the gated app who paid.
+
+### index
+
+The service (`subbit-index`) that caches channel [lineage](#line) over Floe and
+serves it to the gate and the console.
+
+### iou
+
+The key data object exchanged on the L2 in relation to demonstrating funds owed.
+It is attached to each [bit](#bit) of service. It is used on the L1 to prove
+what funds are owed, and can be subbed. It is a signature by the
+[iou key](#iou-key) over `(tag, amount)`, the amount cumulative.
+
+(More accurately, it may not be explicitly be exchanged on the L2, but is
+certainly derivable from whatever is.)
+
+### iou key
+
+The ED25519 key used in the signing and verification of [ious](#iou). Unless the
+context suggests otherwise, it usually refers to the verification key part.
+
+### keytag
+
+The pair ([iou key](#iou-key), [tag](#tag)), concatenated: the identity an iou is
+valid for, and the key the gate tracks a channel by. Not guaranteed unique.
 
 ### L1
 
@@ -117,26 +180,23 @@ In relation to a [subbit](#subbit), it is the collection of [stage](#stage)s
 that are arrived at be a sequence of [step](#step)s.
 
 (This term is include mainly to document that the preferred form is as a single
-word.)
+word. Not to be confused with the submit `Lifecycle`, which follows a built tx
+from staged to final.)
 
-### iou
+### line
 
-The key data object exchanged on the L2 in relation to demonstrating funds owed.
-It is attached to each [bit](#bit) of service. It is used on the L1 to prove
-what funds are owed, and can be subbed.
+The sequence of utxos one channel passes through, one per step, as the
+[index](#index) reconstructs it. A channel's lineage is its lines.
 
-(More accurately, it may not be explicitly be exchanged on the L2, but is
-certainly derivable from whatever is.)
+### main
 
-### iou body
+The redeemer `Main(steps)` of the lexicographically first subbit input of a tx.
+It carries a step for every subbit input and does all the verification.
 
-The data object derived from an iou and a subbit tag that forms the body that is
-signed, and verified against.
+### mac
 
-### iou key
-
-The ED25519 key used in the signing and verification of [ious](#iou). Unless the
-context suggests otherwise, it usually refers to the verification key part.
+A session code the gate issues on a [pop](#pop); a request carrying it is
+authenticated without an ed25519 verify.
 
 ### open
 
@@ -154,10 +214,10 @@ stage, the [participants](#participant) are transacting off-chain.
 Anyone using Subbit.xyz. In relation to a [subbit](#subbit), there are two
 participants: a [consumer](#consumer) and a [provider](#provider).
 
-### partner
+### pop
 
-In relation to a [subbit](#subbit), a synonym for [participant](#participant).
-This is the preferred term from related projects such as bitcoin lightning.
+Proof of possession: a request signed by the iou key that earns a session
+[mac](#mac), so later requests need no signature.
 
 ### provider
 
@@ -175,7 +235,7 @@ sub. The result is [settled](#settled) subbit.
 
 ### settled
 
-From this [stage](#stage), the only eligible [step](#step) is a [drain](#drain).
+From this [stage](#stage), the only eligible [step](#step) is an [end](#end).
 
 ### signing key
 
@@ -185,14 +245,19 @@ key'.
 ### stage
 
 A [subbit](#subbit) stage relates to it's L1 state. A subbit (that
-[staged](#staged)), begins in a [opened](#opened) then later [steps](#step) to a
-[closed](#closed) stage.
+[staged](#staged)), begins [opened](#opened), then [steps](#step) to
+[closed](#closed) and possibly [settled](#settled).
 
 ### staged
 
 A [subbit](#subbit) is staged if it there is utxo that represents it on tip.
 That is to say, it is staged if there is a utxo at tip representing its current
 [stage](#stage). See also [unstaged](#unstaged)
+
+### stamp
+
+The consumer's client library (`subbit-stamp`) that authenticates requests to a
+[gate](#gate) and keeps the consumer's view of what it has committed and spent.
 
 ### step
 
@@ -206,7 +271,7 @@ example, we may say:
 - "add is a step"
 
 The steps are: [open](#open), [add](#add), [sub](#sub), [close](#close),
-[settle](#settle), [expire](#expire), [end](#end).
+[settle](#settle), [elapse](#elapse), [end](#end).
 
 ### sub
 
@@ -221,21 +286,21 @@ The barefaced re-branding of the more usual term "channel".
 ### tag
 
 A [consumer](#consumer) determined byte string associated to a
-[subbit](#subbit). The tag is included in the [iou body](#iou-body), and so
+[subbit](#subbit). The tag is included in what an [iou](#iou) signs, and so
 allows for safe [iou key](#iou-key) reuse across subbits.
 
 Warning: an iou is valid for the associated pair (iou-key, tag). Any subbit with
 this pair may accept the iou, regardless of whether other fields such as
-currency or provider are shared. This may be desirable in more exotic contexts,
+asset or provider are shared. This may be desirable in more exotic contexts,
 but generally a consumer will choose the tag so that this pair is unique.
 
 There is no need for the tag to be unique on its own.
 
-### tos
+### terms
 
-Cribbed from "terms of service", is a machine and human readable document that
-describes to the [consumer](#consumer) how much the [provider](#provider)'s
-service costs at the level of [bit](#bit)s.
+What a provider publishes (`GET /v1/terms`, `/.well-known/subbit`) for a
+[consumer](#consumer) to accept: validator script, [asset](#asset), provider key
+hash, close period, confirmation depth, and the [catalog](#catalog).
 
 ### tx
 

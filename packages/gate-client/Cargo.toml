@@ -1,0 +1,21 @@
+[package]
+name = "subbit-gate-client"
+description.workspace = true
+documentation.workspace = true
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+subbit-gate-dto = { workspace = true, default-features = false }
+minicbor.workspace = true
+http.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+subbit-core.workspace = true
+subbit-l2-dto = { workspace = true, default-features = false }

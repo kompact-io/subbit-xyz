@@ -1,11 +1,15 @@
 ---
 title: "Batching"
-status: proposed
+status: accepted
 authors: "@waalge"
 date: 2025-02-05
 tags:
   - batching
 ---
+
+Amended 2026-12: `Batch` renamed `Defer`; datum is the tuple `(own_hash,
+Constants, Stage)`; `Main` verifies all subbit inputs rather than checking it is
+the main input; bad-datum analysis corrected.
 
 ## Context
 
@@ -22,32 +26,28 @@ without compromising safety, and convenience.
 Subbit steps can be batched into single txs. Moreover this is treated as first
 class.
 
-On any tx, the lexicographical first subbit input must have a redeemer
-`Main(steps)`. All other subbit redeemers are simply `Batch`. The validator
-logic finds the first validator input. Note this logic is executed for each
-input.
+On any tx, the lexicographical first subbit input is the "main" input and must
+have redeemer `Main(steps)`. All other subbit redeemers are simply `Defer`. A
+`Defer` invocation finds the main input and succeeds iff it is not itself. Note
+this logic is executed for each deferring input.
 
-The first validator input is the "main" input. If "own is main" (ie main output
-reference is `own_oref`) then the redeemer must be `Main(steps)` else must be
-`Batch`.
-
-If is main, then the validator continues with all remaining logic. Else, the
-validator returns true.
+The `Main` invocation does all remaining logic, for every subbit input in the
+tx.
 
 The datum and the redeemer have the following forms
 
 ```aiken
-type Datum {
-  own_hash : ByteArray
-  ...
-}
+type Datum =
+  (ScriptHash, Constants, Stage) // (own_hash, constants, stage)
 
 type Redeemer {
-  Batch
+  Defer
   Main(List<Step>)
-  ...
+  Mutual
 }
 ```
+
+See [constants](./constants.md) and [lifecycle](./lifecycle.md) for the rest.
 
 The order of:
 
@@ -106,17 +106,24 @@ verified).
 
 We will come back to "what if bad datums".
 
-The logic for each invocation of the script is as follows:
+The logic of a `Defer` invocation is as follows:
 
 1. Unpack `own_hash` and derive `own_cred = ScriptCredential(own_hash)`.
 2. Find first input, `main`, from inputs by address payment credential matching
    `own_cred`.
-3. Expect `main` datum to have form above, and matching `own_hash`.
-4. If `main` output reference is `own_oref` then continue, else true.
+3. Expect `main` inline datum to have form above, and matching `own_hash`.
+4. Succeed iff `main` output reference is not `own_oref`.
 
-The main input then continues with all remaining logic. The redeemer of main
-includes the steps for all inputs. This will include insuring all relevant
-outputs have correct `own_hash` in datum.
+The `Main` invocation does not check that it is the main input. It recurses over
+`steps`, consuming the subbit inputs (those at `own_cred`) in order, and expects
+each input's datum to carry a matching `own_hash`. Each continuing output must
+match the input's full address, carry a matching `own_hash` and unchanged
+constants, and have no reference script. After the steps, no subbit input may
+remain, and every key the steps require must have signed.
+
+Hence the main input can only be spent with `Main`: `Defer` fails on it, and
+`Mutual` fails alongside any other subbit. A `Main` on a non-main input repeats
+the whole verification: redundant, but safe.
 
 The ordering constraint aids the implementation. Step logic is completely
 decoupled from one subbit to another: there is no need to, say, aggregate values
@@ -143,32 +150,18 @@ validator logic ensuring continuing outputs have `own_hash` set correctly. So as
 far as we can discern, the author of the tx outputting a bad utxo is risking
 their own value and only their own value.
 
-If an offending utxo, `bad_input`, is spent with redeemer `Main(steps)`, then
-the tx will fail as either:
+If an offending utxo, `bad_input`, is spent with `Main(steps)`, the validator
+works against `ScriptCredential(datum.own_hash)`, not the address the utxo sits
+at. With empty `steps` and no inputs at that credential, it succeeds: a bad
+utxo is spendable by anyone. Again, only its author's value is at risk.
 
-- it will not find `main` (since `own_cred` will not match), or
-- `main` will not be itself (wont match on `own_oref`)
+If the offending utxo is spent with `Defer`, it will not pick up the correct
+`main` input. The utxo may or may not be spendable, depending on whether the
+validator finds some `incorrect_main` and this is spendable.
 
-If the offending utxo, is spent with `Batch`, then it will not pick up the
-correct `main` input. The utxo may or may not be spendable, depending on whether
-the validator finds some `incorrect_main` and this is spendable.
-
-Including a `bad_input` in a tx with good inputs will either fail, or be of no
-consequence. A good input only delegates logic to `main_input`, so things only
-go wrong if `main_input == bad_input`. But in this case the good input will fail
-when expecting a match between `own_hash` and that of the bad input.
-
-## Discussion, Counter and Comments
-
-.
-
-### Comments
-
-.
-
-### Considered Alternatives
-
-.
+Including a `bad_input` in a tx with good inputs will fail. If `bad_input` is
+the main input, a good `Defer` fails on the `own_hash` match. Otherwise the good
+`Main` consumes `bad_input` as a subbit input and fails on the same match.
 
 ## Consequences
 

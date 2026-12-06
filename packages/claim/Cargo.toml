@@ -1,0 +1,54 @@
+[package]
+name = "subbit-claim"
+description.workspace = true
+documentation.workspace = true
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "subbit_claim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "subbit-claim"
+path = "src/main.rs"
+
+[dependencies]
+subbit-build-info.workspace = true
+anyhow.workspace = true
+# `/landed` on the telemetry listener (subbit-telemetry already serves axum routers).
+axum.workspace = true
+clap = { workspace = true, features = ["derive"] }
+hex.workspace = true
+minicbor = { workspace = true, features = ["alloc", "derive"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+subbit-config = { workspace = true, features = ["clap"] }
+subbit-telemetry = { workspace = true, features = ["http"] }
+subbit-core = { workspace = true }
+subbit-index-dto-http = { workspace = true, features = ["cbor"] }
+subbit-l1-dto = { workspace = true }
+subbit-tx = { workspace = true, features = ["serde"] }
+subbit-floe = { workspace = true, features = ["submit", "subbit"] }
+subbit-wallet = { workspace = true, features = ["serde", "tokio"] }
+cardano-sdk.workspace = true
+floe-client = { workspace = true, default-features = false, features = [
+  "grpc",
+] }
+floe-dto-http.workspace = true
+
+[build-dependencies]
+subbit-build-info.workspace = true
+
+[dev-dependencies]
+minicbor_old.workspace = true

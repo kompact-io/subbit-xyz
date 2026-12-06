@@ -26,17 +26,23 @@ impl Cli {
     pub fn run(self) {
         let sources = self
             .sources
-            .into_sources(Path::new("echo-proxy-config.toml"));
+            .into_sources(Path::new("echo-proxy-config.toml"), "ECHO_PROXY_");
 
         if let Cmd::Init = self.cmd {
-            Config::write_default(sources.base).expect("write config");
-            println!("wrote starter config to {}", sources.base.display());
+            Config::write_default(sources.first()).expect("write config");
+            println!("wrote starter config to {}", sources.first().display());
             return;
         }
 
         let config: Config = sources.load().expect("failed to load config");
 
-        let mut server = Server::new(None).expect("failed to create server");
+        let server_conf = pingora::server::configuration::ServerConf {
+            // Pingora defaults to 300s; nothing here is worth draining that long.
+            grace_period_seconds: Some(1),
+            graceful_shutdown_timeout_seconds: Some(1),
+            ..Default::default()
+        };
+        let mut server = Server::new_with_opt_and_conf(None, server_conf);
         server.bootstrap();
 
         #[cfg(feature = "subbit")]

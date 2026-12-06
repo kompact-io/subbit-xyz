@@ -1,0 +1,4 @@
+# subbit-index, firehose-1-1 scenario: how often the index polls Floe. Layered over the network's
+# base (`stack/<network>/index.toml`).
+
+poll_interval_secs = 5

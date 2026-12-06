@@ -1,13 +1,14 @@
 use cardano_sdk::{Hash, Output, Value, cbor::ToCbor};
 use minicbor::{Decode, Encode};
-use subbit_core::{Constants, Currency, Datum, Hash28, Iou, Stage};
+use subbit_core::{Hash28, Iou};
+use subbit_l1_dto::{Asset, Constants, Datum, Stage};
 
 use crate::{
-    MIN_ADA_BUFFER, VALIDATOR, Variables, iou,
+    Bounds, MIN_ADA_BUFFER, VALIDATOR, Variables, iou,
     step::{self, Want, Will, WillCont, WillEol},
+    variables,
 };
 
-/// Data obtained from parsing a channel
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Channel {
@@ -17,9 +18,7 @@ pub struct Channel {
     variables: Variables,
 }
 
-/// A channel paired with the error produced while trying to step it.
-/// `try_step` and `try_will` always hand `self` back unchanged on failure,
-/// so callers can inspect the channel that rejected the transition.
+/// The channel, unchanged, with the error that rejected the transition.
 type Failed<T = Channel> = Box<(T, step::Error)>;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -69,11 +68,11 @@ impl TryFrom<&Output> for Channel {
             return Err(FromOutputError::OwnHash);
         }
         let value = output.value();
-        let amount = match constants.currency() {
-            Currency::Ada => value.lovelace().saturating_sub(MIN_ADA_BUFFER),
-            Currency::Asset { hash, name } => value
+        let amount = match constants.asset() {
+            Asset::Lovelace => value.lovelace().saturating_sub(MIN_ADA_BUFFER),
+            Asset::Native { hash, name } => value
                 .assets()
-                .get(&Hash::<28>::from(*hash))
+                .get(&Hash::<28>::from(<[u8; 28]>::from(*hash)))
                 .and_then(|t| t.get(name))
                 .copied()
                 .unwrap_or(0),
@@ -98,20 +97,22 @@ impl Channel {
         &self.constants
     }
 
+    pub fn keytag(&self) -> String {
+        self.constants.keytag()
+    }
+
     pub fn variables(&self) -> &Variables {
         &self.variables
     }
 
-    /// The buffered amount, expressed as a `Value` in this channel's currency.
-    ///
-    /// Uses `saturating_add` to mirror the `saturating_sub` used when this
-    /// amount was originally derived in `TryFrom<&Output>`, avoiding a
-    /// debug-mode panic / release-mode wraparound in the (unlikely) case
-    /// `amount` is near `u64::MAX`.
+    /// `saturating_add` mirrors the `saturating_sub` in `TryFrom<&Output>`.
     pub fn buffered_value(&self) -> Value<u64> {
         let amount = self.variables().amount();
-        if let Currency::Asset { hash, name } = self.constants().currency() {
-            Value::new(MIN_ADA_BUFFER).with_assets([((*hash).into(), [(name.clone(), amount)])])
+        if let Asset::Native { hash, name } = self.constants().asset() {
+            Value::new(MIN_ADA_BUFFER).with_assets([(
+                Hash::<28>::from(<[u8; 28]>::from(*hash)),
+                [(name.clone(), amount)],
+            )])
         } else {
             Value::new(amount.saturating_add(MIN_ADA_BUFFER))
         }
@@ -123,6 +124,18 @@ impl Channel {
             constants: self.constants.clone(),
             stage: self.variables.stage().clone(),
         }
+    }
+
+    /// CBOR size of this channel's output, measured by encoding the real shape
+    /// (network only changes a nibble, so any network works).
+    pub fn size_estimate(&self) -> usize {
+        let address = crate::validator::address(
+            cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+            None,
+        );
+        let output = Output::new(address.into(), self.buffered_value())
+            .with_datum(crate::to_plutus_data(self.datum()));
+        output.to_cbor().len()
     }
 
     pub fn can(&self) -> Vec<crate::step::Can> {
@@ -146,9 +159,6 @@ impl Channel {
         }
     }
 
-    /// Runs `f` against current state; on success, replaces `variables` in
-    /// place and returns whatever extra value `f` produced. On failure,
-    /// `self` is handed back unchanged.
     fn try_step<F, T>(mut self, f: F) -> Result<(Self, T), Failed>
     where
         F: FnOnce(&Self) -> Result<(Variables, T), step::Error>,
@@ -163,15 +173,26 @@ impl Channel {
     }
 
     fn try_verify(&self, iou: &Iou) -> Result<(), iou::Error> {
-        iou::verify(self.constants.iou_key(), self.constants.tag(), iou)
+        if subbit_core::crypto::verify_iou(self.constants.iou_key(), self.constants.tag(), iou) {
+            Ok(())
+        } else {
+            Err(iou::Error)
+        }
     }
 
-    /// Boxes `self` up with `err`, converting `err` into `step::Error`
     fn fail<E: Into<step::Error>>(self, err: E) -> Failed {
         Box::new((self, err.into()))
     }
 
-    pub fn try_will(self, want: Want) -> Result<Will, Failed> {
+    /// `bounds` is the tx's one validity window: a `Close`'s `upper` (and the
+    /// `elapse_at` it commits to) and an `Elapse`'s `lower` are taken from it
+    /// verbatim. Only those two look at it.
+    ///
+    /// Missing the needed side, a stage-matching `Close`/`Elapse` returns
+    /// `step::Error::Bound`: "not yet decidable", never "invalid" (how
+    /// `propose_ref`/`evict_invalid` treat it). With real bounds a `Close`
+    /// always succeeds; an `Elapse` fails until `lower` passes `elapse_at`.
+    pub fn try_will(self, want: Want, bounds: &Bounds) -> Result<Will, Failed> {
         match want {
             Want::Add { amount } => self
                 .try_step(|c| Ok((c.variables.add(amount)?, ())))
@@ -184,9 +205,20 @@ impl Channel {
                     .map(|(channel, gain)| Will::cont(channel, WillCont::sub(iou, gain)))
             }
 
-            Want::Close { upper } => self
-                .try_step(|c| Ok((c.variables.close(&upper, c.constants.close_period())?, ())))
-                .map(|(channel, ())| Will::cont(channel, WillCont::close(upper))),
+            Want::Close => {
+                let Some(upper) = bounds.upper else {
+                    return if self.variables.stage().is_opened() {
+                        Err(self.fail(step::Error::Bound {
+                            reason: "Close needs an upper bound",
+                        }))
+                    } else {
+                        let err = variables::Error::pair(self.variables.stage().label(), "Close");
+                        Err(self.fail(err))
+                    };
+                };
+                self.try_step(|c| Ok((c.variables.close(&upper, c.constants.close_period())?, ())))
+                    .map(|(channel, ())| Will::cont(channel, WillCont::close()))
+            }
 
             Want::Settle { iou } => {
                 self.try_verify(&iou)
@@ -195,11 +227,21 @@ impl Channel {
                     .map(|(channel, gain)| Will::cont(channel, WillCont::settle(iou, gain)))
             }
 
-            Want::Elapse { lower } => {
+            Want::Elapse => {
+                let Some(lower) = bounds.lower else {
+                    return if matches!(self.variables.stage(), Stage::Closed { .. }) {
+                        Err(self.fail(step::Error::Bound {
+                            reason: "Elapse needs a lower bound",
+                        }))
+                    } else {
+                        let err = variables::Error::pair(self.variables.stage().label(), "Elapse");
+                        Err(self.fail(err))
+                    };
+                };
                 self.variables
                     .elapse(&lower)
                     .map_err(|err| self.fail(err))?;
-                Ok(Will::eol(WillEol::elapse(lower)))
+                Ok(Will::eol(WillEol::elapse()))
             }
 
             Want::End => {

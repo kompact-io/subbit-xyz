@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>canary-stats</title>
+    <link rel="stylesheet" href="vendor/uPlot.min.css" />
+    <style>
+      /* After subbit-app (packages/app/src/style.css): monospace, black on white, thin rules. */
+      :root {
+        --bg: #fff;
+        --fg: #111;
+        --dim: #6b7280;
+        --line: #d1d5db;
+        --ok: #15803d;
+        --warn: #b45309;
+        --bad: #b91c1c;
+        --s6: #4b6a9b;
+        --s7: #8a5a83;
+        --mono:
+          "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111;
+          --fg: #eee;
+          --dim: #9ca3af;
+          --line: #333;
+          --ok: #4ade80;
+          --warn: #fbbf24;
+          --bad: #f87171;
+          --s6: #8fa8d4;
+          --s7: #c79bc0;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.5 var(--mono);
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 0;
+      }
+      .err {
+        color: var(--bad);
+      }
+      .page {
+        max-width: 1280px;
+        margin: 0 auto;
+        padding: 0 1rem calc(1rem + env(safe-area-inset-bottom));
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.25rem 1rem;
+        padding: 0.75rem 0;
+      }
+      h1 {
+        font-size: 1rem;
+        font-weight: 600;
+        margin: 0;
+      }
+      h2 {
+        font-size: 0.9rem;
+        font-weight: 600;
+        margin: 0 0 0.25rem;
+      }
+      #status {
+        color: var(--dim);
+        font-size: 0.85rem;
+        overflow-wrap: anywhere;
+      }
+      #ranges {
+        display: flex;
+        gap: 0.25rem;
+      }
+      #ranges button,
+      .reset,
+      dialog form button {
+        font: inherit;
+        font-size: 0.8rem;
+        color: var(--dim);
+        background: none;
+        border: 1px solid var(--line);
+        border-radius: 3px;
+        padding: 0 0.5rem;
+        cursor: pointer;
+      }
+      #ranges button[aria-pressed="true"] {
+        color: var(--fg);
+        border-color: var(--fg);
+      }
+      #errors:empty {
+        display: none;
+      }
+      #errors {
+        margin: 0.5rem 0;
+        font-size: 0.85rem;
+        overflow-wrap: anywhere;
+      }
+      .tiles {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr));
+        gap: 0.75rem 1.5rem;
+        padding: 0.75rem 0;
+      }
+      .tile {
+        min-width: 0;
+      }
+      .tile .label {
+        color: var(--dim);
+        font-size: 0.8rem;
+      }
+      .tile .value {
+        font-size: 1.25rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+      .charts {
+        display: grid;
+        grid-template-columns: 1fr;
+      }
+      @media (min-width: 900px) {
+        .charts {
+          grid-template-columns: 1fr 1fr;
+          column-gap: 1.5rem;
+        }
+      }
+      .chart {
+        min-width: 0;
+        padding: 0.75rem 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .chart h2 {
+        display: flex;
+        align-items: baseline;
+        gap: 0.75rem;
+      }
+      .reset[hidden] {
+        display: none;
+      }
+      .plot {
+        width: 100%;
+        overflow: hidden;
+      }
+      .help {
+        font: inherit;
+        font-size: 0.75em;
+        font-weight: 400;
+        color: var(--dim);
+        background: none;
+        border: 0;
+        padding: 0 0.15rem;
+        cursor: pointer;
+      }
+      .help:hover,
+      .help:focus-visible,
+      .reset:hover {
+        color: var(--fg);
+      }
+      dialog {
+        max-width: min(40rem, calc(100vw - 2rem));
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 1rem 1.25rem;
+        font-size: 0.85rem;
+      }
+      dialog::backdrop {
+        background: rgb(0 0 0 / 0.35);
+      }
+      dialog p {
+        margin: 0 0 0.6rem;
+      }
+      dialog code {
+        display: block;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        color: var(--dim);
+        margin: 0 0 0.4rem;
+      }
+      dialog form {
+        text-align: right;
+      }
+      /* uPlot: keep its layout, take the page's type and colours. */
+      .uplot,
+      .uplot * {
+        font-family: var(--mono);
+      }
+      .uplot .u-legend {
+        font-size: 0.75rem;
+        text-align: left;
+        color: var(--fg);
+      }
+      .uplot .u-legend .u-series > * {
+        padding: 1px 6px 1px 0;
+      }
+      .uplot .u-legend .u-value {
+        color: var(--dim);
+        font-variant-numeric: tabular-nums;
+        display: inline-block;
+        min-width: 10ch;
+      }
+      .legend {
+        min-height: 1.2rem;
+        margin-bottom: 0.25rem;
+      }
+      .uplot .u-select {
+        background: color-mix(in srgb, var(--dim) 18%, transparent);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <header>
+        <h1>canary-stats</h1>
+        <nav id="ranges" aria-label="Time range"></nav>
+        <span id="status">loading…</span>
+      </header>
+      <hr />
+      <p id="errors" class="err"></p>
+      <section class="tiles" id="tiles"></section>
+      <hr />
+      <section class="charts" id="charts"></section>
+    </div>
+    <dialog id="help">
+      <h2></h2>
+      <div></div>
+      <form method="dialog"><button>close</button></form>
+    </dialog>
+    <script src="vendor/uPlot.iife.min.js"></script>
+    <script>
+      "use strict";
+      // Every number is a query to VictoriaMetrics' Prometheus API; the page only fetches and
+      // draws. `?vm=<base url>` picks the VictoriaMetrics instance.
+      const VM = (
+        new URLSearchParams(location.search).get("vm") ||
+        "http://127.0.0.1:8428"
+      ).replace(/\/$/, "");
+      const REFRESH_S = 10;
+      // Points per chart; the step follows from the range.
+      const POINTS = 450;
+
+      const fmt = (v, d = 1) =>
+        v == null || !Number.isFinite(v)
+          ? "–"
+          : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
+
+      // `$w` in a query is the rate window: at least a minute (canary updates its series once
+      // per round) and at least four steps, so wide ranges average rather than sample.
+      // `legend` names a series from its labels.
+      const CHARTS = [
+        {
+          title: "Accepted spends / s",
+          unit: "/s",
+          help: "Canary's accepted spends per second, by dialect, and the spends gate accepted.",
+          queries: [
+            {
+              q: "sum by (dialect) (rate(canary_spends_total[$w]))",
+              legend: (m) => `canary ${m.dialect}`,
+            },
+            {
+              q: 'sum(rate(subbit_gate_requests_total{verb="spend",outcome="ok"}[$w]))',
+              legend: () => "gate",
+            },
+          ],
+        },
+        {
+          title: "Canary rejections / s, by kind",
+          unit: "/s",
+          help: "Spends canary's consumers saw refused, by the kind of refusal.",
+          queries: [
+            {
+              q: "sum by (kind) (rate(canary_rejections_total[$w])) > 0",
+              legend: (m) => m.kind,
+            },
+          ],
+        },
+        {
+          title: "Gate refusals / s, by reason",
+          unit: "/s",
+          help: "Gate's spend and refund requests that did not end ok, by verb and reason.",
+          queries: [
+            {
+              q: 'sum by (verb, reason) (rate(subbit_gate_requests_total{outcome!="ok"}[$w])) > 0',
+              legend: (m) => `${m.verb} ${m.reason}`,
+            },
+          ],
+        },
+        {
+          title: "Live consumers",
+          unit: "",
+          help: "Canary consumers that have not finished their lifecycle.",
+          queries: [{ q: "canary_live_consumers", legend: () => "live" }],
+        },
+        {
+          title: "L1 steps landed, by kind",
+          unit: "",
+          help: "Canary's L1 steps (open, add, close, elapse) seen on chain, since canary started.",
+          queries: [
+            {
+              q: "sum by (kind) (canary_steps_landed_total)",
+              legend: (m) => m.kind,
+            },
+          ],
+        },
+        {
+          title: "L1 steps staged, not landed",
+          unit: "",
+          help: "Canary's L1 steps staged but not yet seen on chain, by kind, and the steps dropped. A line that keeps rising means steps are not landing.",
+          queries: [
+            {
+              q: "sum by (kind) (canary_steps_staged_total) - sum by (kind) (canary_steps_landed_total)",
+              legend: (m) => m.kind,
+            },
+            {
+              q: "sum(canary_steps_dropped_total)",
+              legend: () => "dropped",
+            },
+          ],
+        },
+        {
+          title: "Flush time (s)",
+          unit: " s",
+          help: "Mean time canary's flushes took (staging a round's L1 steps until they land, fail or time out): over the last 5 minutes, and since canary started.",
+          queries: [
+            {
+              q: "sum(increase(canary_flush_millis_total[5m])) / sum(increase(canary_flushes_total[5m])) / 1000",
+              legend: () => "5-min mean",
+            },
+            {
+              q: "sum(canary_flush_millis_total) / sum(canary_flushes_total) / 1000",
+              legend: () => "run mean",
+            },
+          ],
+        },
+        {
+          title: "Flushes, by outcome",
+          unit: "",
+          help: "Canary's flushes since it started, by how they ended.",
+          queries: [
+            {
+              q: "sum by (outcome) (canary_flushes_total)",
+              legend: (m) => m.outcome,
+            },
+          ],
+        },
+        {
+          title: "Gate channel funds (₳)",
+          unit: " ₳",
+          help: "Over the channels gate knows: the latest committed IOU amounts, what has been spent against them, and the exposure accumulated since gate's last checkpoint.",
+          queries: [
+            {
+              q: "subbit_gate_channels_committed_funds / 1e6",
+              legend: () => "committed",
+            },
+            {
+              q: "subbit_gate_channels_spent_funds / 1e6",
+              legend: () => "spent",
+            },
+            {
+              q: "subbit_gate_exposure_at_risk / 1e6",
+              legend: () => "at risk",
+            },
+          ],
+        },
+        {
+          title: "Claim batches",
+          unit: "",
+          help: "subbit-claim's batches: pending (submitted, neither landed nor given up on), and landed and dead since claim started. Pending that keeps rising means claim txs are not landing.",
+          queries: [
+            {
+              q: "subbit_claim_pending_batches",
+              legend: () => "pending",
+            },
+            {
+              q: 'sum by (event) (subbit_claim_batches_total{event!="submitted"})',
+              legend: (m) => m.event,
+            },
+          ],
+        },
+        {
+          title: "Index age (s)",
+          unit: " s",
+          help: "How stale the lineage data is: since gate last applied a report from the index, and since the index last finished a pass over Floe. A sawtooth is normal; a line that keeps rising means data has stopped flowing.",
+          queries: [
+            {
+              q: "subbit_gate_index_age_seconds",
+              legend: () => "gate's last report",
+            },
+            {
+              q: "subbit_index_last_ok_age_seconds",
+              legend: () => "index's last tick",
+            },
+          ],
+        },
+        {
+          title: "CPU, % of one core",
+          unit: "%",
+          help: "Each process's CPU time (user plus kernel) as a percentage of one core, from its own process_cpu_seconds_total.",
+          queries: [
+            {
+              q: "rate(process_cpu_seconds_total[$w]) * 100",
+              legend: (m) => m.job,
+            },
+          ],
+        },
+        {
+          title: "RSS (MB)",
+          unit: " MB",
+          help: "Each process's resident memory. A line that keeps rising over a long run means something grows without bound.",
+          queries: [
+            {
+              q: "process_resident_memory_bytes / 1e6",
+              legend: (m) => m.job,
+            },
+          ],
+        },
+        {
+          title: "Threads",
+          unit: "",
+          help: "Each process's OS threads.",
+          queries: [{ q: "process_threads", legend: (m) => m.job }],
+        },
+        {
+          title: "Open fds",
+          unit: "",
+          help: "Each process's open file descriptors (sockets included).",
+          queries: [{ q: "process_open_fds", legend: (m) => m.job }],
+        },
+      ];
+
+      // Instant queries at the range's end; `$span` is the range in seconds.
+      const TILES = [
+        ["Spends accepted", "sum(canary_spends_total)", 0],
+        [
+          "Spends / s, range",
+          "sum(increase(canary_spends_total[$spans])) / $span",
+          1,
+        ],
+        ["Rejections", "sum(canary_rejections_total)", 0],
+        ["Live consumers", "sum(canary_live_consumers)", 0],
+        ["Steps landed", "sum(canary_steps_landed_total)", 0],
+        ["Steps staged", "sum(canary_steps_staged_total)", 0],
+        ["Flushes not ok", 'sum(canary_flushes_total{outcome!="ok"})', 0],
+        [
+          "Claim batches dead",
+          'sum(subbit_claim_batches_total{event="dead"})',
+          0,
+        ],
+      ];
+
+      // The last canary process: its start, and its last sample (now while it runs;
+      // `tlast_over_time` is MetricsQL, VictoriaMetrics' superset of PromQL).
+      const RUN_START =
+        'max(max_over_time(process_start_time_seconds{job="canary"}[7d]))';
+      const RUN_END =
+        'max(tlast_over_time(process_start_time_seconds{job="canary"}[7d]))';
+      const RANGES = [
+        ["15m", 900],
+        ["1h", 3600],
+        ["6h", 21600],
+        ["run", null],
+      ];
+      let range = RANGES[0];
+
+      async function api(path, params) {
+        const r = await fetch(
+          `${VM}/api/v1/${path}?${new URLSearchParams(params)}`,
+        );
+        const body = await r.json();
+        if (body.status !== "success")
+          throw new Error(body.error || r.statusText);
+        return body.data.result;
+      }
+      const scalar = async (q, time) => {
+        const result = await api(
+          "query",
+          time ? { query: q, time } : { query: q },
+        );
+        return result.length ? Number(result[0].value[1]) : null;
+      };
+
+      async function timeRange() {
+        const now = Date.now() / 1000;
+        if (range[1]) return { start: now - range[1], end: now };
+        const [start, last] = await Promise.all([
+          scalar(RUN_START),
+          scalar(RUN_END),
+        ]);
+        if (start == null)
+          throw new Error("no canary process in the last 7 days");
+        return { start, end: Math.min(now, Math.max(last ?? now, start + 60)) };
+      }
+
+      // ---- help dialog ----
+      const helpBtn = (i) =>
+        `<button type="button" class="help" data-chart="${i}" aria-label="About this chart">(?)</button>`;
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest(".help");
+        const dlg = document.getElementById("help");
+        if (b) {
+          const c = CHARTS[b.dataset.chart];
+          dlg.querySelector("h2").textContent = c.title;
+          dlg.querySelector("div").replaceChildren(
+            Object.assign(document.createElement("p"), {
+              textContent: c.help,
+            }),
+            ...c.queries.map((q) =>
+              Object.assign(document.createElement("code"), {
+                textContent: q.q,
+              }),
+            ),
+          );
+          dlg.showModal();
+        } else if (e.target === dlg) dlg.close();
+      });
+
+      // ---- charts (uPlot) ----
+      const HEIGHT = 200;
+      const css = (name) =>
+        getComputedStyle(document.documentElement)
+          .getPropertyValue(name)
+          .trim();
+      const palette = () =>
+        ["--fg", "--ok", "--warn", "--bad", "--dim", "--s6", "--s7"].map(css);
+      const SYNC = uPlot.sync("canary");
+
+      const charts = CHARTS.map((c, i) => {
+        const card = document.createElement("div");
+        card.className = "chart";
+        card.innerHTML =
+          `<h2><span>${c.title} ${helpBtn(i)}</span><button type="button" class="reset" hidden>reset zoom</button></h2>` +
+          `<div class="legend"></div><div class="plot" role="img" aria-label="${c.title}"></div>`;
+        document.getElementById("charts").appendChild(card);
+        const ch = {
+          c,
+          el: card.querySelector(".plot"),
+          legend: card.querySelector(".legend"),
+          reset: card.querySelector(".reset"),
+          plot: null,
+          sig: "",
+          width: 0,
+          data: null,
+        };
+        ch.reset.addEventListener("click", () => {
+          const xs = ch.plot?.data[0];
+          if (xs?.length)
+            ch.plot.setScale("x", { min: xs[0], max: xs[xs.length - 1] });
+        });
+        new ResizeObserver(() => {
+          const w = ch.el.clientWidth;
+          if (ch.plot && w > 0 && w !== ch.width) {
+            ch.width = w;
+            ch.plot.setSize({ width: w, height: HEIGHT });
+          }
+        }).observe(ch.el);
+        return ch;
+      });
+
+      const isZoomed = (u) => {
+        const xs = u.data[0],
+          x = u.scales.x;
+        return xs.length > 1 && (x.min > xs[0] || x.max < xs[xs.length - 1]);
+      };
+      // Off the plot, the legend shows the latest point with data instead of blanking.
+      const legendLatest = (u) => {
+        if (u.cursor.idx != null || !u.data[0].length) return;
+        let i = u.data[0].length - 1;
+        while (i > 0 && u.data.slice(1).every((s) => s[i] == null)) i--;
+        u.setLegend({ idx: i });
+      };
+
+      function options(ch, names) {
+        const c = ch.c;
+        const pal = palette(),
+          dim = css("--dim"),
+          line = css("--line");
+        const font = `11px ${css("--mono")}`;
+        const axis = {
+          stroke: dim,
+          font,
+          labelFont: font,
+          grid: { stroke: line, width: 1 },
+          ticks: { stroke: line, width: 1, size: 4 },
+        };
+        return {
+          width: ch.el.clientWidth,
+          height: HEIGHT,
+          cursor: { sync: { key: SYNC.key }, drag: { x: true, y: false } },
+          legend: {
+            live: true,
+            mount: (u, el) => ch.legend.replaceChildren(el),
+          },
+          hooks: {
+            setCursor: [legendLatest],
+            setData: [legendLatest],
+            setScale: [
+              (u, key) => {
+                if (key === "x") ch.reset.hidden = !isZoomed(u);
+              },
+            ],
+          },
+          scales: {
+            x: { time: true },
+            y: {
+              range: (u, lo, hi) => [
+                0,
+                hi > 0 ? uPlot.rangeNum(0, hi, 0.1, true)[1] : 1,
+              ],
+            },
+          },
+          axes: [
+            {
+              ...axis,
+              space: 55,
+              values: (u, vals) => {
+                const secs =
+                  u.scales.x.max - u.scales.x.min < 3600 && u.width > 480;
+                const o = {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  hourCycle: "h23",
+                  ...(secs ? { second: "2-digit" } : {}),
+                };
+                return vals.map((v) =>
+                  new Date(v * 1000).toLocaleTimeString([], o),
+                );
+              },
+            },
+            {
+              ...axis,
+              size: 56,
+              values: (u, vals) => vals.map((v) => fmt(v, 3)),
+            },
+          ],
+          series: [
+            {
+              label: "time",
+              value: (u, v) =>
+                v == null ? "–" : new Date(v * 1000).toLocaleTimeString(),
+            },
+            ...names.map((name, i) => ({
+              label: name,
+              stroke: pal[i % pal.length],
+              dash: i >= pal.length ? [6, 3] : undefined,
+              width: 1.5,
+              points: { show: false },
+              value: (u, v) => (v == null ? "–" : fmt(v, 3) + c.unit),
+            })),
+          ],
+        };
+      }
+
+      // One chart's queries, merged onto one time axis.
+      async function fetchChart(c, start, end, step, w) {
+        const params = { start, end, step };
+        const results = await Promise.all(
+          c.queries.map((q) =>
+            api("query_range", { ...params, query: q.q.replaceAll("$w", w) }),
+          ),
+        );
+        const series = results.flatMap((result, i) =>
+          result
+            .map((r) => ({
+              name: c.queries[i].legend(r.metric),
+              points: new Map(r.values.map(([t, v]) => [t, Number(v)])),
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        );
+        // `start` and `end` too, so every chart spans the whole range and the cursors line up.
+        const xs = [
+          ...new Set([
+            start,
+            end,
+            ...series.flatMap((s) => [...s.points.keys()]),
+          ]),
+        ].sort((a, b) => a - b);
+        return {
+          names: series.map((s) => s.name),
+          data: [
+            xs,
+            ...series.map((s) => xs.map((t) => s.points.get(t) ?? null)),
+          ],
+        };
+      }
+
+      function draw(ch, { names, data }) {
+        const sig = names.join("\n");
+        if (ch.plot && sig === ch.sig) {
+          ch.plot.setData(data, !isZoomed(ch.plot));
+          return;
+        }
+        if (ch.plot) ch.plot.destroy();
+        ch.plot = new uPlot(options(ch, names), data, ch.el);
+        ch.width = ch.el.clientWidth;
+        ch.sig = sig;
+      }
+
+      async function tiles(end, span) {
+        const values = await Promise.all(
+          TILES.map(([, q]) =>
+            scalar(q.replaceAll("$span", span), end).catch(() => null),
+          ),
+        );
+        document.getElementById("tiles").innerHTML = TILES.map(
+          ([label, , d], i) =>
+            `<div class="tile"><div class="label">${label}</div><div class="value">${fmt(values[i], d)}</div></div>`,
+        ).join("");
+      }
+
+      async function refresh() {
+        const errors = [];
+        try {
+          const { start, end } = await timeRange();
+          const span = Math.round(end - start);
+          const step = Math.max(2, Math.round(span / POINTS));
+          const w = `${Math.max(60, 4 * step)}s`;
+          await Promise.all([
+            tiles(end, span),
+            ...charts.map((ch) =>
+              fetchChart(ch.c, start, end, step, w)
+                .then((d) => draw(ch, (ch.data = d)))
+                .catch((e) => errors.push(`${ch.c.title}: ${e.message}`)),
+            ),
+          ]);
+          document.getElementById("status").textContent =
+            `${VM} · ${new Date(start * 1000).toLocaleTimeString()}–${new Date(end * 1000).toLocaleTimeString()} · step ${step} s`;
+        } catch (e) {
+          errors.push(`${VM}: ${e.message}`);
+        }
+        document.getElementById("errors").textContent = errors.join(" · ");
+      }
+
+      // Colours come from the CSS tokens: rebuild every plot when the scheme flips.
+      matchMedia("(prefers-color-scheme: dark)").addEventListener(
+        "change",
+        () => {
+          for (const ch of charts) {
+            if (ch.plot) ch.plot.destroy();
+            ch.plot = null;
+            if (ch.data) draw(ch, ch.data);
+          }
+        },
+      );
+
+      const nav = document.getElementById("ranges");
+      for (const r of RANGES) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = r[0];
+        b.setAttribute("aria-pressed", String(r === range));
+        b.addEventListener("click", () => {
+          range = r;
+          for (const x of nav.children)
+            x.setAttribute("aria-pressed", String(x === b));
+          refresh();
+        });
+        nav.appendChild(b);
+      }
+
+      (async function loop() {
+        await refresh();
+        setTimeout(loop, REFRESH_S * 1000);
+      })();
+    </script>
+  </body>
+</html>

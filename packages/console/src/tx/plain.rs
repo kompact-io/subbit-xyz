@@ -1,0 +1,597 @@
+//! Plain, queue-free single-wallet transactions: reference-script
+//! upload/teardown, payments, sweep.
+
+use std::collections::BTreeMap;
+
+use cardano_sdk::{
+    ChangeStrategy, Hash, Input, Output, Transaction, address::kind,
+    transaction::state::ReadyForSigning,
+};
+use subbit_tx::{NetworkParameters, VALIDATOR};
+#[cfg(test)]
+use subbit_wallet::Policy;
+use subbit_wallet::{Mule, Resolution, Wallet};
+
+use crate::Error;
+
+/// Lovelace kept on top of a plain tx's outputs when choosing inputs: its fee plus a change
+/// output above minUTxO.
+const PLAIN_FEE_MARGIN: u64 = 5_000_000;
+
+/// Reference-script outputs can't be spent as ordinary fuel.
+fn scriptless(utxos: &BTreeMap<Input, Output>) -> BTreeMap<Input, Output> {
+    utxos
+        .iter()
+        .filter(|(_, o)| o.script().is_none())
+        .map(|(i, o)| (i.clone(), o.clone()))
+        .collect()
+}
+
+/// Single-wallet plain tx: no multi-signatory witnesses, unlike `submit`.
+/// `sender_utxos` is explicit so `sweep` can build against one chunk at a time.
+#[tracing::instrument(skip_all, fields(network = network, change_address = %change_address), ret(Display), err(Display))]
+async fn build_sign_submit_with<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+    sender_utxos: &BTreeMap<Input, Output>,
+    change_address: cardano_sdk::Address<kind::Any>,
+    outputs: Vec<Output>,
+) -> Result<Hash<32>, Error> {
+    let network_parameters =
+        NetworkParameters::for_network(network).map_err(|e| Error::Network(e.to_string()))?;
+
+    let inputs = sender_utxos.keys().map(|input| (input.clone(), None));
+    let mut tx: Transaction<ReadyForSigning> = Transaction::build(
+        &network_parameters.protocol_parameters,
+        sender_utxos,
+        |tx| {
+            tx.with_inputs(inputs.to_owned())
+                .with_outputs(outputs.to_owned())
+                .with_change_strategy(ChangeStrategy::as_last_output(change_address.to_owned()))
+                .ok()
+        },
+    )
+    .map_err(|e| Error::Queue(e.to_string()))?;
+
+    let (vkey, sig) = wallet
+        .sign_tx(&tx)
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))?;
+    tx.add_witness(vkey, sig);
+    wallet
+        .submit(&tx)
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))
+}
+
+async fn build_sign_submit<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+    outputs: Vec<Output>,
+) -> Result<Hash<32>, Error> {
+    let change_address: cardano_sdk::Address<kind::Any> = wallet
+        .change_address()
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))?;
+    let utxos = wallet
+        .utxos(None)
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))?
+        .ok_or_else(|| Error::Wallet("wallet reported no coverable utxos".to_string()))?;
+    // Only the inputs the outputs need: spending everything would consolidate
+    // into one change output and leave a back-to-back batch no fuel (it can't
+    // see in-flight change).
+    let need = outputs.iter().map(|o| o.value().lovelace()).sum::<u64>() + PLAIN_FEE_MARGIN;
+    let scriptless = scriptless(&utxos);
+    let picked = subbit_tx::fuel::select(&scriptless, &cardano_sdk::Value::new(need))
+        .map_err(|e| Error::Queue(e.to_string()))?;
+    let sender_utxos: BTreeMap<Input, Output> = picked
+        .into_iter()
+        .filter_map(|i| scriptless.get(&i).map(|o| (i, o.clone())))
+        .collect();
+    build_sign_submit_with(wallet, network, &sender_utxos, change_address, outputs).await
+}
+
+/// Below this a swept output risks `Transaction::build`'s minUTxO check
+/// (~978_370 measured live for lovelace-only); nothing worth sweeping.
+const MIN_SWEEP_OUTPUT: u64 = 1_500_000;
+
+/// Sweeps every scriptless utxo to `target`, `max_inputs_per_tx` per tx, so a
+/// wallet with too many utxos for one tx can still be emptied. Each batch must
+/// land before the next re-queries utxos, so an unconfirmed spend is never
+/// double-spent. Each tx pays `balance - margin` to `target`; the fee comes
+/// out of the `margin` left at the change address. Returns the batch count.
+pub async fn sweep<W: Wallet, B: floe_client::Backend>(
+    wallet: &mut Mule<W, B>,
+    network: &str,
+    target: cardano_sdk::Address<kind::Any>,
+    max_inputs_per_tx: usize,
+    margin: u64,
+) -> Result<usize, Error> {
+    let mut batches = 0usize;
+    loop {
+        let utxos = wallet
+            .utxos(None)
+            .await
+            .map_err(|e| Error::Wallet(e.to_string()))?
+            .ok_or_else(|| Error::Wallet("wallet reported no coverable utxos".to_string()))?;
+        let scriptless_utxos = scriptless(&utxos);
+        if scriptless_utxos.is_empty() {
+            break;
+        }
+
+        let chunk: BTreeMap<Input, Output> = scriptless_utxos
+            .into_iter()
+            .take(max_inputs_per_tx)
+            .collect();
+        let balance: u64 = chunk.values().map(|o| o.value().lovelace()).sum();
+        if balance <= margin || balance - margin < MIN_SWEEP_OUTPUT {
+            break;
+        }
+
+        let own_change_address = wallet
+            .change_address()
+            .await
+            .map_err(|e| Error::Wallet(e.to_string()))?;
+        let swept = Output::new(target.clone(), cardano_sdk::Value::new(balance - margin));
+        let hash = build_sign_submit_with(wallet, network, &chunk, own_change_address, vec![swept])
+            .await?;
+        match wallet.await_resolved(&[hash]).await.as_slice() {
+            [(_, Resolution::Landed)] => {}
+            [(_, resolution)] => {
+                return Err(Error::Wallet(format!(
+                    "sweep tx {hash} did not land: {resolution}"
+                )));
+            }
+            other => unreachable!("one tx awaited, {} resolutions", other.len()),
+        }
+        batches += 1;
+    }
+    Ok(batches)
+}
+
+/// At `address` if given, else `wallet`'s change address.
+pub async fn upload_reference_script<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+    address: Option<cardano_sdk::Address<kind::Any>>,
+) -> Result<Hash<32>, Error> {
+    let address = match address {
+        Some(address) => address,
+        None => wallet
+            .change_address()
+            .await
+            .map_err(|e| Error::Wallet(e.to_string()))?,
+    };
+    let output = Output::to(address).with_plutus_script(VALIDATOR.script.clone());
+    build_sign_submit(wallet, network, vec![output]).await
+}
+
+/// Reclaims the reference-script utxo `wallet` holds back to its change
+/// address, destroying the script.
+pub async fn teardown_reference_script<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+) -> Result<Hash<32>, Error> {
+    let network_parameters =
+        NetworkParameters::for_network(network).map_err(|e| Error::Network(e.to_string()))?;
+    let change_address = wallet
+        .change_address()
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))?;
+    let utxos = wallet
+        .utxos(None)
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))?
+        .ok_or_else(|| Error::Wallet("wallet reported no coverable utxos".to_string()))?;
+    let script_utxo: BTreeMap<Input, Output> = utxos
+        .into_iter()
+        .filter(|(_, o)| o.script().is_some())
+        .take(1)
+        .collect();
+    if script_utxo.is_empty() {
+        return Err(Error::Wallet(
+            "wallet holds no reference-script utxo to tear down".to_string(),
+        ));
+    }
+
+    let inputs = script_utxo.keys().map(|input| (input.clone(), None));
+    let mut tx: Transaction<ReadyForSigning> = Transaction::build(
+        &network_parameters.protocol_parameters,
+        &script_utxo,
+        |tx| {
+            tx.with_inputs(inputs.to_owned())
+                .with_change_strategy(ChangeStrategy::as_last_output(change_address.to_owned()))
+                .ok()
+        },
+    )
+    .map_err(|e| Error::Queue(e.to_string()))?;
+
+    let (vkey, sig) = wallet
+        .sign_tx(&tx)
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))?;
+    tx.add_witness(vkey, sig);
+    wallet
+        .submit(&tx)
+        .await
+        .map_err(|e| Error::Wallet(e.to_string()))
+}
+
+/// Not routed through a `Ctx`/queue: e.g. seeding a `subbit-claim` fee wallet.
+pub async fn send_payment<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+    address: cardano_sdk::Address<kind::Any>,
+    lovelace: u64,
+) -> Result<Hash<32>, Error> {
+    let output = Output::new(address, cardano_sdk::Value::new(lovelace));
+    build_sign_submit(wallet, network, vec![output]).await
+}
+
+/// E.g. fanning a wallet out into many UTxOs so a split batched `Open` has
+/// distinct inputs per sub-tx.
+pub async fn send_payments<W: Wallet>(
+    wallet: &mut W,
+    network: &str,
+    payments: Vec<(cardano_sdk::Address<kind::Any>, u64)>,
+) -> Result<Hash<32>, Error> {
+    let outputs = payments
+        .into_iter()
+        .map(|(address, lovelace)| Output::new(address, cardano_sdk::Value::new(lovelace)))
+        .collect();
+    build_sign_submit(wallet, network, outputs).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::{Arc, Mutex};
+
+    use cardano_sdk::{Credential, NetworkId, SigningKey, Value};
+    use floe_dto_http::health::{HealthResponse, MetricsResponse};
+    use floe_dto_http::query::{
+        ChainPoint, ReadDataRequest, ReadDataResponse, ReadTxRequest, ReadTxResponse,
+        ReadUtxosRequest, ReadUtxosResponse, SearchUtxosRequest, SearchUtxosResponse,
+    };
+    use floe_dto_http::submit::SubmitTxResponse;
+    use subbit_wallet::wallet::embedded::Embedded;
+
+    struct StubBackend {
+        utxos: SearchUtxosResponse,
+    }
+
+    impl floe_client::Backend for StubBackend {
+        async fn read_utxos(
+            &mut self,
+            _: ReadUtxosRequest,
+        ) -> floe_client::Result<ReadUtxosResponse> {
+            unimplemented!()
+        }
+        async fn search_utxos(
+            &mut self,
+            _: SearchUtxosRequest,
+        ) -> floe_client::Result<SearchUtxosResponse, floe_client::search_utxos::Error> {
+            Ok(self.utxos.clone())
+        }
+        async fn read_data(
+            &mut self,
+            _: ReadDataRequest,
+        ) -> floe_client::Result<Option<ReadDataResponse>> {
+            unimplemented!()
+        }
+        async fn read_tx(
+            &mut self,
+            _: ReadTxRequest,
+        ) -> floe_client::Result<Option<ReadTxResponse>> {
+            unimplemented!()
+        }
+        async fn submit_tx(
+            &mut self,
+            _: Vec<u8>,
+        ) -> floe_client::Result<SubmitTxResponse, floe_client::submit_tx::Error> {
+            Ok(SubmitTxResponse { r#ref: vec![] })
+        }
+        async fn get_health(&mut self) -> floe_client::Result<HealthResponse> {
+            unimplemented!()
+        }
+        async fn get_metrics(&mut self) -> floe_client::Result<MetricsResponse> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_builds_signs_and_submits_a_reference_script_tx() {
+        let signing_key = SigningKey::from([1u8; 32]);
+        let credential = Credential::from_key(Hash::<28>::new(signing_key.to_verification_key()));
+        let address: cardano_sdk::Address<kind::Any> =
+            cardano_sdk::Address::new(NetworkId::from(cardano_sdk::Network::Preprod), credential)
+                .into();
+
+        let utxo = floe_dto_http::query::Utxo {
+            txo_ref: floe_dto_http::query::TxoRef {
+                hash: [7u8; 32],
+                index: 0,
+            },
+            output: floe_dto_http::cardano::TxOutput {
+                address: floe_dto_http::query::Address(address.to_string().parse().unwrap()),
+                coin: 50_000_000,
+                assets: vec![],
+                datum: None,
+                script: None,
+            },
+            block_ref: ChainPoint::default(),
+            spent_by: None,
+        };
+        let backend = StubBackend {
+            utxos: SearchUtxosResponse {
+                items: vec![utxo],
+                ledger_tip: ChainPoint::default(),
+                next_token: None,
+            },
+        };
+        let mut wallet = Embedded::new(
+            backend,
+            signing_key,
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            None,
+        );
+
+        let hash = upload_reference_script(&mut wallet, "preprod", None)
+            .await
+            .expect("uploading the reference script should succeed with one plain fuel utxo");
+        assert_eq!(hash.to_string().len(), 64);
+    }
+
+    #[tokio::test]
+    async fn upload_targets_an_explicit_address_when_given() {
+        let signing_key = SigningKey::from([1u8; 32]);
+        let credential = Credential::from_key(Hash::<28>::new(signing_key.to_verification_key()));
+        let own_address: cardano_sdk::Address<kind::Any> =
+            cardano_sdk::Address::new(NetworkId::from(cardano_sdk::Network::Preprod), credential)
+                .into();
+        let other_credential = Credential::from_key(Hash::<28>::from([9u8; 28]));
+        let other_address: cardano_sdk::Address<kind::Any> = cardano_sdk::Address::new(
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            other_credential,
+        )
+        .into();
+
+        let utxo = floe_dto_http::query::Utxo {
+            txo_ref: floe_dto_http::query::TxoRef {
+                hash: [7u8; 32],
+                index: 0,
+            },
+            output: floe_dto_http::cardano::TxOutput {
+                address: floe_dto_http::query::Address(own_address.to_string().parse().unwrap()),
+                coin: 50_000_000,
+                assets: vec![],
+                datum: None,
+                script: None,
+            },
+            block_ref: ChainPoint::default(),
+            spent_by: None,
+        };
+        let backend = StubBackend {
+            utxos: SearchUtxosResponse {
+                items: vec![utxo],
+                ledger_tip: ChainPoint::default(),
+                next_token: None,
+            },
+        };
+        let mut wallet = Embedded::new(
+            backend,
+            signing_key,
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            None,
+        );
+
+        upload_reference_script(&mut wallet, "preprod", Some(other_address))
+            .await
+            .expect("uploading to an explicit address should still succeed");
+    }
+
+    #[tokio::test]
+    async fn teardown_reclaims_the_held_reference_script() {
+        let signing_key = SigningKey::from([1u8; 32]);
+        let credential = Credential::from_key(Hash::<28>::new(signing_key.to_verification_key()));
+        let address: cardano_sdk::Address<kind::Any> =
+            cardano_sdk::Address::new(NetworkId::from(cardano_sdk::Network::Preprod), credential)
+                .into();
+
+        let script_utxo = floe_dto_http::query::Utxo {
+            txo_ref: floe_dto_http::query::TxoRef {
+                hash: [8u8; 32],
+                index: 0,
+            },
+            output: floe_dto_http::cardano::TxOutput {
+                address: floe_dto_http::query::Address(address.to_string().parse().unwrap()),
+                coin: 5_000_000,
+                assets: vec![],
+                datum: None,
+                script: Some(floe_dto_http::cardano::Script {
+                    lang: floe_dto_http::cardano::ScriptLang::PlutusV3,
+                    cbor: VALIDATOR.script.script().to_vec(),
+                }),
+            },
+            block_ref: ChainPoint::default(),
+            spent_by: None,
+        };
+        let backend = StubBackend {
+            utxos: SearchUtxosResponse {
+                items: vec![script_utxo],
+                ledger_tip: ChainPoint::default(),
+                next_token: None,
+            },
+        };
+        let mut wallet = Embedded::new(
+            backend,
+            signing_key,
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            None,
+        );
+
+        let hash = teardown_reference_script(&mut wallet, "preprod")
+            .await
+            .expect("tearing down the one held reference-script utxo should succeed");
+        assert_eq!(hash.to_string().len(), 64);
+    }
+
+    /// Starts with `utxos` at `own_address`; each `submit` moves the chain on
+    /// (inputs spent, change created) so the `Mule` sees it land.
+    struct SweepWallet {
+        own_address: cardano_sdk::Address<kind::Any>,
+        signing_key: SigningKey,
+        utxos: BTreeMap<Input, Output>,
+        submitted: Arc<Mutex<Vec<Transaction<ReadyForSigning>>>>,
+        spent: subbit_wallet::testing::Spent,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct SweepError(String);
+
+    impl subbit_wallet::Classify for SweepError {
+        fn rejection(&self) -> floe_client::Rejection {
+            floe_client::Rejection::Refused
+        }
+    }
+
+    impl Wallet for SweepWallet {
+        type Error = SweepError;
+
+        fn network_id(&self) -> impl Future<Output = Result<NetworkId, Self::Error>> {
+            std::future::ready(Ok(NetworkId::from(cardano_sdk::Network::Preprod)))
+        }
+
+        fn change_address(
+            &self,
+        ) -> impl Future<Output = Result<cardano_sdk::Address<kind::Any>, Self::Error>> {
+            std::future::ready(Ok(self.own_address.clone()))
+        }
+
+        fn utxos(
+            &mut self,
+            _value: Option<Value<u64>>,
+        ) -> impl Future<Output = Result<Option<BTreeMap<Input, Output>>, Self::Error>> {
+            std::future::ready(Ok(Some(self.utxos.clone())))
+        }
+
+        fn sign_tx(
+            &self,
+            tx: &Transaction<ReadyForSigning>,
+        ) -> impl Future<
+            Output = Result<(cardano_sdk::VerificationKey, cardano_sdk::Signature), Self::Error>,
+        > {
+            let verification_key = self.signing_key.to_verification_key();
+            let sig = self.signing_key.sign(tx.id());
+            std::future::ready(Ok((verification_key, sig)))
+        }
+
+        fn submit(
+            &mut self,
+            tx: &Transaction<ReadyForSigning>,
+        ) -> impl Future<Output = Result<Hash<32>, Self::Error>> {
+            self.submitted.lock().unwrap().push(tx.clone());
+            self.spent.spend_all(tx.inputs(), tx.id());
+            self.utxos = tx
+                .outputs()
+                .enumerate()
+                .filter(|(_, o)| o.address() == &self.own_address)
+                .map(|(ix, o)| (Input::new(tx.id(), ix as u64), o))
+                .collect();
+            std::future::ready(Ok(Hash::from([0u8; 32])))
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_leaves_margin_behind_instead_of_draining_the_wallet() {
+        let signing_key = SigningKey::from([1u8; 32]);
+        let credential = Credential::from_key(Hash::<28>::new(signing_key.to_verification_key()));
+        let own_address: cardano_sdk::Address<kind::Any> =
+            cardano_sdk::Address::new(NetworkId::from(cardano_sdk::Network::Preprod), credential)
+                .into();
+        let other_credential = Credential::from_key(Hash::<28>::from([9u8; 28]));
+        let target: cardano_sdk::Address<kind::Any> = cardano_sdk::Address::new(
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            other_credential,
+        )
+        .into();
+
+        let utxo_input = Input::new(Hash::from([7u8; 32]), 0);
+        let utxo_output = Output::new(own_address.clone(), Value::new(50_000_000));
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let spent = subbit_wallet::testing::Spent::default();
+        let wallet = SweepWallet {
+            own_address: own_address.clone(),
+            signing_key,
+            utxos: BTreeMap::from([(utxo_input, utxo_output)]),
+            submitted: submitted.clone(),
+            spent: spent.clone(),
+        };
+
+        let margin = 5_000_000;
+        let mut wallet = Mule::new(
+            wallet,
+            spent,
+            Policy::DEFAULT,
+            subbit_wallet::Clock::manual(),
+        );
+        let batches = sweep(&mut wallet, "preprod", target.clone(), 10, margin)
+            .await
+            .expect("sweeping one plain utxo above margin should succeed");
+        assert_eq!(batches, 1);
+
+        let txs = submitted.lock().unwrap();
+        assert_eq!(txs.len(), 1);
+        let tx = &txs[0];
+        let outputs: Vec<Output> = tx.outputs().collect();
+
+        let to_target: u64 = outputs
+            .iter()
+            .filter(|o| o.address() == &target)
+            .map(|o| o.value().lovelace())
+            .sum();
+        let left_behind: u64 = outputs
+            .iter()
+            .filter(|o| o.address() == &own_address)
+            .map(|o| o.value().lovelace())
+            .sum();
+
+        assert_eq!(
+            to_target,
+            50_000_000 - margin,
+            "target should receive exactly balance - margin, not the whole balance"
+        );
+        assert!(
+            left_behind > 0,
+            "the wallet should keep roughly `margin` behind at its own address instead of \
+             sweeping everything to `target`"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_without_a_held_reference_script_errors() {
+        let signing_key = SigningKey::from([1u8; 32]);
+        let backend = StubBackend {
+            utxos: SearchUtxosResponse {
+                items: vec![],
+                ledger_tip: ChainPoint::default(),
+                next_token: None,
+            },
+        };
+        let mut wallet = Embedded::new(
+            backend,
+            signing_key,
+            NetworkId::from(cardano_sdk::Network::Preprod),
+            None,
+        );
+
+        assert!(
+            teardown_reference_script(&mut wallet, "preprod")
+                .await
+                .is_err()
+        );
+    }
+}

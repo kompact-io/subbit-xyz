@@ -29,7 +29,7 @@ impl Arbitrary for SignIou {
     fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
         (any::<[u8; 32]>(), any::<Vec<u8>>(), any::<u64>())
             .prop_map(|(key, tag_bytes, amount)| {
-                let tag = subbit_core::Tag::from(tag_bytes); // swap for your actual constructor
+                let tag = subbit_core::Tag::from(tag_bytes);
                 SignIou { key, tag, amount }
             })
             .boxed()
@@ -177,8 +177,23 @@ proptest! {
         alt_tag_bytes: Vec<u8>,
         alt_sig_bytes: [u8; SIGNATURE_LENGTH],
     ) {
-        let corrupted = sign_iou.to_verify()
-            .corrupt_field(field, alt_seed, alt_tag_bytes, alt_sig_bytes);
+        let verify = sign_iou.to_verify();
+        // Alt values are independent, so can collide with the original (most often for
+        // `Vec<u8>`/`Tag`, which shrink toward empty); reject those.
+        match field {
+            Field::Key => prop_assume!(
+                subbit_core::VerifyingKey::from(ed25519::keypair(&alt_seed).1) != verify.key
+            ),
+            Field::Tag => prop_assume!(
+                subbit_core::Tag::from(alt_tag_bytes.clone()) != verify.tag
+            ),
+            Field::Signature => prop_assume!(
+                subbit_core::Signature::from(alt_sig_bytes) != verify.signature
+            ),
+            // `wrapping_add(1)` always differs from the original.
+            Field::Amount => {}
+        }
+        let corrupted = verify.corrupt_field(field, alt_seed, alt_tag_bytes, alt_sig_bytes);
         prop_assert!(iou_verify_fn().eval_false(&corrupted));
     }
 }

@@ -1,0 +1,13 @@
+# Written by `subbit-gate-setup setup`: a re-run keeps values, not comments. Wiring
+# (listeners, URLs, the db path) is the deployer's, as env.
+
+change_address = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
+network = "preprod"
+ref_script_host = "addr_test1vrryg674f9z04003cfdp2sxu8w7673xxx6kye7vq83t4euqd4wumz"
+wallet_key_file = "secrets/claim-wallet.key"
+
+[floe]
+endpoint = "https://grpc.floe.kompact.io"
+
+[keyring.keys]
+provider_file = "secrets/provider.key"

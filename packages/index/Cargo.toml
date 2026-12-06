@@ -5,7 +5,6 @@ documentation.workspace = true
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-homepage.workspace = true
 license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
@@ -17,34 +16,60 @@ path = "src/lib.rs"
 [[bin]]
 name = "mock-index"
 path = "src/bin/mock.rs"
+required-features = ["server"]
 
 [[bin]]
-name = "naive-index"
-path = "src/bin/naive.rs"
+name = "subbit-index"
+path = "src/main.rs"
+required-features = ["server"]
+
+[features]
+default = ["server"]
+# Everything the binaries need: the http server, every Floe scheme (chosen
+# by config at runtime), and the mock/fake servers.
+server = [
+  "dep:tokio",
+  "dep:axum",
+  "dep:clap",
+  "dep:subbit-config",
+  "subbit-telemetry/http",
+  "floe-client/grpc",
+  "floe-client/http-json",
+  "floe-client/http-cbor",
+]
 
 [dependencies]
+subbit-build-info.workspace = true
 anyhow.workspace = true
-clap.workspace = true
-tokio = { workspace = true, features = ["time"] }
-reqwest.workspace = true
+clap = { workspace = true, optional = true }
+tokio = { workspace = true, features = [
+  "time",
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "sync",
+], optional = true }
+axum = { workspace = true, optional = true }
 minicbor = { workspace = true, features = ["alloc", "derive"] }
+futures-util.workspace = true
 hex = { workspace = true, features = ["alloc", "serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-csv.workspace = true
-toml.workspace = true
-url.workspace = true
 
-subbit-config = { workspace = true, features = ["clap"] }
+subbit-config = { workspace = true, features = ["clap"], optional = true }
+subbit-telemetry.workspace = true
 subbit-core = { workspace = true, features = ["serde"] }
-subbit-tx = { workspace = true, features = ["serde"] }
-cardano-sdk.workspace = true
-cardano-connector-direct.workspace = true
-cardano-connector.workspace = true
-futures = "0.3.34"
+subbit-l1-dto = { workspace = true, features = ["serde"] }
+subbit-floe = { workspace = true, features = ["subbit"] }
+floe-client = { workspace = true, default-features = false }
+floe-dto-http = { workspace = true, features = ["json"] }
+subbit-index-dto-http = { workspace = true, features = ["json", "cbor"] }
+
+[dev-dependencies]
+amaru-kernel.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
 subbit-build-info.workspace = true

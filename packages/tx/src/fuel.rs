@@ -2,12 +2,8 @@ use cardano_sdk::{Input, Output, Value};
 
 use crate::Utxos;
 
-/// Greedy utxo selection to cover a target value.
-///
-/// Repeatedly selects the utxo that best covers the remaining need,
-/// preferring utxos that satisfy scarce native tokens over raw lovelace.
-/// Returns the minimal set of inputs needed, or an error if the wallet
-/// cannot cover the target.
+/// Greedy: repeatedly takes the utxo that best covers the remaining need,
+/// preferring native-token coverage over lovelace.
 pub fn select(utxos: &Utxos, amount: &Value<u64>) -> Result<Vec<Input>, SelectError> {
     let mut remaining = amount.clone();
     let mut total = Value::new(0);
@@ -33,9 +29,7 @@ pub fn select(utxos: &Utxos, amount: &Value<u64>) -> Result<Vec<Input>, SelectEr
     Ok(selected)
 }
 
-/// Score a candidate utxo by how well it covers the remaining need.
-/// (asset_hits, lovelace) — lexicographic: prefer utxos covering more
-/// needed token types, tiebreak by lovelace contribution.
+/// Lexicographic (needed token types covered, lovelace contributed).
 fn coverage(candidate: &Value<u64>, remaining: &Value<u64>) -> (usize, u64) {
     let mut asset_hits = 0;
 
@@ -53,7 +47,7 @@ fn coverage(candidate: &Value<u64>, remaining: &Value<u64>) -> (usize, u64) {
     (asset_hits, ada)
 }
 
-/// Missing from Value.
+/// Missing from `Value`.
 pub fn saturating_sub_value(a: &Value<u64>, b: &Value<u64>) -> Value<u64> {
     let lovelace = a.lovelace().saturating_sub(b.lovelace());
     let mut remaining_assets = a.assets().clone();

@@ -1,0 +1,34 @@
+[package]
+name = "subbit-wallet"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["serde"]
+# `testing::Spent`, a scripted Floe backend, for downstream tests.
+testing = []
+# `Clock::tokio()`: the real clock, sleeping with tokio.
+tokio = ["dep:tokio"]
+serde = ["dep:serde", "cardano-sdk/serde", "subbit-tx/serde"]
+
+[dependencies]
+cardano-sdk = { workspace = true }
+subbit-tx = { workspace = true }
+floe-client = { workspace = true }
+subbit-floe = { workspace = true, features = ["submit"] }
+floe-dto-http = { workspace = true, features = ["json"] }
+serde = { workspace = true, optional = true }
+serde_json.workspace = true
+thiserror.workspace = true
+web-time.workspace = true
+tokio = { workspace = true, features = ["time"], optional = true }
+toml.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

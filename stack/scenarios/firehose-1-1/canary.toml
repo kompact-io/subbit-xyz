@@ -1,0 +1,54 @@
+# Canary firehose, by-id: 10 flat-out consumers, one spend in flight each (window 1), all
+# spawned in round 1, each spending through 4 Adds and many claim Subs.
+# Layered over the network's base (`stack/<network>/canary.toml`): keys, network, Floe.
+#
+# Window 1 keeps the stamp in by-id mode: every spend carries its own signed IOU, so one
+# ed25519 verify per spend. This is the firehose bench's ById workload, the gate's real
+# cost (~23k/s on one physical core, results.md section 1). The pipelined counterpart is
+# firehose-8-8.toml.
+#
+# Same money flux as firehose-8-8, so the same lifetime and Add/Sub cadence. A by-id
+# consumer is latency-bound at roughly 2.2-2.3k spends/s (10 of them saturate the gate),
+# about a third of a pipelined one's ~6.6k/s. To keep ~0.033 ADA/s each, a spend costs
+# about 3x as much: levels `i` (5) and `v` (25) are drawn uniformly, mean 15 lovelace
+# (`gate.toml`). ~2.3k/s x 15 = ~0.035 ADA/s:
+#   deposit 20 ADA + 4 Adds x 10 ADA = 60 ADA paid in; closes with ~8 ADA left,
+#   so ~52 ADA spent, ~1,500-1,800 s. Adds land about every 300-350 s.
+# The per-consumer rate is an estimate: if the run is far off, retune `levels`.
+#
+# No `cutoff_frac`: it is a fraction of the deposit fixed at spawn, so it would stop the
+# loop before any Add could extend it.
+
+elapse_margin_secs = 120
+max_loop_time_secs = 3000
+scan_consumers = 64
+round_secs = 10
+max_rounds = 3
+drain_grace_rounds = 200
+
+[personas.byid_vanilla]
+deposit = [20_000_000, 20_000_000]
+x402 = 0.0
+adds = [4, 4]
+add_frac = [0.5, 0.5]
+add_below = [8_000_000, 8_000_000]
+levels = ["i", "v"]
+behaviour = { paced = { every_ms = [0, 0] } }
+pipeline = [1, 1]
+
+[personas.byid_x402]
+deposit = [20_000_000, 20_000_000]
+x402 = 1.0
+adds = [4, 4]
+add_frac = [0.5, 0.5]
+add_below = [8_000_000, 8_000_000]
+levels = ["i", "v"]
+behaviour = { paced = { every_ms = [0, 0] } }
+pipeline = [1, 1]
+
+[spawn]
+mix = { byid_vanilla = 1, byid_x402 = 1 }
+target_live = 10
+total = 10
+expected_lifetime_rounds = 1
+max_per_round = 10

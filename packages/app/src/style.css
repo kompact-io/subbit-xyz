@@ -1,0 +1,1286 @@
+/* Plain, in the spirit of subbit.xyz: monospace, black on white, thin rules. */
+:root {
+  color-scheme: light dark;
+  /* Button heights (an icon-only button is as wide as it is high) and icon sizes. */
+  --btn-h: 2.25rem;
+  --btn-h-sm: 1.75rem;
+  --ic: 1em; /* beside text, and inline glyph controls */
+  --ic-lg: 1.25rem; /* standalone: the header's status, the phone tab bar */
+  --bg: #fff;
+  --fg: #111;
+  --dim: #6b7280;
+  --line: #d1d5db;
+  --accent: #111;
+  --ok: #15803d;
+  --warn: #b45309;
+  --bad: #b91c1c;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111;
+    --fg: #eee;
+    --dim: #9ca3af;
+    --line: #333;
+    --accent: #eee;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 var(--mono);
+}
+hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0;
+}
+h2 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+h3 {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin: 0.75rem 0 0.25rem;
+}
+a {
+  color: inherit;
+}
+.dim,
+small {
+  color: var(--dim);
+}
+.err {
+  color: var(--bad);
+}
+.unknown {
+  color: var(--dim);
+  opacity: 0.6;
+  font-style: italic;
+}
+.good {
+  color: var(--ok);
+}
+.pending {
+  color: var(--warn);
+}
+.terminal,
+.final {
+  color: var(--dim);
+}
+.mono {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.grow {
+  flex: 1;
+}
+
+.page {
+  max-width: 1024px;
+  margin: 0 auto;
+  padding: 0 0.75rem calc(1rem + env(safe-area-inset-bottom));
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 0;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  text-decoration: none;
+  font-weight: 600;
+  margin-right: auto;
+}
+.brand img {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+#conn {
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+footer {
+  padding: 0.5rem 0;
+  font-size: 0.85rem;
+}
+.banner {
+  margin: 0.5rem 0 0;
+  padding: 0.35rem 0.6rem;
+  border: 1px dashed var(--fg);
+}
+[data-mode="setup"] header {
+  border-left: 3px solid var(--fg);
+  padding-left: 0.5rem;
+}
+
+nav {
+  display: flex;
+  gap: 0.25rem;
+  overflow-x: auto;
+  margin: 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+nav button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  padding: 0.4rem 0.8rem;
+  color: var(--dim);
+}
+nav button.on {
+  color: var(--fg);
+  border-color: var(--fg);
+}
+
+section {
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--line);
+}
+section:last-child {
+  border-bottom: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0.4rem 0;
+}
+input,
+select,
+textarea,
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0.4rem 0.6rem;
+  min-height: 2.25rem;
+}
+input,
+select {
+  min-width: 0;
+  flex: 1 1 100%;
+  font-size: 16px;
+} /* 16px stops iOS zooming on focus */
+input[type="checkbox"] {
+  flex: none;
+  min-height: 0;
+  width: 1.1rem;
+  height: 1.1rem;
+}
+input[type="file"] {
+  border: 0;
+  padding-left: 0;
+}
+textarea {
+  width: 100%;
+}
+label {
+  display: block;
+  margin: 0.4rem 0;
+}
+label > input,
+label > select {
+  display: block;
+  margin-top: 0.2rem;
+  width: 100%;
+}
+label.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.2rem 0.75rem 0.2rem 0;
+}
+label.check > input {
+  margin: 0;
+  width: 1.1rem;
+}
+button {
+  cursor: pointer;
+  flex: none;
+  min-height: var(--btn-h);
+}
+/* An icon and its label: centred, one gap between. With no visible label (none
+   given, or "icons only") the button is square and the icon in its middle. */
+button:has(> .ic) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35em;
+}
+button:has(> .ic):not(:has(> .lbl)),
+[data-icons="only"] button:has(> .ic) {
+  min-width: var(--btn-h);
+  padding-inline: 0;
+}
+button.small:has(> .ic):not(:has(> .lbl)),
+[data-icons="only"] button.small:has(> .ic) {
+  min-width: var(--btn-h-sm);
+}
+/* Chromeless controls (glyphs inside text, the header's status) size to their icon. */
+button:is(.quiet, .info-btn, .conn, .close, .link, .copy) {
+  min-width: 0;
+  min-height: 0;
+}
+button:hover:not(:disabled) {
+  border-color: var(--fg);
+}
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+button.primary {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+button.small {
+  padding: 0 0.5rem;
+  min-height: var(--btn-h-sm);
+  font-size: 0.85rem;
+}
+button.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  min-height: 0;
+  text-decoration: underline;
+}
+button.danger {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.5rem 0;
+}
+.chips button {
+  padding-block: 0;
+  min-height: var(--btn-h-sm);
+}
+.chips button.on {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+.tiles {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+button.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  text-align: left;
+  width: 100%;
+  padding: 0.75rem;
+}
+
+dl.kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.25rem 0.75rem;
+  margin: 0.4rem 0;
+}
+dl.kv dt {
+  color: var(--dim);
+}
+dl.kv dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+ul.items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+ul.items li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid var(--line);
+}
+ul.items li:last-child {
+  border-bottom: 0;
+}
+ul.items .t {
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  border: 1px solid var(--line);
+  padding: 0.5rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0.4rem 0;
+}
+details {
+  margin: 0.5rem 0;
+}
+summary {
+  cursor: pointer;
+  color: var(--dim);
+  padding: 0.25rem 0;
+}
+#log div {
+  padding: 0.2rem 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+dialog {
+  border: 1px solid var(--fg);
+  background: var(--bg);
+  color: var(--fg);
+  padding: 1rem;
+  width: min(30rem, calc(100vw - 1.5rem));
+  max-height: 90vh;
+  overflow: auto;
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.4);
+}
+/* While a dialog is open only the dialog scrolls: the page stays put, and a
+   scroll that reaches the dialog's end does not carry on to the page. */
+:root:has(dialog[open]) {
+  overflow: hidden;
+}
+dialog {
+  overscroll-behavior: contain;
+}
+
+/* Phone: tables become stacked cards, labels from data-label. */
+table,
+tbody,
+tr,
+td {
+  display: block;
+}
+thead {
+  display: none;
+}
+table {
+  width: 100%;
+  font-size: 0.9rem;
+  margin: 0.5rem 0;
+}
+tr {
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+td {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.15rem 0;
+  min-width: 0;
+}
+td[data-label]::before {
+  content: attr(data-label);
+  flex: none;
+  color: var(--dim);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+}
+td .v {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+td.act button {
+  margin-right: 0.4rem;
+}
+td.act {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  padding-top: 0.4rem;
+}
+th {
+  text-align: left;
+  color: var(--dim);
+  font-weight: 500;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+}
+
+@media (min-width: 720px) {
+  input,
+  select {
+    flex: 1 1 10rem;
+    font-size: inherit;
+  }
+  label > input,
+  label > select {
+    max-width: none;
+  }
+  input,
+  select,
+  textarea {
+    min-height: 0;
+    padding: 0.3rem 0.6rem;
+  }
+  button {
+    padding-block: 0;
+  }
+  table {
+    display: table;
+    border-collapse: collapse;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tbody {
+    display: table-row-group;
+  }
+  tr {
+    display: table-row;
+    padding: 0;
+    border: 0;
+  }
+  th,
+  td {
+    padding: 0.35rem 0.6rem 0.35rem 0;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
+  }
+  td {
+    display: table-cell;
+  }
+  td[data-label]::before {
+    content: none;
+  }
+  td .v {
+    text-align: left;
+  }
+  .tiles {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+button.tile.on {
+  border-color: var(--fg);
+  box-shadow: inset 0 0 0 1px var(--fg);
+}
+.steps {
+  margin: 0 0 0.75rem;
+}
+.wizard {
+  border: 1px solid var(--line);
+  padding: 0.75rem;
+  margin: 0.75rem 0;
+}
+.wizard .row:last-child {
+  margin-top: 1rem;
+}
+code {
+  font-family: var(--mono);
+}
+
+/* Phone: the nav is a fixed bar at the bottom, in thumb reach. */
+@media (max-width: 719px) {
+  .page {
+    padding-bottom: calc(4rem + env(safe-area-inset-bottom));
+  }
+  #tabs {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 10;
+    margin: 0;
+    background: var(--bg);
+    border-top: 1px solid var(--line);
+    border-bottom: 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  #tabs button {
+    flex: 1 0 auto;
+    min-height: 3rem;
+    border-bottom: 0;
+    border-top: 2px solid transparent;
+  }
+  #tabs button.on {
+    border-top-color: var(--fg);
+  }
+}
+
+/* icons, info tips, the cog */
+.ic {
+  display: inline-block;
+  width: var(--ic);
+  height: var(--ic);
+  vertical-align: -0.125em;
+  flex: none;
+}
+.info {
+  display: inline;
+  font-weight: normal;
+}
+button.info-btn {
+  border: 0;
+  background: none;
+  padding: 0 0.15rem;
+  min-height: 0;
+  color: var(--dim);
+  line-height: 1;
+  vertical-align: baseline;
+}
+button.info-btn:hover {
+  color: var(--fg);
+}
+.tip {
+  display: block;
+  margin: 0.25rem 0;
+  padding-left: 0.5rem;
+  border-left: 2px solid var(--line);
+  font-size: 0.85rem;
+}
+nav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+@media (max-width: 719px) {
+  #tabs button {
+    flex-direction: column;
+    gap: 0.1rem;
+    font-size: 0.75rem;
+    padding: 0.4rem 0.6rem;
+  }
+  #tabs button .ic {
+    width: var(--ic-lg);
+    height: var(--ic-lg);
+  }
+}
+
+/* keyboard focus, update banner, boot */
+:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-offset: 0;
+}
+.banner.update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  justify-content: space-between;
+}
+.boot {
+  padding: 2rem 0.75rem;
+  text-align: center;
+  color: var(--dim);
+  font: 14px/1.5 var(--mono);
+}
+
+ol.steps-list {
+  list-style: none;
+  margin: 0.25rem 0;
+  padding: 0;
+}
+ol.steps-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+}
+ol.steps-list li.done {
+  color: var(--dim);
+}
+ol.steps-list li.done .ic {
+  color: var(--ok);
+}
+ol.steps-list .t {
+  flex: 1 1 12rem;
+}
+
+/* Settings is a nav item; its sections are a second strip under the header. */
+#sections {
+  display: flex;
+  gap: 0.25rem;
+  overflow-x: auto;
+  margin: 0 0 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+#sections button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  padding: 0.4rem 0.8rem;
+  color: var(--dim);
+  white-space: nowrap;
+}
+#sections button.on {
+  color: var(--fg);
+  border-bottom-color: var(--fg);
+}
+nav .count {
+  margin-left: 0.15rem;
+}
+/* "Icons only": every label goes (see icons.js); the queue count stays a badge. */
+[data-icons="only"] .lbl {
+  display: none;
+}
+[data-icons="only"] nav .count {
+  font-size: 0.75rem;
+  margin: 0;
+}
+@media (max-width: 719px) {
+  [data-icons="only"] #tabs button {
+    min-height: 2.75rem;
+  }
+}
+
+.banner.warn {
+  border-style: solid;
+  border-color: var(--warn);
+  color: var(--fg);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* a channel's earlier lines */
+tr.subline td {
+  color: var(--dim);
+  font-size: 0.85rem;
+}
+@media (min-width: 720px) {
+  tr.subline td {
+    padding-left: 1.5rem;
+  }
+}
+
+/* toasts */
+.toasts {
+  /* Rendered inside an open modal dialog when there is one (`toastHost`):
+     neutral box, fixed to the viewport either way. */
+  margin: 0;
+  padding: 0;
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  pointer-events: none;
+  left: 0.75rem;
+  right: 0.75rem;
+  bottom: calc(4.5rem + env(safe-area-inset-bottom));
+  align-items: stretch;
+}
+@media (min-width: 720px) {
+  .toasts {
+    left: auto;
+    right: 1rem;
+    bottom: 1rem;
+    width: min(24rem, calc(100vw - 2rem));
+  }
+}
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.5rem 0.6rem 0.5rem 0.75rem;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--fg);
+  border-left-width: 4px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.18);
+  font-size: 0.9rem;
+}
+.toast.success {
+  border-left-color: var(--ok);
+}
+.toast.error {
+  border-color: var(--bad);
+  border-left-color: var(--bad);
+}
+.toast .msg {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.toast .count {
+  color: var(--dim);
+  font-size: 0.8rem;
+}
+.toast button.close {
+  border: 0;
+  background: none;
+  padding: 0.2rem;
+  line-height: 0;
+  color: var(--dim);
+}
+.toast button.close:hover {
+  color: var(--fg);
+}
+.toast-enter-active,
+.toast-leave-active {
+  transition:
+    opacity 0.18s,
+    transform 0.18s;
+}
+.toast-enter-from,
+.toast-leave-to {
+  opacity: 0;
+  transform: translateY(0.5rem);
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-enter-active,
+  .toast-leave-active {
+    transition: none;
+  }
+}
+
+/* click-to-copy */
+.copy {
+  cursor: copy;
+  border-radius: 3px;
+}
+button.copy {
+  border: 0;
+  background: none;
+  padding: 0;
+  min-height: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+.copy:hover {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+.copy.copied {
+  animation: copy-pop 0.6s ease-out;
+}
+@keyframes copy-pop {
+  0% {
+    transform: scale(1);
+    background: color-mix(in srgb, var(--ok) 45%, transparent);
+  }
+  25% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+    background: transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .copy.copied {
+    animation: copy-flash 0.6s;
+  }
+  @keyframes copy-flash {
+    from {
+      background: color-mix(in srgb, var(--ok) 45%, transparent);
+    }
+    to {
+      background: transparent;
+    }
+  }
+}
+
+button.off {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+/* Sortable column headers: look like headers, not links. */
+th button.link {
+  text-decoration: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+/* A muted icon-only control: no border, dim, full contrast on hover/focus.
+   For secondary toggles that sit inside data (a tag's text/hex flip). */
+button.quiet {
+  position: relative;
+  border: 0;
+  background: none;
+  padding: 0 0.2rem;
+  min-height: 0;
+  line-height: 1;
+  color: var(--dim);
+  opacity: 0.45;
+}
+button.quiet:hover,
+button.quiet:focus-visible {
+  opacity: 1;
+  color: var(--fg);
+}
+/* the channel overrides the global default: a little stronger, with a dot */
+button.quiet.set {
+  opacity: 0.8;
+}
+button.quiet.set::after {
+  content: "";
+  position: absolute;
+  top: -0.1rem;
+  right: -0.05rem;
+  width: 0.3rem;
+  height: 0.3rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+/* toggle first, then the tag: tags line up in a column */
+.tagcell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+/* a dialog with more to show (channel details) */
+dialog.wide {
+  width: min(56rem, calc(100vw - 1.5rem));
+}
+/* The channel page: a back link, then the legend button. */
+.channel-page .head {
+  display: flex;
+  align-items: center;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.channel-page ul.picks {
+  list-style: none;
+  padding: 0;
+}
+section.start h2 {
+  display: flex;
+  align-items: center;
+}
+section.start h2 .dismiss {
+  margin-left: auto;
+}
+.detail .head-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 0.25rem;
+}
+.detail .head-actions .ic {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+.detail dl.legend {
+  font-size: 0.85rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.detail section.line {
+  padding: 0.25rem 0 0;
+  border-bottom: 0;
+}
+.detail section.line h3 {
+  font-weight: 600;
+}
+
+/* Channel details: each line a timeline of steps, newest first. */
+.detail .who {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: baseline;
+  padding: 0.5rem 0 0.25rem;
+}
+.detail .who .can b {
+  font-weight: 600;
+  margin-left: 0.3rem;
+}
+.detail details.keys > summary {
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+.detail dl.small,
+.detail .small {
+  font-size: 0.8rem;
+}
+ol.tl {
+  list-style: none;
+  margin: 0.25rem 0 0.5rem;
+  padding: 0 0 0 0.9rem;
+  border-left: 2px solid var(--line);
+}
+ol.tl.inner {
+  margin: 0.25rem 0 0.25rem 0.4rem;
+}
+ol.tl > li {
+  margin: 0;
+}
+ol.tl .stage {
+  margin: 0.6rem 0 0.1rem -1.35rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+details.step > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.2rem 0;
+  cursor: pointer;
+  list-style: none;
+}
+details.step > summary::-webkit-details-marker {
+  display: none;
+}
+details.step .sym {
+  display: inline-block;
+  width: 1.1rem;
+  margin-left: -1.55rem;
+  text-align: center;
+  background: var(--bg);
+  font-weight: 700;
+}
+/* Adds and subs are what a line is mostly about: make them stand out. */
+details.step.add .sym,
+details.step.add .delta {
+  color: var(--ok);
+}
+details.step.sub .sym,
+details.step.sub .delta {
+  color: var(--warn);
+}
+details.step .delta,
+details.step .count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+details.step .name {
+  text-transform: capitalize;
+}
+details.step .bal,
+details.step .when,
+details.step .pend {
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+details.step > dl.kv {
+  margin: 0.1rem 0 0.4rem;
+}
+a.ext {
+  margin-left: 0.35rem;
+  color: var(--dim);
+  vertical-align: middle;
+}
+a.ext:hover,
+a.ext:focus-visible {
+  color: var(--fg);
+}
+a.ext .ic {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+.detail dl.info {
+  font-size: 0.85rem;
+  padding: 0.25rem 0;
+}
+.detail details.view-settings {
+  font-size: 0.85rem;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.detail details.view-settings > summary {
+  cursor: pointer;
+}
+.detail details.view-settings label {
+  display: block;
+  margin: 0.25rem 0;
+}
+/* Help behind a (?): the text under it while open, just the (?) when folded. */
+.help {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.35rem;
+  margin: 0.1rem 0 0.4rem;
+}
+.help > p {
+  margin: 0;
+}
+.help:not(.open) {
+  margin: 0;
+}
+/* Connection status in the header: one icon each, coloured by state. */
+#conn {
+  display: inline-flex;
+  gap: 0.15rem;
+  margin-left: 0.6rem;
+  vertical-align: middle;
+}
+button.conn {
+  border: 0;
+  background: none;
+  padding: 0.1rem;
+  min-height: 0;
+  line-height: 0;
+  cursor: pointer;
+}
+button.conn .ic {
+  width: var(--ic-lg);
+  height: var(--ic-lg);
+}
+button.conn.none {
+  color: var(--line);
+}
+button.conn.checking {
+  color: var(--warn);
+}
+button.conn.ok {
+  color: var(--ok);
+}
+button.conn.ko {
+  color: var(--bad);
+}
+/* The status icons sit right after the title, on its line. */
+/* A titled help: the setting, its (?) beside it, the text underneath. */
+.help.titled {
+  display: block;
+  margin: 0.4rem 0;
+}
+.help-head {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.35rem;
+}
+.help.titled .help-head > label {
+  flex: 1 1 auto;
+  margin: 0;
+}
+.help.titled .help-head > label.check {
+  flex: 0 1 auto;
+}
+.help.titled .help-head > .info-btn {
+  margin-bottom: 0.45rem;
+}
+.help.titled .help-head > label.check + .info-btn {
+  margin-bottom: 0;
+  align-self: center;
+}
+.help.titled > p {
+  margin: 0.15rem 0 0;
+}
+
+/* Checkboxes in the house style: a plain square, ticked in the text colour. */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--fg);
+  background: var(--bg);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+}
+input[type="checkbox"]::before {
+  content: "";
+  width: 0.65rem;
+  height: 0.65rem;
+  transform: scale(0);
+  background: var(--fg);
+  clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+}
+input[type="checkbox"]:checked::before {
+  transform: scale(1);
+}
+input[type="checkbox"]:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* Selects: no native rounded chrome; a plain caret. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 1.8rem;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--fg) 50%),
+    linear-gradient(135deg, var(--fg) 50%, transparent 50%);
+  background-position:
+    calc(100% - 0.9rem) 55%,
+    calc(100% - 0.6rem) 55%;
+  background-size: 0.3rem 0.3rem;
+  background-repeat: no-repeat;
+}
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Numbers in columns: right-aligned, digits lined up. */
+th.num,
+td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+td.num .unit {
+  font-size: 0.8em;
+}
+td.empty {
+  display: none;
+}
+@media (min-width: 720px) {
+  td.empty {
+    display: table-cell;
+  }
+}
+
+/* Label/value pairs that flow into columns, so short facts share a line. */
+dl.pairs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+  gap: 0.2rem 1.5rem;
+  margin: 0.4rem 0;
+}
+dl.pairs > div {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  min-width: 0;
+}
+dl.pairs dt {
+  flex: none;
+  color: var(--dim);
+}
+dl.pairs dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A timeline row in fixed columns (like tab stops): step, funds, subbed,
+   note, confirmations, when. The header row of a line uses the same. */
+.cols {
+  --c1: 7.5rem;
+  --cn: 6.5rem;
+  display: grid;
+  grid-template-columns: var(--c1) var(--cn) var(--cn) 1fr auto 6.5rem;
+  align-items: baseline;
+  column-gap: 0.75rem;
+}
+details.step > summary.cols {
+  display: grid;
+}
+.cols .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+.cols .note,
+.cols .pend {
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.cols .when {
+  text-align: right;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.cols .what {
+  white-space: nowrap;
+}
+.cols .what .count {
+  margin-left: 0.4rem;
+}
+.tl-head {
+  font-size: 0.75rem;
+  padding: 0 0 0 calc(0.9rem + 2px);
+  margin-top: 0.25rem;
+}
+/* A folded run nests further right: shrink its first column to keep the
+   other columns lined up. */
+ol.tl.inner .cols {
+  grid-template-columns:
+    calc(var(--c1) - 0.4rem - 0.9rem - 2px) var(--cn) var(--cn)
+    1fr auto 6.5rem;
+}
+details.step > dl.pairs {
+  margin: 0.1rem 0 0.4rem;
+}
+@media (max-width: 560px) {
+  .cols {
+    --c1: 5.5rem;
+    --cn: 4.75rem;
+    grid-template-columns: var(--c1) var(--cn) var(--cn) 0 auto minmax(0, 1fr);
+    column-gap: 0.4rem;
+  }
+  ol.tl.inner .cols {
+    grid-template-columns:
+      calc(var(--c1) - 0.4rem - 0.9rem - 2px) var(--cn)
+      var(--cn) 0 auto minmax(0, 1fr);
+  }
+  .cols .note {
+    display: none;
+  }
+  /* Date over time: a phone has no room for both on one line. */
+  .cols .when {
+    white-space: normal;
+  }
+}
+
+ul.in-flight {
+  list-style: none;
+  padding: 0;
+  margin: 0.25rem 0 0.75rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+  gap: 0.2rem 1.5rem;
+}
+ul.in-flight li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+/* A submit's steps (Queue), as the engine reports them. */
+.progress ol {
+  margin: 0.5rem 0;
+  padding-left: 1.5rem;
+  font-size: 0.85rem;
+}
