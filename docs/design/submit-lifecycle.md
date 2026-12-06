@@ -10,7 +10,7 @@ two ledgers of "in flight", kept in step only by the caller replaying every reso
 | ----------------------------------------------------------------------------------------- | ---------------------------- | ---------------------------- |
 | `Queue`: staged wants and opens, pick, build                                              | `subbit-tx` (`queue.rs`)     | none                         |
 | `Lifecycle`: owns the `Queue`, `next_in_line`, every sent tx and its state                | `subbit-tx` (`lifecycle.rs`) | none: the caller passes `at` |
-| `Rejection` (what a submit answer means), `sight` (what the chain shows about some utxos) | `subbit-floe`                | `sight` reads Floe           |
+| `Rejection` (what a submit answer means), `sight` (what the chain shows about some utxos) | `floe-client`                | `sight` reads Floe           |
 | `drive`: the one loop around a `Lifecycle`                                                | `subbit-wallet` (`drive.rs`) | wallet, Floe, clock          |
 
 The `Mule` stays only for one-off plain txs (payments, sweeps, reference scripts).

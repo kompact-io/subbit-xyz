@@ -29,7 +29,7 @@ fn scriptless(utxos: &BTreeMap<Input, Output>) -> BTreeMap<Input, Output> {
 
 /// Single-wallet plain tx: no multi-signatory witnesses, unlike `submit`.
 /// `sender_utxos` is explicit so `sweep` can build against one chunk at a time.
-#[tracing::instrument(skip(wallet, sender_utxos, outputs), ret(Display), err(Debug))]
+#[tracing::instrument(skip_all, fields(network = network, change_address = %change_address), ret(Display), err(Display))]
 async fn build_sign_submit_with<W: Wallet>(
     wallet: &mut W,
     network: &str,
@@ -453,8 +453,8 @@ mod tests {
     struct SweepError(String);
 
     impl subbit_wallet::Classify for SweepError {
-        fn rejection(&self) -> subbit_floe::Rejection {
-            subbit_floe::Rejection::Refused
+        fn rejection(&self) -> floe_client::Rejection {
+            floe_client::Rejection::Refused
         }
     }
 

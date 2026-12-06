@@ -23,11 +23,11 @@ pub enum Error {
 }
 
 impl crate::wallet::Classify for Error {
-    fn rejection(&self) -> subbit_floe::Rejection {
+    fn rejection(&self) -> floe_client::Rejection {
         match self {
-            Error::Floe(e) => subbit_floe::classify_other(e),
-            Error::Submit(e) => subbit_floe::classify(e),
-            Error::NoSigningKey => subbit_floe::Rejection::Refused,
+            Error::Floe(e) => floe_client::Rejection::of_other(e),
+            Error::Submit(e) => floe_client::Rejection::of(e),
+            Error::NoSigningKey => floe_client::Rejection::Refused,
         }
     }
 }

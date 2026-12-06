@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use floe_client::Backend;
+use floe_client::{SearchError, search_history, search_since};
 use floe_dto_http::query::{ChainPoint, ReadTxRequest, Utxo};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use subbit_floe::{ChannelSpec, SearchError, search_history, search_since};
+use subbit_floe::ChannelSpec;
 use subbit_index_dto_http::Point;
 use tracing::{info, warn};
 
@@ -167,14 +168,14 @@ async fn fetch_delta<B: Backend>(
             Ok((utxos, tip)) => return Ok(Ok((since, utxos, tip))),
             Err(SearchError::RolledBack { .. }) => {
                 warn!(
-                    ?since,
+                    %since,
                     "floe rolled back the checkpoint; trying an older tip"
                 );
                 state.write().expect("state lock").forget_tips_from(&since);
                 reason = RebuildReason::RolledBack;
             }
             Err(SearchError::TooOld { .. }) => {
-                warn!(?since, "floe no longer knows the checkpoint; full rebuild");
+                warn!(%since, "floe no longer knows the checkpoint; full rebuild");
                 return Ok(Err(RebuildReason::TooOld));
             }
             Err(SearchError::Other(e)) => return Err(e),

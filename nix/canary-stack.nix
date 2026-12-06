@@ -67,7 +67,7 @@
       after ? {},
     }: {
       command = "${pin "providers"} ${bin} ${configs name} ${args}";
-      environment = {LOG_FORMAT = "json";} // lib.mapAttrs' (k: lib.nameValuePair "${prefix}${k}") env;
+      environment = lib.mapAttrs' (k: lib.nameValuePair "${prefix}${k}") env;
       depends_on = {config-check.condition = "process_completed_successfully";} // after;
       readiness_probe = {
         http_get = {
@@ -94,7 +94,6 @@
       command = "${pin "canary"} ${exe packages.subbit-canary "canary"} ${configs "canary"} ${command}";
       environment =
         {
-          LOG_FORMAT = "json";
           SUBBIT_CANARY_TELEMETRY__LISTEN = addr port.canary-metrics;
         }
         // canaryEnv;
@@ -169,7 +168,7 @@
             canary-init.condition = "process_completed_successfully";
           };
         }
-        // {environment = {LOG_FORMAT = "json";} // claimEnv;};
+        // {environment = claimEnv;};
       # The base and scenario agree with each other and the code (docs/design/deploy.md).
       config-check = {
         command = "${exe packages.subbit-gate "subbit-gate-setup"} check \"stack/$STACK_NETWORK\" --overlay \"$STACK_SCENARIO_DIR\"";
@@ -179,7 +178,7 @@
       # the gate nor the index.
       canary-init = {
         command = helper "canary-init" [packages.subbit-claim packages.subbit-canary pkgs.jq];
-        environment = {LOG_FORMAT = "json";} // claimEnv // canaryEnv;
+        environment = claimEnv // canaryEnv;
         availability.restart = "no";
       };
       canary = canary "run";

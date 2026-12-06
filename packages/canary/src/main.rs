@@ -172,7 +172,7 @@ async fn dispatch(
     let funds = chain.funds();
     tracing::info!(
         build = subbit_build_info::version_line!(),
-        network = ?config.network,
+        network = %config.network,
         provider = %terms.provider,
         close_period_s = terms.close_period.as_secs(),
         consumers_planned = scenario.spawn.total,

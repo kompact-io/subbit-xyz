@@ -20,7 +20,7 @@ use cardano_sdk::{
     address::kind, transaction::state::ReadyForSigning,
 };
 use floe_client::Backend;
-use subbit_floe::Rejection;
+use floe_client::Rejection;
 
 use super::clock::Clock;
 use super::observe;
@@ -110,9 +110,14 @@ impl<W: Wallet, B: Backend> Mule<W, B> {
                 let outcome = match &rejection {
                     Rejection::AlreadyKnown => Outcome::AlreadyKnown,
                     Rejection::MissingInput(_) => Outcome::MissingInput,
-                    Rejection::NotYetValid { wait } => Outcome::NotYetValid(*wait),
-                    Rejection::Oversize { bytes } => {
-                        Outcome::Terminal(Resolution::Oversize { bytes: *bytes })
+                    Rejection::NotYetValid { wait_slots } => {
+                        Outcome::NotYetValid(subbit_floe::not_yet_valid_wait(*wait_slots))
+                    }
+                    Rejection::Oversize { supplied, limit } => {
+                        Outcome::Terminal(Resolution::Oversize {
+                            supplied: *supplied,
+                            limit: *limit,
+                        })
                     }
                     Rejection::Refused => Outcome::Terminal(Resolution::Refused(message.clone())),
                     Rejection::Unavailable => Outcome::Unavailable,
@@ -478,11 +483,9 @@ mod tests {
         assert_eq!(input, &fuel());
         format!(
             "rejected by amaru: failed to hydrate validation context: unknown (but required) \
-             transaction input or reference input: {}",
-            subbit_floe::OutRef {
-                tx_hash: [4u8; 32],
-                index: 0
-            }
+             transaction input or reference input: {}#{}",
+            input.transaction_id(),
+            input.output_index()
         )
     }
 
@@ -516,10 +519,8 @@ mod tests {
             vec![(
                 tx.id(),
                 Resolution::Oversize {
-                    bytes: Some(subbit_floe::Overrun {
-                        supplied: 20_000,
-                        limit: 16_384,
-                    })
+                    supplied: Some(20_000),
+                    limit: Some(16_384),
                 }
             )]
         );

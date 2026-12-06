@@ -213,15 +213,15 @@ impl Chain {
     }
 
     /// Plus the funding wallet's own reference-script utxo.
-    #[tracing::instrument(skip(self), err(Debug))]
+    #[tracing::instrument(skip_all)]
     pub async fn refresh(&mut self) -> anyhow::Result<()> {
         let pay_hash: [u8; 28] = <[u8; 28]>::from(VALIDATOR.hash);
         let call_timeout = self.settings.discovery_call_timeout;
         let give_up_after = self.settings.discovery_give_up_after;
-        let items = retry_transient!(
+        let (items, _) = retry_transient!(
             call_timeout,
             give_up_after,
-            subbit_floe::search_live(&mut self.discovery, pay_hash, None)
+            floe_client::search_live(&mut self.discovery, pay_hash, None)
         );
         self.ctx.queue_refresh_txos(self.network, items);
         // A want whose utxo moved or whose channel ended is dead; say so, then forget it.
@@ -231,10 +231,10 @@ impl Chain {
         }
 
         let funding_pay_hash = credential_hash28(&self.funding_credential);
-        let funding_utxos = retry_transient!(
+        let (funding_utxos, _) = retry_transient!(
             call_timeout,
             give_up_after,
-            subbit_floe::search_live(&mut self.discovery, funding_pay_hash, None)
+            floe_client::search_live(&mut self.discovery, funding_pay_hash, None)
         );
         self.funds = Funds {
             lovelace: funding_utxos.iter().map(|u| u.output.coin).sum(),
@@ -358,10 +358,10 @@ impl Chain {
         let pay_hash = <[u8; 28]>::from(address.payment().select(|h| h, |h| h));
         let call_timeout = self.settings.discovery_call_timeout;
         let give_up_after = self.settings.discovery_give_up_after;
-        let live = retry_transient!(
+        let (live, _) = retry_transient!(
             call_timeout,
             give_up_after,
-            subbit_floe::search_live(&mut self.discovery, pay_hash, None)
+            floe_client::search_live(&mut self.discovery, pay_hash, None)
         );
         let have = live
             .iter()

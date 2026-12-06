@@ -178,7 +178,7 @@ impl Wallet for Cip30 {
 
 impl subbit_wallet::Classify for Error {
     /// A CIP-30 wallet reports a node's rejection in its error text, read as Floe's is.
-    fn rejection(&self) -> subbit_floe::Rejection {
+    fn rejection(&self) -> floe_client::Rejection {
         subbit_floe::classify_message(&self.to_string())
     }
 }

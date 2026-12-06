@@ -19,7 +19,7 @@ use cardano_sdk::{
 /// How a wallet's error reads as a submit rejection, so `Mule` never parses
 /// error strings itself.
 pub trait Classify {
-    fn rejection(&self) -> subbit_floe::Rejection;
+    fn rejection(&self) -> floe_client::Rejection;
 }
 
 pub trait Wallet {

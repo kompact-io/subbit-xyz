@@ -227,7 +227,7 @@ pub async fn build_channels(
     spec: &ChannelSpec,
 ) -> floe_client::Result<Channels> {
     let (utxos, ledger_tip) =
-        subbit_floe::search_history(client, spec.validator_hash, None).await?;
+        floe_client::search_history(client, spec.validator_hash, None).await?;
     let mut spends = BTreeMap::new();
     for hash in spends_to_resolve(&utxos, spec) {
         match client.read_tx(ReadTxRequest { hash }).await? {

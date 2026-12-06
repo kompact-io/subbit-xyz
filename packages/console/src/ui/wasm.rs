@@ -78,7 +78,7 @@ enum WalletHandleError {
 }
 
 impl subbit_wallet::Classify for WalletHandleError {
-    fn rejection(&self) -> subbit_floe::Rejection {
+    fn rejection(&self) -> floe_client::Rejection {
         match self {
             WalletHandleError::Cip30(e) => e.rejection(),
             WalletHandleError::Embedded(e) => e.rejection(),

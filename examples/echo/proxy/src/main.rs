@@ -10,16 +10,7 @@ mod subbit;
 
 use cli::Cli;
 
-fn init_tracing() {
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-}
-
 fn main() {
-    init_tracing();
+    subbit_telemetry::init_tracing("info");
     Cli::parse().run();
 }

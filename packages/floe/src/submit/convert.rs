@@ -6,11 +6,8 @@ use std::str::FromStr;
 use cardano_sdk::{
     Address, Hash, Input, Output, PlutusData, PlutusScript, PlutusVersion, Value, address::kind,
 };
-use floe_client::Backend;
+use floe_client::{Backend, search_live};
 use floe_dto_http::query::{TxoRef, Utxo};
-
-use super::reject::OutRef;
-use crate::search;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OutputError {
@@ -89,18 +86,15 @@ pub fn to_input_output(utxo: &Utxo) -> Result<(Input, Output), OutputError> {
     Ok((to_input(&utxo.txo_ref), to_output(&utxo.output)?))
 }
 
-pub fn out_ref_to_input(r: &OutRef) -> Input {
-    Input::new(Hash::<32>::from(r.tx_hash), r.index)
-}
-
 /// Utxos that fail to convert are skipped.
 pub async fn live_map(
     client: &mut impl Backend,
     pay_hash: [u8; 28],
     stake_hash: Option<[u8; 28]>,
 ) -> floe_client::Result<BTreeMap<Input, Output>> {
-    Ok(search::search_live(client, pay_hash, stake_hash)
+    Ok(search_live(client, pay_hash, stake_hash)
         .await?
+        .0
         .iter()
         .filter_map(|u| to_input_output(u).ok())
         .collect())
@@ -112,7 +106,7 @@ pub async fn find_ref_script(
     host_pay_hash: [u8; 28],
     script: &PlutusScript,
 ) -> floe_client::Result<Option<(Input, Output)>> {
-    for utxo in &search::search_live(client, host_pay_hash, None).await? {
+    for utxo in &search_live(client, host_pay_hash, None).await?.0 {
         let matches = utxo
             .output
             .script

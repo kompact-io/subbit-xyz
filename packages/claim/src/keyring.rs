@@ -45,7 +45,7 @@ impl Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("no signing key for {0:?}")]
+    #[error("no signing key for {0}")]
     KeyNotRecognized(Hash<28>),
 }
 

@@ -21,7 +21,7 @@ clap.workspace = true
 http = { workspace = true, optional = true }
 include_dir.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+subbit-telemetry = { workspace = true, default-features = false }
 pingora = { version = "0.9.1", features = ["openssl", "proxy"] }
 serde = { workspace = true }
 toml = { workspace = true }

@@ -31,6 +31,13 @@ pub struct Backing {
     subbed: u64,
 }
 
+/// `<amount>-<subbed>`.
+impl std::fmt::Display for Backing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.amount, self.subbed)
+    }
+}
+
 impl Backing {
     pub fn new(amount: u64, subbed: u64) -> Self {
         Self { amount, subbed }

@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use cardano_sdk::{Address, Credential, Hash, Input, Output, Value, address::kind, cbor::ToCbor};
+use floe_client::{Rejection, Seen, Sighting};
 use subbit_core::{Hash28, Tag, VerifyingKey};
-use subbit_floe::{Overrun, Rejection, Seen, Sighting};
+use subbit_floe::to_txo_ref;
 use subbit_l1_dto::{Asset, Constants, Stage};
 
 use super::{Config, Event, Lifecycle, Rejected, Scrap};
@@ -156,14 +157,25 @@ fn sighting(lc: &Lifecycle, tip: u64, overrides: &[(Input, Seen)]) -> Sighting {
         utxos.insert(Input::new(id, 0), Seen::Absent);
     }
     utxos.extend(overrides.iter().cloned());
-    Sighting { tip, utxos }
+    Sighting {
+        tip,
+        utxos: utxos.iter().map(|(i, s)| (to_txo_ref(i), *s)).collect(),
+    }
 }
 
 /// `id` landed at `height`: its output #0 exists and it spent its inputs.
 fn landed(lc: &Lifecycle, id: Hash<32>, height: u64) -> Vec<(Input, Seen)> {
     inputs_of(lc, id)
         .into_iter()
-        .map(|i| (i, Seen::Spent { height: 1, by: id }))
+        .map(|i| {
+            (
+                i,
+                Seen::Spent {
+                    height: 1,
+                    by: id.into(),
+                },
+            )
+        })
         .chain([(Input::new(id, 0), Seen::Live { height })])
         .collect()
 }
@@ -406,7 +418,7 @@ fn an_input_spent_elsewhere_is_dead() {
                 spent.clone(),
                 Seen::Spent {
                     height: 1,
-                    by: thief(),
+                    by: thief().into(),
                 },
             )],
         ),
@@ -440,7 +452,7 @@ fn a_by_id_want_outlives_its_dead_tx() {
             input(1, 0),
             Seen::Spent {
                 height: 1,
-                by: thief(),
+                by: thief().into(),
             },
         )],
     );
@@ -536,7 +548,7 @@ fn one_sighting_settles_every_tx_it_shows() {
         steps(&lc, a),
         Seen::Spent {
             height: 1,
-            by: thief(),
+            by: thief().into(),
         },
     )];
     overrides.extend(landed(&lc, b, 98));
@@ -565,14 +577,11 @@ fn a_node_size_rejection_shrinks_the_limit_by_the_gap() {
     let a = next(&mut lc, s(0)).unwrap();
     let wills_a = lc.queue().in_flight_batch(&a).unwrap().wants().len();
     // The node measured it at twice its ceiling.
-    let overrun = Overrun {
-        supplied: 2 * configured as u64,
-        limit: configured as u64,
-    };
     let events = lc.answered(
         a,
         rejected(Rejection::Oversize {
-            bytes: Some(overrun),
+            supplied: Some(2 * configured as u64),
+            limit: Some(configured as u64),
         }),
         s(0),
     );
@@ -600,7 +609,14 @@ fn a_node_size_rejection_shrinks_the_limit_by_the_gap() {
 fn a_single_step_too_big_is_refused() {
     let mut lc = lifecycle(1, Config::default());
     let a = next(&mut lc, s(0)).unwrap();
-    let events = lc.answered(a, rejected(Rejection::Oversize { bytes: None }), s(0));
+    let events = lc.answered(
+        a,
+        rejected(Rejection::Oversize {
+            supplied: None,
+            limit: None,
+        }),
+        s(0),
+    );
     assert!(
         matches!(&events[..], [Event::Refused { id, dropped, .. }] if *id == a && dropped.wants().len() == 1)
     );
@@ -628,8 +644,8 @@ fn a_missing_input_spent_elsewhere_scraps_next_in_line() {
     let a = next(&mut lc, s(0)).unwrap();
     lc.answered(
         a,
-        rejected(Rejection::MissingInput(subbit_floe::OutRef {
-            tx_hash: [1; 32],
+        rejected(Rejection::MissingInput(floe_dto_http::query::TxoRef {
+            hash: [1; 32],
             index: 0,
         })),
         s(0),
@@ -642,10 +658,10 @@ fn a_missing_input_spent_elsewhere_scraps_next_in_line() {
         &Sighting {
             tip: 100,
             utxos: [(
-                spent.clone(),
+                to_txo_ref(&spent),
                 Seen::Spent {
                     height: 1,
-                    by: thief(),
+                    by: thief().into(),
                 },
             )]
             .into(),
@@ -664,8 +680,8 @@ fn a_missing_input_still_live_is_submitted_again() {
     let a = next(&mut lc, s(0)).unwrap();
     lc.answered(
         a,
-        rejected(Rejection::MissingInput(subbit_floe::OutRef {
-            tx_hash: [1; 32],
+        rejected(Rejection::MissingInput(floe_dto_http::query::TxoRef {
+            hash: [1; 32],
             index: 0,
         })),
         s(0),

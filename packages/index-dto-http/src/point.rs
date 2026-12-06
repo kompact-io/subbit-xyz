@@ -17,6 +17,13 @@ pub struct Point {
     pub height: u64,
 }
 
+/// `<height>@<slot>/<hash>`.
+impl std::fmt::Display for Point {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}/{}", self.height, self.slot, self.hash)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "cbor", derive(minicbor::Encode, minicbor::Decode))]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]

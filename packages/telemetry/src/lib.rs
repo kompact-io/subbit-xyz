@@ -18,16 +18,23 @@ pub use http::*;
 // --- Tracing ---
 
 /// Install the process-wide subscriber. `RUST_LOG` sets the filter,
-/// `default` applies when it is unset. `LOG_FORMAT=json` switches the
-/// line format for log shippers. Writes to stderr, one line per event:
-/// `<stamp> <type> <json>`, coloured on a terminal (unless `NO_COLOR`), or
-/// one JSON object. See [`line`].
+/// `default` applies when it is unset. Writes to stderr one JSON object per
+/// event, or rendered for people (see [`line`]): on a terminal unless
+/// `LOG_FORMAT=json`, elsewhere only with `LOG_FORMAT=text`. Rendered lines are
+/// coloured on a terminal or with `FORCE_COLOR`, never with `NO_COLOR`.
 pub fn init_tracing(default: &str) {
     use std::io::IsTerminal;
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into());
-    let json = std::env::var("LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json"));
-    let ansi = !json && std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let tty = std::io::stderr().is_terminal();
+    let json = match std::env::var("LOG_FORMAT").as_deref() {
+        Ok("json") => true,
+        Ok("text") => false,
+        Ok(other) => panic!("LOG_FORMAT={other}: expected json or text"),
+        Err(_) => !tty,
+    };
+    let set = |var| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+    let ansi = !json && (tty || set("FORCE_COLOR")) && !set("NO_COLOR");
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

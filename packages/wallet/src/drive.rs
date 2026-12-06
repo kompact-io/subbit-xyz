@@ -81,7 +81,12 @@ pub async fn drive<W: Wallet, B: Backend>(
             emit(&mut note, lifecycle.answered(id, answer, at));
         }
         if lifecycle.observe_due(at) {
-            match subbit_floe::sight(backend, &lifecycle.watch()).await {
+            match floe_client::sight(
+                backend,
+                lifecycle.watch().iter().map(subbit_floe::to_txo_ref),
+            )
+            .await
+            {
                 Ok(sighting) => emit(&mut note, lifecycle.observed(&sighting, at)),
                 Err(e) => {
                     lifecycle.observe_failed(at);

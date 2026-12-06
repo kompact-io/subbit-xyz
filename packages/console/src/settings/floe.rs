@@ -24,7 +24,7 @@ pub async fn discover_live(
     let mut items = Vec::new();
     for validator in validators {
         let pay_hash: [u8; 28] = (*validator).into();
-        items.extend(subbit_floe::search_live(backend, pay_hash, None).await?);
+        items.extend(floe_client::search_live(backend, pay_hash, None).await?.0);
     }
     Ok(items)
 }

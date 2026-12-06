@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use cardano_sdk::{Hash, Input, Transaction, transaction::state::ReadyForSigning};
-use subbit_floe::{Rejection, Seen, Sighting};
+use floe_client::{Rejection, Seen, Sighting};
+use subbit_floe::{not_yet_valid_wait, to_txo_ref};
 
 use crate::Bounds;
 use crate::Utxos;
@@ -63,7 +64,7 @@ impl Default for Config {
     }
 }
 
-/// Classified once ([`subbit_floe::classify`]), plus the node's own words.
+/// Classified once (`floe_client::Rejection::of`, or `subbit_floe::classify_message`), plus the node's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub rejection: Rejection,
@@ -470,7 +471,8 @@ impl Lifecycle {
                     self.next_mut().due = at + retry;
                     Event::Busy { id, message }
                 }
-                Rejection::NotYetValid { wait } => {
+                Rejection::NotYetValid { wait_slots } => {
+                    let wait = not_yet_valid_wait(wait_slots);
                     self.next_mut().due = at + wait;
                     Event::NotYetValid { id, wait }
                 }
@@ -479,10 +481,10 @@ impl Lifecycle {
                     self.next_observe = at;
                     Event::MissingInput { id, message }
                 }
-                Rejection::Oversize { bytes } => {
+                Rejection::Oversize { supplied, limit } => {
                     let attempt = self.limit();
-                    let limit = match bytes {
-                        Some(o) => back_off(attempt, o.supplied as usize, o.limit as usize),
+                    let limit = match supplied.zip(limit).filter(|(s, l)| l < s) {
+                        Some((s, l)) => back_off(attempt, s as usize, l as usize),
                         None => (attempt / 2).max(1),
                     };
                     let picked = self
@@ -536,8 +538,10 @@ impl Lifecycle {
                     sent.stage = Stage::Mempool { due: at + retry };
                     return Vec::new();
                 }
-                Rejection::NotYetValid { wait } => {
-                    sent.stage = Stage::Mempool { due: at + wait };
+                Rejection::NotYetValid { wait_slots } => {
+                    sent.stage = Stage::Mempool {
+                        due: at + not_yet_valid_wait(wait_slots),
+                    };
                     return Vec::new();
                 }
                 // Most likely it landed and spent them: Floe says.
@@ -616,7 +620,7 @@ impl Lifecycle {
         let Some(sent) = self.sent.get_mut(&id) else {
             return Vec::new();
         };
-        let seen = |i: &Input| sighting.utxos.get(i).copied();
+        let seen = |i: &Input| sighting.utxos.get(&to_txo_ref(i)).copied();
         let inputs_where = |keep: &dyn Fn(Seen) -> bool| -> BTreeSet<Input> {
             sent.inputs
                 .iter()
@@ -625,8 +629,10 @@ impl Lifecycle {
                 .collect()
         };
         let spent_by_us =
-            !inputs_where(&|s| matches!(s, Seen::Spent { by, .. } if by == id)).is_empty();
-        let spent_by_other = inputs_where(&|s| matches!(s, Seen::Spent { by, .. } if by != id));
+            !inputs_where(&|s| matches!(s, Seen::Spent { by, .. } if Hash::from(by) == id))
+                .is_empty();
+        let spent_by_other =
+            inputs_where(&|s| matches!(s, Seen::Spent { by, .. } if Hash::from(by) != id));
         let absent = inputs_where(&|s| s == Seen::Absent);
         let landed_at = seen(&Input::new(id, 0))
             .and_then(|s| s.height())
@@ -710,7 +716,7 @@ impl Lifecycle {
             .chain(&next.fuel_inputs)
             .cloned()
             .collect();
-        let seen = |i: &Input| sighting.utxos.get(i).copied();
+        let seen = |i: &Input| sighting.utxos.get(&to_txo_ref(i)).copied();
         let spent: BTreeSet<Input> = inputs
             .iter()
             .filter(|i| matches!(seen(i), Some(Seen::Spent { .. })))

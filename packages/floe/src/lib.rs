@@ -1,23 +1,18 @@
-//! Shared Floe helpers. Callers use `floe_client::Backend` and Floe's DTOs
-//! directly; nothing here wraps them or picks a transport.
+//! Subbit-side Floe helpers. Callers use `floe_client` (its `Backend`,
+//! searches, `sight` and `Rejection`) and Floe's DTOs directly; nothing here
+//! wraps them or picks a transport.
 //!
-//! - **search**: `SearchUtxos` pagination.
-//! - **submit** (feature `submit`): Floe DTO -> `cardano_sdk`, rejection
-//!   classification. Tracking and retry are `subbit-wallet`'s.
+//! - **submit** (feature `submit`): Floe DTO -> `cardano_sdk`, and reading a
+//!   rejection from wording Floe never saw (a CIP-30 wallet's error).
 //! - **channel** (feature `subbit`): Floe utxo -> channel data.
 //! - **network** (feature `network`): Kompact's public endpoints.
-
-mod search;
-
-pub use search::{SearchError, search_history, search_live, search_since};
 
 #[cfg(feature = "submit")]
 mod submit;
 #[cfg(feature = "submit")]
 pub use submit::{
-    OutRef, OutputError, Overrun, Rejection, Seen, Sighting, classify, classify_message,
-    classify_other, find_ref_script, live_map, out_ref_to_input, sight, to_input, to_input_output,
-    to_output, to_txo_ref,
+    OutputError, classify_message, find_ref_script, live_map, not_yet_valid_wait, to_input,
+    to_input_output, to_output, to_txo_ref,
 };
 
 #[cfg(feature = "subbit")]

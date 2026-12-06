@@ -83,7 +83,7 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
 /// `Error::NothingStaged` if nothing was staged or nothing went final (a want
 /// whose channel moved waits on a later view). A node refusal is
 /// `Error::Wallet` and doesn't stop the other txs being followed.
-#[tracing::instrument(skip_all, ret(Display), err(Debug))]
+#[tracing::instrument(skip_all, ret(Display), err(Display))]
 pub async fn submit<W: Wallet, B: floe_client::Backend>(
     wallet: &mut W,
     backend: &mut B,
@@ -220,7 +220,7 @@ mod tests {
     struct NodeError(String);
 
     impl Classify for NodeError {
-        fn rejection(&self) -> subbit_floe::Rejection {
+        fn rejection(&self) -> floe_client::Rejection {
             subbit_floe::classify_message(&self.0)
         }
     }

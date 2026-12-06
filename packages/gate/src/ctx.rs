@@ -548,8 +548,8 @@ impl Ctx {
                     tracing::debug!(
                         %keytag,
                         tip_height,
-                        previous_backing = ?previous,
-                        new_backing = ?decision.backing,
+                        previous_backing = previous.as_ref().map(tracing::field::display),
+                        new_backing = decision.backing.as_ref().map(tracing::field::display),
                         "backing changed"
                     );
                 }

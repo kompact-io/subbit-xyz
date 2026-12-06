@@ -50,8 +50,19 @@ readiness its "last failure".
 
 ### One subscriber
 
-Every binary calls `init_tracing(default)`: env filter, stderr, coloured on a tty;
-`LOG_FORMAT=json` gives one JSON object per line.
+Every binary calls `init_tracing(default)`: env filter, stderr, one JSON object per event
+(`timestamp`, `level`, `target`, `type`, `fields`, `spans`), or rendered for people as
+`<timestamp> <LEVEL> <type> {fields}`: on a tty unless `LOG_FORMAT=json`, elsewhere with
+`LOG_FORMAT=text` (the canary stack sets it). Coloured on a tty or with `FORCE_COLOR` (the
+stack sets that too), never with `NO_COLOR`.
+
+### Values are Display
+
+Fields are `%value` (Display) or a plain number/bool/str, never `?value` (Debug): Debug output
+is unstable and unreadable. A value that renders as a JSON object or array (`%event.log()`,
+`%serde_json::json!(..)`) is inlined as JSON. An `Option` field is `x.map(field::display)`
+and is left out when `None`. `#[instrument]` takes `skip_all` plus explicit `fields`, and
+`err(Display)`. An `anyhow::Error` is logged once, where it is handled, as `format!("{e:#}")`.
 
 ## Health
 

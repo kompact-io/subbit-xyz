@@ -1,4 +1,4 @@
-//! `subbit-floe` helpers bound to `subbit-tx`'s `VALIDATOR` and `MIN_ADA_BUFFER`.
+//! Floe helpers bound to `subbit-tx`'s `VALIDATOR` and `MIN_ADA_BUFFER`.
 
 use cardano_sdk::{Input, Output};
 use floe_client::Backend;
@@ -38,7 +38,11 @@ pub fn spec() -> ChannelSpec {
 
 /// Whatever stake credential.
 pub async fn search_all(client: &mut impl Backend) -> floe_client::Result<Vec<Utxo>> {
-    subbit_floe::search_live(client, spec().validator_hash, None).await
+    Ok(
+        floe_client::search_live(client, spec().validator_hash, None)
+            .await?
+            .0,
+    )
 }
 
 pub async fn search_by_pay_hash(
@@ -46,7 +50,9 @@ pub async fn search_by_pay_hash(
     pay_hash: [u8; 28],
     stake_hash: Option<[u8; 28]>,
 ) -> floe_client::Result<Vec<Utxo>> {
-    subbit_floe::search_live(client, pay_hash, stake_hash).await
+    Ok(floe_client::search_live(client, pay_hash, stake_hash)
+        .await?
+        .0)
 }
 
 pub fn channel_from_utxo(utxo: &Utxo) -> Result<Channel, ChannelError> {

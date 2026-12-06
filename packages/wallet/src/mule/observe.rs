@@ -1,11 +1,11 @@
-//! How the `Mule` learns what happened to a tx's inputs: Floe's exact-key
-//! `ReadUtxos`, whose `spent_by` names the spending tx.
+//! How the `Mule` learns what happened to a tx's inputs: Floe's `sight`, whose
+//! `Spent` names the spending tx.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cardano_sdk::{Hash, Input};
-use floe_client::Backend;
-use floe_dto_http::query::ReadUtxosRequest;
+use floe_client::{Backend, Seen};
+use subbit_floe::{to_input, to_txo_ref};
 
 /// What the backend can say about one input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,31 +17,21 @@ pub enum InputStatus {
     Unknown,
 }
 
-/// `ReadUtxos` is never paginated; keep each request modest.
-const CHUNK: usize = 200;
-
 pub(super) async fn status<B: Backend>(
     backend: &mut B,
     inputs: &BTreeSet<Input>,
 ) -> Result<BTreeMap<Input, InputStatus>, floe_client::Error> {
-    let all: Vec<&Input> = inputs.iter().collect();
-    let mut out: BTreeMap<Input, InputStatus> = inputs
+    let sighting = floe_client::sight(backend, inputs.iter().map(to_txo_ref)).await?;
+    Ok(sighting
+        .utxos
         .iter()
-        .map(|i| (i.clone(), InputStatus::Unknown))
-        .collect();
-    for chunk in all.chunks(CHUNK) {
-        let resp = backend
-            .read_utxos(ReadUtxosRequest {
-                keys: chunk.iter().map(|i| subbit_floe::to_txo_ref(i)).collect(),
-            })
-            .await?;
-        for u in &resp.items {
-            let status = match u.spent_by {
-                Some(by) => InputStatus::SpentBy(Hash::<32>::from(by)),
-                None => InputStatus::Live,
+        .map(|(txo_ref, seen)| {
+            let status = match seen {
+                Seen::Live { .. } => InputStatus::Live,
+                Seen::Spent { by, .. } => InputStatus::SpentBy(Hash::from(*by)),
+                Seen::Absent => InputStatus::Unknown,
             };
-            out.insert(subbit_floe::to_input(&u.txo_ref), status);
-        }
-    }
-    Ok(out)
+            (to_input(txo_ref), status)
+        })
+        .collect())
 }

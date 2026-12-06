@@ -146,12 +146,12 @@ enum ReadError {
     Encode(#[from] minicbor::encode::Error<std::convert::Infallible>),
 }
 
-#[tracing::instrument(skip_all, err(Debug))]
+#[tracing::instrument(skip_all, err(Display))]
 fn read_ious(state: &AppState) -> Result<Vec<u8>, ReadError> {
     Ok(minicbor::to_vec(state.ctx.ious()?)?)
 }
 
-#[tracing::instrument(skip_all, err(Debug))]
+#[tracing::instrument(skip_all, err(Display))]
 fn read_channels(state: &AppState) -> Result<Vec<u8>, ReadError> {
     Ok(minicbor::to_vec(state.ctx.channel_summaries()?)?)
 }

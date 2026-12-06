@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use cardano_sdk::{Hash, Input};
-use subbit_floe::Overrun;
 
 use super::observe::InputStatus;
 use super::policy::Policy;
@@ -21,10 +20,10 @@ pub enum Resolution {
     },
     /// `Policy::give_up_after` elapsed with neither.
     TimedOut,
-    /// Too big or over the script budget. `bytes` is set when the backend named the size
-    /// and ceiling.
+    /// Too big or over the script budget; bytes, when the backend said.
     Oversize {
-        bytes: Option<Overrun>,
+        supplied: Option<u64>,
+        limit: Option<u64>,
     },
     Refused(String),
     /// Full mempool on first submit: never accepted, no longer tracked. Backpressure: the
@@ -49,10 +48,11 @@ impl std::fmt::Display for Resolution {
                 f.write_str("]")
             }
             Resolution::TimedOut => f.write_str("timed out"),
-            Resolution::Oversize { bytes: None } => f.write_str("oversize"),
             Resolution::Oversize {
-                bytes: Some(Overrun { supplied, limit }),
+                supplied: Some(supplied),
+                limit: Some(limit),
             } => write!(f, "oversize ({supplied} > {limit} bytes)"),
+            Resolution::Oversize { .. } => f.write_str("oversize"),
             Resolution::Refused(message) => write!(f, "refused: {message}"),
             Resolution::Busy => f.write_str("busy"),
         }

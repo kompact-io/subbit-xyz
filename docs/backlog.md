@@ -103,6 +103,7 @@ Blocks production.
 
 - **200-consumer `Close` that never lands** after `Open`: put down to amaru's validation context
   lagging, probably wrong (the stall seen was a tx whose input claim had spent). Re-run it.
+- `canary init` gives up on the first failure; it should try again.
 - `status` can only recognise channels by index (reaping drops concluded consumers).
 - `max_rounds` caps spawns at about `r × max_rounds`, so a larger `total` is never reached.
 - Delete leftovers: the per-consumer terms re-fetch in `any_stamp`, `drain_landed`/`take_landed`,
@@ -126,3 +127,9 @@ Blocks production.
   callers outside the module); `console::Error::MempoolFull` (never constructed); gate
   `config.limiter` (never used); `Stamp::resume`/cache "resume" path justified by the deleted CLI,
   now only `Local`.
+- **Rationalize logging:** one convention for events across services. Today the message is
+  sometimes a snake_case event name (`tidy`, `l2_flat`, `fund`) and sometimes prose ("claim
+  batch final"); some events carry a JSON blob (`event = %event.log()`) where others use flat
+  fields; units sit in names inconsistently (`_ms`, `_s`, float `elapsed_s`);
+  `#[instrument(ret)]` emits a message-less event; the submit lifecycle is logged both by
+  console (`tx`) and by claim (its own prose per `Event`).

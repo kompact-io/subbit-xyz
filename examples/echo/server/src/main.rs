@@ -47,18 +47,9 @@ async fn echo_custom(body: axum::body::Bytes) -> axum::response::Response {
     resp
 }
 
-fn init_tracing() {
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-}
-
 #[tokio::main]
 async fn main() {
-    init_tracing();
+    subbit_telemetry::init_tracing("info");
     let cli = Cli::parse();
     run(cli.addr, cli.port).await;
 }

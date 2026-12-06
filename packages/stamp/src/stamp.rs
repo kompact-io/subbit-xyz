@@ -20,7 +20,7 @@
 //! request's cost to about `max_in_flight * max_cost`. That is the price of the window.
 
 use subbit_core::{Duration, Instant};
-use subbit_l2_dto::{Catalog as CatalogDto, ChannelStatus, Commit, MacTtl, PopMacTtl, Request};
+use subbit_l2_dto::{Catalog as CatalogDto, Commit, PopMacTtl, Request};
 
 use crate::catalog::{Catalog, CatalogError, Charge, MissDecision, MissPolicy};
 use crate::{Cache, Config, Id, now};
@@ -290,29 +290,6 @@ impl Stamp {
         self.settled.push((cost, self.cache.next_ticket()));
     }
 
-    /// Upper bound on what other requests may have added server-side by the time the
-    /// reply to `ticket` was written: those outstanding, plus those settled after
-    /// `ticket` was built.
-    fn others_bound(&self, ticket: Option<Ticket>) -> u64 {
-        let outstanding: u64 = self
-            .cache
-            .in_flight()
-            .iter()
-            .filter(|(id, _)| Some(**id) != ticket.map(|t| t.0))
-            .map(|(_, f)| f.cost)
-            .sum();
-        let settled: u64 = match ticket {
-            Some(t) => self
-                .settled
-                .iter()
-                .filter(|&&(_, mark)| mark > t.0)
-                .map(|&(c, _)| c)
-                .sum(),
-            None => 0,
-        };
-        outstanding.saturating_add(settled)
-    }
-
     /// A request that ended with no protocol reply (transport error, timeout, dropped
     /// future, undecodable reply, process death). The server may or may not have charged
     /// it, so `spent` stays (the safe side: it only enlarges the next IOU) and the stamp
@@ -331,24 +308,6 @@ impl Stamp {
         for t in tickets {
             self.settle_unknown(Ticket(t));
         }
-    }
-
-    /// Hands a refused request's cost back. `committed` stays: the IOU may have reached
-    /// the server, so the next must still be newer (`committed + 1` at unchanged cost).
-    pub(crate) fn settle_refused(&mut self, ticket: Option<Ticket>) {
-        let Some(ticket) = ticket else { return };
-        if let Some(f) = self.cache.close_ticket(ticket.0) {
-            self.cache.set_spent(self.spent().saturating_sub(f.cost));
-        }
-        self.prune_settled();
-    }
-
-    fn settle_served(&mut self, ticket: Option<Ticket>) {
-        let Some(ticket) = ticket else { return };
-        if let Some(f) = self.cache.close_ticket(ticket.0) {
-            self.remember_settled(f.cost);
-        }
-        self.prune_settled();
     }
 
     /// The `Iou` is the request's authorization, so it must be strictly newer than the
@@ -443,6 +402,51 @@ impl Stamp {
     pub fn by_id_request(&mut self, cost: u64) -> Request {
         self.issue_by_id(cost).1
     }
+}
+
+/// Settling replies: only a dialect (or a test) speaks to a server.
+#[cfg(any(test, feature = "vanilla", feature = "x402"))]
+impl Stamp {
+    /// Upper bound on what other requests may have added server-side by the time the
+    /// reply to `ticket` was written: those outstanding, plus those settled after
+    /// `ticket` was built.
+    fn others_bound(&self, ticket: Option<Ticket>) -> u64 {
+        let outstanding: u64 = self
+            .cache
+            .in_flight()
+            .iter()
+            .filter(|(id, _)| Some(**id) != ticket.map(|t| t.0))
+            .map(|(_, f)| f.cost)
+            .sum();
+        let settled: u64 = match ticket {
+            Some(t) => self
+                .settled
+                .iter()
+                .filter(|&&(_, mark)| mark > t.0)
+                .map(|&(c, _)| c)
+                .sum(),
+            None => 0,
+        };
+        outstanding.saturating_add(settled)
+    }
+
+    /// Hands a refused request's cost back. `committed` stays: the IOU may have reached
+    /// the server, so the next must still be newer (`committed + 1` at unchanged cost).
+    pub(crate) fn settle_refused(&mut self, ticket: Option<Ticket>) {
+        let Some(ticket) = ticket else { return };
+        if let Some(f) = self.cache.close_ticket(ticket.0) {
+            self.cache.set_spent(self.spent().saturating_sub(f.cost));
+        }
+        self.prune_settled();
+    }
+
+    fn settle_served(&mut self, ticket: Option<Ticket>) {
+        let Some(ticket) = ticket else { return };
+        if let Some(f) = self.cache.close_ticket(ticket.0) {
+            self.remember_settled(f.cost);
+        }
+        self.prune_settled();
+    }
 
     pub(crate) fn next_request(&mut self, cost: u64) -> Request {
         self.next_request_sequential(cost).1
@@ -491,8 +495,8 @@ impl Stamp {
     #[cfg(test)]
     pub(crate) fn apply_status(
         &mut self,
-        status: ChannelStatus,
-        mac: Option<MacTtl>,
+        status: subbit_l2_dto::ChannelStatus,
+        mac: Option<subbit_l2_dto::MacTtl>,
     ) -> Result<(), ResponseError> {
         let others = self.others_bound(None);
         self.apply_status_with(status, mac, others)
@@ -503,8 +507,8 @@ impl Stamp {
     pub(crate) fn apply_status_for(
         &mut self,
         ticket: Option<Ticket>,
-        status: ChannelStatus,
-        mac: Option<MacTtl>,
+        status: subbit_l2_dto::ChannelStatus,
+        mac: Option<subbit_l2_dto::MacTtl>,
     ) -> Result<(), ResponseError> {
         let others = self.others_bound(ticket);
         self.apply_status_with(status, mac, others)
@@ -514,8 +518,8 @@ impl Stamp {
     /// (see `others_bound`), an upper bound that only ever enlarges an IOU.
     fn apply_status_with(
         &mut self,
-        status: ChannelStatus,
-        mac: Option<MacTtl>,
+        status: subbit_l2_dto::ChannelStatus,
+        mac: Option<subbit_l2_dto::MacTtl>,
         others: u64,
     ) -> Result<(), ResponseError> {
         let current = self.cache.committed().unwrap_or(0);
@@ -549,7 +553,7 @@ impl Stamp {
 mod tests {
     use ed25519_dalek::SigningKey;
     use subbit_core::{MacSig, Tag, VerifyingKey};
-    use subbit_l2_dto::KeyTagTtl;
+    use subbit_l2_dto::{ChannelStatus, KeyTagTtl, MacTtl};
 
     use super::*;
     use crate::Id;

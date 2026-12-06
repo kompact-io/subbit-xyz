@@ -1,9 +1,11 @@
-//! The one log line format. Text: `<stamp> <type> <json>`, the type (the event's message)
-//! coloured by level on a terminal. `LOG_FORMAT=json`: one JSON object per line.
+//! The one log line format: one JSON object per event,
+//! `{"timestamp","level","target","type","fields","spans"}` (`type` is the message).
+//! Rendered for people: `<timestamp> <LEVEL> <type> {fields.., "spans"}`, coloured on a
+//! terminal unless `NO_COLOR`. The target is in the JSON only.
 //!
-//! Field values stay JSON: numbers and bools as such, and a `%`/`?` value whose text is a
-//! JSON object or array (`event = %event.log()`) inlined rather than quoted. Anything else
-//! is a string.
+//! Field values stay JSON: numbers and bools as such, and a `%` value whose text is a JSON
+//! object or array (`event = %event.log()`) inlined rather than quoted. Anything else is a
+//! string. Log values with `%` (Display), never `?` (Debug).
 
 use std::fmt::{self, Write as _};
 
@@ -86,42 +88,74 @@ where
             })
             .collect();
 
+        let level = meta.level();
+        let mut out = String::new();
         if self.json {
-            let mut line = Map::new();
-            line.insert("timestamp".into(), stamp.into());
-            line.insert("level".into(), meta.level().as_str().into());
-            line.insert("target".into(), meta.target().into());
-            line.insert("type".into(), kind.into());
-            line.insert("fields".into(), Value::Object(fields));
+            let mut entries = vec![
+                ("timestamp", Value::from(stamp)),
+                ("level", level.as_str().into()),
+                ("target", meta.target().into()),
+                ("type", kind.into()),
+                ("fields", Value::Object(fields)),
+            ];
             if !spans.is_empty() {
-                line.insert("spans".into(), spans.into());
+                entries.push(("spans", spans.into()));
             }
-            return writeln!(writer, "{}", Value::Object(line));
+            write_entries(&mut out, entries.iter(), false)?;
+            return writeln!(writer, "{out}");
         }
 
-        // Without colour the level has nowhere else to go.
-        if !self.ansi && *meta.level() != Level::INFO {
-            fields.insert("level".into(), meta.level().as_str().into());
-        }
+        let mut body = fields;
         if !spans.is_empty() {
-            fields.insert("spans".into(), spans.into());
+            body.insert("spans".into(), spans.into());
         }
-        let mut body = String::new();
-        write_value(&mut body, &Value::Object(fields), self.ansi)?;
+        if !body.is_empty() {
+            out.push(' ');
+            write_value(&mut out, &Value::Object(body), self.ansi)?;
+        }
+        let level = level.as_str();
         if self.ansi {
             writeln!(
                 writer,
-                "{DIM}{stamp}{RESET} {}{kind}{RESET} {body}",
-                level_colour(meta.level())
+                "{DIM}{stamp}{RESET} {}{level:<5}{RESET} {BOLD}{kind}{RESET}{out}",
+                level_colour(meta.level()),
             )
         } else {
-            writeln!(writer, "{stamp} {kind} {body}")
+            writeln!(writer, "{stamp} {level:<5} {kind}{out}")
         }
+    }
+}
+
+/// `entries` as one JSON object, in the order given.
+fn write_entries<'a>(
+    out: &mut String,
+    entries: impl Iterator<Item = &'a (&'a str, Value)>,
+    ansi: bool,
+) -> fmt::Result {
+    out.push('{');
+    for (i, (k, v)) in entries.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_key(out, k, ansi)?;
+        write_value(out, v, ansi)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn write_key(out: &mut String, key: &str, ansi: bool) -> fmt::Result {
+    let key = Value::from(key);
+    if ansi {
+        write!(out, "{KEY}{key}{RESET}:")
+    } else {
+        write!(out, "{key}:")
     }
 }
 
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
+const BOLD: &str = "\x1b[1m";
 const KEY: &str = "\x1b[36m";
 const STRING: &str = "\x1b[32m";
 
@@ -144,12 +178,7 @@ fn write_value(out: &mut String, value: &Value, ansi: bool) -> fmt::Result {
                 if i > 0 {
                     out.push(',');
                 }
-                let key = Value::String(k.clone());
-                if ansi {
-                    write!(out, "{KEY}{key}{RESET}:")?;
-                } else {
-                    write!(out, "{key}:")?;
-                }
+                write_key(out, k, ansi)?;
                 write_value(out, v, ansi)?;
             }
             out.push('}');
@@ -270,11 +299,13 @@ mod tests {
     }
 
     #[test]
-    fn text_is_stamp_type_json() {
+    fn text_is_stamp_level_type_fields() {
         let out = capture(false, emit);
         let (stamp, rest) = out.split_once(' ').unwrap();
         assert!(stamp.ends_with('Z'), "{out}");
-        let (kind, body) = rest.split_once(' ').unwrap();
+        let (level, rest) = rest.split_once(' ').unwrap();
+        assert_eq!(level, "WARN");
+        let (kind, body) = rest.trim_start().split_once(' ').unwrap();
         assert_eq!(kind, "tx");
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
@@ -282,7 +313,6 @@ mod tests {
                 "event": { "kind": "dead", "inputs": ["ab#0"] },
                 "n": 5,
                 "name": "x",
-                "level": "WARN",
                 "spans": [{ "name": "submit", "round": 3 }],
             })
         );
@@ -291,10 +321,12 @@ mod tests {
     #[test]
     fn json_inlines_json_values() {
         let out = capture(true, emit);
+        assert!(out.starts_with(r#"{"timestamp":"#), "{out}");
         let line: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(line["type"], "tx");
         assert_eq!(line["level"], "WARN");
         assert_eq!(line["fields"]["event"]["inputs"][0], "ab#0");
+        assert_eq!(line["fields"]["n"], 5);
         assert_eq!(line["spans"][0]["round"], 3);
     }
 }

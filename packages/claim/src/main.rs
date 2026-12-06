@@ -90,7 +90,7 @@ struct Claimer {
 }
 
 impl Claimer {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all, fields(tick = tick))]
     async fn tick(&mut self, tick: u64) -> Result<(), TickError> {
         let utxos = floe::search_all(&mut self.floe)
             .await
@@ -140,7 +140,7 @@ impl Claimer {
             let (skipped, events) = stage::propose(&mut self.lifecycle, wants);
             self.report(events);
             for (input, e) in skipped {
-                warn!(%input, error = ?e, "a claim candidate no longer validates, skipping it");
+                warn!(%input, error = %e, "a claim candidate no longer validates, skipping it");
             }
         }
 
@@ -162,7 +162,7 @@ impl Claimer {
             Bounds::default,
             |tx| {
                 if let Err(e) = keyring.sign(tx) {
-                    warn!(error = ?e, "signing claim batch failed");
+                    warn!(error = %e, "signing claim batch failed");
                 }
             },
             |note| report_note(metrics, note),

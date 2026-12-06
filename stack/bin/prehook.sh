@@ -28,3 +28,8 @@ fi
 run=$(date -u +%Y%m%dT%H%M%SZ)-$STACK_NETWORK-$(basename "$STACK_SCENARIO_DIR")
 mkdir -p stack/.state/runs/"$run"
 ln -sfn "$run" stack/.state/runs/current
+# The services' logs are read in the TUI and the run's log files: rendered and coloured,
+# not raw JSON (subbit-telemetry's `init_tracing`). `LOG_FORMAT=json` or `NO_COLOR=1` at
+# launch opts out.
+export LOG_FORMAT=${LOG_FORMAT:-text}
+export FORCE_COLOR=${FORCE_COLOR:-1}
