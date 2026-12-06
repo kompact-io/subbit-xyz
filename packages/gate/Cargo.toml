@@ -82,7 +82,7 @@ subbit-config = { workspace = true, optional = true, features = ["clap"] }
 subbit-telemetry.workspace = true
 tracing.workspace = true
 dashmap.workspace = true
-console-subscriber = { version = "0.4", optional = true }
+console-subscriber = { version = "0.5", optional = true }
 cardano-sdk = { workspace = true, optional = true }
 dialoguer = { workspace = true, optional = true }
 figment = { workspace = true, optional = true }
@@ -92,7 +92,7 @@ subbit-index = { workspace = true, optional = true }
 subbit-tx = { workspace = true, optional = true }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 tempfile = "3"
 figment = { workspace = true, features = ["test"] }
 reqwest = { workspace = true, features = ["json"] }

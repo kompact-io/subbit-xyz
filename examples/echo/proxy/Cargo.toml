@@ -22,7 +22,7 @@ http = { workspace = true, optional = true }
 include_dir.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-pingora = { version = "0.8", features = ["openssl", "proxy"] }
+pingora = { version = "0.9.1", features = ["openssl", "proxy"] }
 serde = { workspace = true }
 toml = { workspace = true }
 subbit-gate-client = { workspace = true, optional = true }

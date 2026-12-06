@@ -1,13 +1,10 @@
 # Builds the echo demo's browser wasm bundle (`examples/echo/www/pkg/`)
 # reproducibly, for `subbit-examples-echo-proxy`'s `include_dir!` embed.
 #
-# Deliberately skips `wasm-pack` the CLI tool: it tries to network-fetch
-# a version-matched `wasm-bindgen-cli` at build time, which fails in
-# Nix's sandboxed build. Instead this drives the same two steps by hand:
-# `cargo build --target wasm32-unknown-unknown`, then `wasm-bindgen-cli`
-# (which must be the *exact* same version as the `wasm-bindgen` crate in
-# `Cargo.lock` -- see ipetkov/crane#354; `nix/wasm-bindgen-cli.nix` pins
-# the CLI to that locked crate version).
+# Deliberately skips `wasm-pack`: it tries to network-fetch a
+# version-matched `wasm-bindgen-cli` at build time. Instead this drives
+# the two steps by hand and uses nixpkgs' versioned CLI package, kept in
+# sync with the `wasm-bindgen` crate version in Cargo.toml/Cargo.lock.
 {
   lib,
   pkgs,

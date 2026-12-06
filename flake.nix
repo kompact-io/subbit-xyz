@@ -47,7 +47,6 @@
         ...
       }: let
         clang-unwrapped = pkgs.llvmPackages_latest.clang-unwrapped;
-        wasmBindgenCli = import ./nix/wasm-bindgen-cli.nix {inherit lib pkgs;};
         ports = import ./nix/ports.nix;
 
         gitHash = self.shortRev or self.dirtyShortRev or "unknown";
@@ -70,7 +69,7 @@
               clang-unwrapped
               pkgs.cargo-machete
               pkgs.wasm-pack
-              wasmBindgenCli
+              pkgs.wasm-bindgen-cli_0_2_130
               # CONSOLE WEB UI (Vue + Vite + PWA; npm deps live in packages/app)
               pkgs.nodejs_24
               # headless browser for packages/app/test/e2e.mjs
@@ -104,7 +103,7 @@
           inherit lib pkgs;
           craneLib = config.rust-project.crane-lib;
           src = config.rust-project.src;
-          inherit wasmBindgenCli;
+          wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_130;
           ccWasm32 = lib.getExe' clang-unwrapped "clang";
         };
         consoleWasmNix = import ./nix/console-wasm.nix {
@@ -115,7 +114,7 @@
         appWww = import ./nix/app-www.nix {
           inherit lib pkgs;
           consoleWasm = consoleWasmNix.consoleWasm;
-          inherit wasmBindgenCli;
+          wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_130;
         };
         canaryStack = import ./nix/canary-stack.nix {
           inherit lib pkgs;
