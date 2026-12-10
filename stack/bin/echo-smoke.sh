@@ -77,8 +77,11 @@ ttl_relative = 3600000
 [subbit.stamp.id]
 signing_key = "$signing_key"
 tag = "$tag_hex"
-[subbit.catalog]
-resources = [["/echo/flat", { cost = { Flat = 1000000 }, description = "Echo smoke", mime_type = "application/json", max_timeout_seconds = 60 }]]
+[subbit.catalog.resources."/echo/flat"]
+cost = { Flat = 1000000 }
+description = "Echo smoke"
+mime_type = "application/json"
+max_timeout_seconds = 60
 EOF
 unset signing_key
 

@@ -688,8 +688,7 @@ defineCheck("floe", {
 });
 defineCheck("index", {
   configured: () => !!cfgNow().index_url,
-  probe: () =>
-    reachable(cfgNow().index_url.replace(/\/$/, "") + "/query/search-channels"),
+  probe: () => reachable(cfgNow().index_url.replace(/\/$/, "") + "/ping"),
 });
 defineCheck("providers", {
   configured: () => J(store.value.providersJson()).some(([, e]) => e.terms),

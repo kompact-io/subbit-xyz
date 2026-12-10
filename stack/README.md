@@ -136,12 +136,12 @@ service. The base holds the network-fixed terms and a starter offer, and leaves 
 and tuning at the code's defaults, so in practice a scenario has all four. None holds keys or network details, so scenarios
 can be committed and run on any base.
 
-| File          | Holds                                                                                                                  |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `canary.toml` | consumers, personas, rounds: every key of `Scenario` in `packages/canary/src/config.rs`                                |
-| `gate.toml`   | `terms.close_period`, `confirmation_depth`, `min_iou_amount`, `catalog`; `finality_depth`, `limiter`, `db`, `dialects` |
-| `claim.toml`  | `poll_interval_secs`, `wait_interval_secs`, `min_total`, `min_single`, `panic_settle_ms`                               |
-| `index.toml`  | `poll_interval_secs`                                                                                                   |
+| File          | Holds                                                                                                       |
+| ------------- | ----------------------------------------------------------------------------------------------------------- |
+| `canary.toml` | consumers, personas, rounds: every key of `Scenario` in `packages/canary/src/config.rs`                     |
+| `gate.toml`   | `terms.close_period`, `confirmation_depth`, `min_iou_amount`, `catalog`; `finality_depth`, `db`, `dialects` |
+| `claim.toml`  | `poll_interval_secs`, `wait_interval_secs`, `min_total`, `min_single`, `panic_settle_ms`                    |
+| `index.toml`  | `poll_interval_secs`                                                                                        |
 
 **To make one**, copy a scenario and change what the test is about:
 
@@ -161,7 +161,7 @@ STACK_SCENARIO=slow-close nix run .#stack        # or stack/bin/run.sh
 - A scenario kept out of git can live anywhere: `STACK_SCENARIO=path/to/dir` (anything with
   a `/` is a path).
 - To try one value without a new scenario, set it by env for one run:
-  `SUBBIT_GATE_LIMITER__CAPACITY=60000 nix run .#stack`.
+  `SUBBIT_GATE_DB__BUFFER__MAX_PENDING=5000000 nix run .#stack`.
 
 ## Run
 
@@ -308,6 +308,9 @@ Each process loads its config with `subbit-config`, in this order (later wins):
    (`stack/bin/layered.sh`): the base, `stack/<network>/<name>.toml`; each app's (canary:
    the scenario's, `<scenario>/<name>.toml`; others: `stack/apps/<app>/<name>.toml`); then
    the run's, `stack/.state/runs/current/<name>.toml`. A missing file is an empty layer.
+   Tables merge key by key and anything else is replaced whole. The gate's catalog is a
+   table keyed by route (`[terms.catalog.resources."/echo/flat"]`), so each layer adds
+   routes over the base's `"/{*rest}"` catch-all.
 2. **env**: under the binary's own prefix (`SUBBIT_INDEX_`, `SUBBIT_GATE_`, `SUBBIT_CLAIM_`,
    `SUBBIT_CANARY_`), always read, with `__` for nesting: `SUBBIT_GATE_METRICS__LISTEN`
    sets `metrics.listen`. The stack sets only how processes connect this way: listen

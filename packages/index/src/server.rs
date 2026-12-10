@@ -13,8 +13,10 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use subbit_index_dto_http::{SEARCH_CHANNELS_PATH, SearchChannelsRequest, SearchChannelsResponse};
+use axum::routing::{get, post};
+use subbit_index_dto_http::{
+    PING_PATH, SEARCH_CHANNELS_PATH, SearchChannelsRequest, SearchChannelsResponse,
+};
 
 use crate::metrics::{Metrics, SearchOutcome};
 use crate::state::{IndexState, SearchError};
@@ -53,6 +55,7 @@ pub fn router(source: Arc<dyn Source>, metrics: Arc<Metrics>) -> Router {
             SEARCH_CHANNELS_PATH,
             post(search_channels).options(cors_preflight),
         )
+        .route(PING_PATH, get(|| async { StatusCode::NO_CONTENT }))
         .layer(axum::middleware::map_response(cors_open))
         .with_state(App { source, metrics })
 }
@@ -325,6 +328,16 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    }
+
+    #[tokio::test]
+    async fn ping_answers_a_get() {
+        let resp = router(Arc::new(Fixed(response())), Arc::new(Metrics::default()))
+            .oneshot(Request::get(PING_PATH).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     }
 

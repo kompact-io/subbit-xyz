@@ -19,7 +19,7 @@ use subbit_wallet::{Clock, Embedded, Note, Until, Wallet, drive};
 use tracing::{debug, error, info, warn};
 
 use subbit_claim::client::Client;
-use subbit_claim::config::{Config, NetworkParametersError};
+use subbit_claim::config::{Config, FuelConfig, NetworkParametersError};
 use subbit_claim::decide::{self, DecisionConfig};
 use subbit_claim::floe;
 use subbit_claim::keyring::Keyring;
@@ -279,11 +279,8 @@ impl Cli {
             .config
             .into_sources(Path::new("./subbit-claim-config.toml"), "SUBBIT_CLAIM_");
 
-        let config: Config = sources.load()?;
-        let network_parameters = config.network_parameters()?;
-        let network_id = network_parameters.network_id;
-
         if let Command::Fuel = self.command {
+            let config: FuelConfig = sources.load()?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -294,6 +291,10 @@ impl Cli {
             );
             return Ok(());
         }
+
+        let config: Config = sources.load()?;
+        let network_parameters = config.network_parameters()?;
+        let network_id = network_parameters.network_id;
 
         let wallet_signing_key: SigningKey = config.wallet_key.clone().into();
         let wallet_pay_hash =

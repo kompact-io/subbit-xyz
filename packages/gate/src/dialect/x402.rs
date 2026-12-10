@@ -4,7 +4,7 @@
 use base64::Engine;
 use http::StatusCode;
 use subbit_l2_dto::{
-    ChannelStatus, Error, MacTtl, Terms,
+    ChannelStatus, Error, MacTtl, Network, Terms,
     dialect::x402::{
         Payload, Request, Require, SCHEME, SubbitAccept, SubbitExtension, error_reason,
         spec::ResourceInfo, to_settlement_response,
@@ -124,7 +124,7 @@ impl Dialect for X402 {
 
 fn accepted_matches(accepted: &SubbitAccept, quote: &Quote) -> bool {
     accepted.scheme == SCHEME
-        && accepted.network == quote.terms.network.to_caip2()
+        && accepted.network.parse::<Network>() == Ok(quote.terms.network)
         && accepted.pay_to == quote.terms.script.to_string()
 }
 
@@ -205,7 +205,7 @@ mod tests {
 
     fn catalog_dto(cost: subbit_l2_dto::Cost) -> CatalogDto {
         CatalogDto {
-            resources: vec![(
+            resources: std::collections::BTreeMap::from([(
                 "/{*rest}".to_string(),
                 subbit_l2_dto::ResourceInfo {
                     cost,
@@ -216,7 +216,7 @@ mod tests {
                     tags: None,
                     icon_url: None,
                 },
-            )],
+            )]),
         }
     }
 
@@ -408,6 +408,48 @@ mod tests {
         let extension = subbit_l2_dto::dialect::x402::from_settlement_response(&body).status;
         assert_eq!(extension.channel.unwrap().spendable, Some(90));
         assert!(extension.mac.is_some());
+    }
+
+    fn matches_network(echoed: &str) -> bool {
+        let terms = test_terms();
+        let quote = Quote {
+            resource_url: "http://x/resource".to_string(),
+            cost: 0,
+            terms: &terms,
+            resource: terms
+                .catalog
+                .resources
+                .values()
+                .next()
+                .expect("one resource")
+                .clone(),
+        };
+        let mut accepted = accepted();
+        accepted.network = echoed.to_string();
+        accepted_matches(&accepted, &quote)
+    }
+
+    #[test]
+    fn accepted_network_matches_caip2() {
+        assert!(matches_network("cardano:preprod"));
+    }
+
+    #[test]
+    fn accepted_network_matches_cip34() {
+        assert!(matches_network("cip34:0-1"));
+    }
+
+    #[test]
+    fn accepted_network_rejects_cip34_of_another_network() {
+        assert!(!matches_network("cip34:0-2"));
+        assert!(!matches_network("cip34:1-764824073"));
+    }
+
+    #[test]
+    fn accepted_network_rejects_garbage() {
+        assert!(!matches_network(""));
+        assert!(!matches_network("cip34:0-"));
+        assert!(!matches_network("preprod"));
     }
 
     #[test]

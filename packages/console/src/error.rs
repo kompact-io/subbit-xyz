@@ -50,9 +50,6 @@ pub enum Error {
     Asset(String),
     #[error("nothing queued to submit")]
     NothingStaged,
-    /// Mempool had no room for even the first tx; everything is still staged.
-    #[error("node mempool full, nothing submitted (still staged)")]
-    MempoolFull,
     #[error("{0}")]
     Wallet(String),
     #[error("invalid JSON: {0}")]

@@ -130,7 +130,7 @@ mod tests {
 
     fn catalog_dto(cost: subbit_l2_dto::Cost) -> CatalogDto {
         CatalogDto {
-            resources: vec![(
+            resources: std::collections::BTreeMap::from([(
                 "/{*rest}".to_string(),
                 subbit_l2_dto::ResourceInfo {
                     cost,
@@ -141,7 +141,7 @@ mod tests {
                     tags: None,
                     icon_url: None,
                 },
-            )],
+            )]),
         }
     }
 

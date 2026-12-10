@@ -147,7 +147,7 @@ mod tests {
             confirmation_depth: 3,
             min_iou_amount: 0,
             catalog: Catalog {
-                resources: vec![(
+                resources: BTreeMap::from([(
                     "/{*rest}".to_string(),
                     ResourceInfo {
                         cost: Cost::Flat(0),
@@ -158,7 +158,7 @@ mod tests {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             reference_script: None,
         }

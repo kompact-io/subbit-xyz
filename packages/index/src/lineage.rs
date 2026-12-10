@@ -3,11 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use floe_dto_http::query::{ChainPoint, ReadTxRequest, Utxo};
+use floe_dto_http::query::{ChainPoint, Utxo};
 use subbit_core::Hash28;
-use subbit_index_dto_http::{
-    Channel, Channels, ConstantsExt, Item, Line, OutputReference, Point, Stagish,
-};
+use subbit_index_dto_http::{Item, Line, OutputReference, Point, Stagish};
 use subbit_l1_dto::{Constants, Stage};
 
 use subbit_floe::{ChannelSpec, parse_channel};
@@ -65,19 +63,6 @@ fn to_stagish(stage: &Stage, amount: u64) -> Stagish {
     }
 }
 
-type Partitions = BTreeMap<(Constants, Option<Hash28>), Vec<Parsed>>;
-
-fn partition(utxos: &[Utxo], spec: &ChannelSpec) -> Partitions {
-    let mut by_key: Partitions = BTreeMap::new();
-    for parsed in utxos.iter().filter_map(|u| parse(u, spec)) {
-        by_key
-            .entry((parsed.constants.clone(), parsed.stake_hash))
-            .or_default()
-            .push(parsed);
-    }
-    by_key
-}
-
 /// Links each TxO to its continuing output: the items created by the tx
 /// that spent it, lowest output index winning (tells mimics apart).
 /// Returns `(child, is_child)`.
@@ -117,15 +102,7 @@ pub(crate) fn index_by_ref(items: Vec<Parsed>) -> BTreeMap<OutputReference, Pars
 }
 
 /// Spends with no continuing child: those needing an end-marker, whose
-/// block the caller must resolve for `reconstruct`.
-pub fn spends_to_resolve(utxos: &[Utxo], spec: &ChannelSpec) -> BTreeSet<[u8; 32]> {
-    partition(utxos, spec)
-        .into_values()
-        .flat_map(|items| marker_spends(&index_by_ref(items)))
-        .collect()
-}
-
-/// [`spends_to_resolve`] for one partition.
+/// block the caller must resolve.
 pub(crate) fn marker_spends(by_ref: &BTreeMap<OutputReference, Parsed>) -> BTreeSet<[u8; 32]> {
     let (child, _) = link(by_ref);
     by_ref
@@ -193,54 +170,6 @@ pub(crate) fn build_lines(
             Line(line)
         })
         .collect()
-}
-
-/// The pure, I/O-free half of [`build_channels`], from already-fetched
-/// utxos (live and spent) and the tip seen with them. `spends`: block of
-/// each hash [`spends_to_resolve`] returns.
-pub fn reconstruct(
-    utxos: Vec<Utxo>,
-    spends: &BTreeMap<[u8; 32], Point>,
-    ledger_tip: ChainPoint,
-    spec: &ChannelSpec,
-) -> Channels {
-    let tip = chain_point_to_point(&ledger_tip);
-    let channels = partition(&utxos, spec)
-        .into_iter()
-        .map(|((constants, delegation), items)| Channel {
-            constants_ext: ConstantsExt {
-                constants,
-                delegation,
-            },
-            lines: build_lines(items, spends, tip),
-        })
-        .collect();
-
-    Channels { tip, channels }
-}
-
-/// Every channel at the validator, from any provider: filtering is the
-/// consumer's job (`subbit_gate::index_output`). A spending tx `read_tx`
-/// can't find falls back to the ledger tip.
-pub async fn build_channels(
-    client: &mut impl floe_client::Backend,
-    spec: &ChannelSpec,
-) -> floe_client::Result<Channels> {
-    let (utxos, ledger_tip) =
-        floe_client::search_history(client, spec.validator_hash, None).await?;
-    let mut spends = BTreeMap::new();
-    for hash in spends_to_resolve(&utxos, spec) {
-        match client.read_tx(ReadTxRequest { hash }).await? {
-            Some(resp) => {
-                spends.insert(hash, chain_point_to_point(&resp.tx.block_ref));
-            }
-            None => tracing::warn!(
-                tx_id = %hex::encode(hash),
-                "spending_tx_missing"
-            ),
-        }
-    }
-    Ok(reconstruct(utxos, &spends, ledger_tip, spec))
 }
 
 #[cfg(test)]

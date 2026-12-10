@@ -207,12 +207,7 @@ fn level_costs(catalog: &Catalog) -> anyhow::Result<BTreeMap<char, u64>> {
     let mut costs = BTreeMap::new();
     for &level in crate::catalog::LEVELS {
         let path = format!("/{}", crate::catalog::path(level));
-        match catalog
-            .resources
-            .iter()
-            .find(|(p, _)| *p == path)
-            .map(|(_, info)| &info.cost)
-        {
+        match catalog.resources.get(&path).map(|info| &info.cost) {
             Some(Cost::Flat(n)) => {
                 costs.insert(level, *n);
             }

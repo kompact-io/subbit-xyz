@@ -384,6 +384,27 @@ mod tests {
         assert_eq!(sources.load::<Cfg>().unwrap().key, "literal");
     }
 
+    /// What lets each stack layer add catalog routes over the base's.
+    #[test]
+    fn layers_merge_a_table_key_by_key() {
+        let d = dir("merge");
+        let base = write(
+            d.join("base.toml"),
+            "key = \"k\"\n[keys]\n\"/{*rest}\" = \"base\"\n\"/a\" = \"base\"\n",
+        );
+        let overlay = write(
+            d.join("overlay.toml"),
+            "[keys]\n\"/a\" = \"over\"\n\"/b\" = \"over\"\n",
+        );
+        let sources = Sources {
+            files: vec![&base, &overlay],
+            env_prefix: ENV,
+        };
+        let keys = sources.load::<Cfg>().unwrap().keys;
+        let want = [("/{*rest}", "base"), ("/a", "over"), ("/b", "over")];
+        assert_eq!(keys, want.map(|(k, v)| (k.into(), v.into())).into());
+    }
+
     #[test]
     fn both_forms_in_one_layer_is_an_error() {
         let d = dir("both");

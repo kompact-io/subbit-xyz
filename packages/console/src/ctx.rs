@@ -2162,7 +2162,9 @@ mod tests {
             close_period: Duration::from_secs(900),
             confirmation_depth: 3,
             min_iou_amount: 500,
-            catalog: subbit_l2_dto::Catalog { resources: vec![] },
+            catalog: subbit_l2_dto::Catalog {
+                resources: BTreeMap::new(),
+            },
             reference_script: output_ref,
         }
     }

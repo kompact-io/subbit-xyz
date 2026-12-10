@@ -99,7 +99,7 @@ pub(crate) mod tests {
             confirmation_depth: 3,
             min_iou_amount: 5_000,
             catalog: crate::Catalog {
-                resources: vec![(
+                resources: std::collections::BTreeMap::from([(
                     "/{*rest}".to_string(),
                     crate::ResourceInfo {
                         cost: crate::Cost::Flat(0),
@@ -110,7 +110,7 @@ pub(crate) mod tests {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             reference_script: None,
         }

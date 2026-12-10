@@ -21,7 +21,6 @@ done or decided; numbers behind items are in [`results.md`](../results.md).
   by ExUnits.
 - **Pin that a Sub never becomes a Settle.** Safe today; a test would lock it in: a Sub staged by
   keytag whose channel becomes Closed is evicted, no Will is built. Needs a signed IOU fixture.
-- **`subbit_tx::queue` writes `tx-dump-*.txt`** into the current directory.
 
 ## Provider state and memory
 
@@ -45,6 +44,10 @@ Blocks production.
 
 ## Gate and stamp performance
 
+- **Rate limiter unwired.** `gate::limiter` (`Limiter`, `Bucket`, per-action token buckets) is
+  built and tested, but nothing on the request path calls it; `gate.md` (refund) assumes it bounds
+  free 4xx requests. Wire it in with a `limiter` config section (removed 2026-12-10 while unread;
+  the old scenario values are in `106e63e`).
 - **W × k sweep** over request shape: needs H/L configurable and a W = 1 Standard-mode canary
   persona (canary ties W = 1 to ById, mixing pipelining with auth mode).
 - **Stamp `Config`** fields for H, L and `max_in_flight` (W is builder-only; the 3 in
@@ -64,12 +67,6 @@ Blocks production.
 - **Stamp on a non-2xx app response:** the reqwest middleware reads any non-2xx as the gate
   refusing and errors, though the gate accepted and the proxy relayed its status header. The
   refund lands on the gate; the stamp only learns it from the next reply.
-- Small: the raw `gate-client` `Client::spend` has no caller.
-
-## x402
-
-- **Network aliases.** `accepted_matches` (`gate/src/dialect/x402.rs`) compares only the CAIP-2
-  form; an echoed `accepted.network` in CIP-34 numeric form (`cip34:0-1`) should match too.
 
 ## Console and web app
 
@@ -119,8 +116,6 @@ Blocks production.
   - `submit` builds a `TxView` on every note even when nobody watches (canary pays for it);
   - `queueForgetInFlight` is no longer used by the app: delete or give it a place in the Tx tab;
   - a history entry's time is when the console saw it final, not the block time;
-  - the index health probe GETs `/query/search-channels` (POST only), so browsers log a 405;
-  - "Opened" renders in the warn colour while final: check the state tone.
 
 ## Canary
 
@@ -137,8 +132,6 @@ Blocks production.
   consumer showed `backing: Some` and an IOU off the 2,500 grid, while its siblings had
   none. An old channel still on chain may back it, which could also mislead Gate's
   settle-safety decisions.
-- `subbit-claim fuel` refuses to run without `server_endpoint`, though its help says it reads
-  only the config.
 
 ## Upstream
 
@@ -179,10 +172,8 @@ For newcomers, without claiming production readiness (alpha; `deploy.md` has the
   `subbit_tx::NetworkParameters` and audit the rest of the workspace.
 - Commit the dirty tree in pieces; treefmt and prettier; commit `packages/app/package-lock.json`.
 - Clippy warnings in `subbit-tx`, `subbit-wallet`, `subbit-floe`.
-- **Likely dead code:** `index::lineage::{reconstruct, build_channels, spends_to_resolve}` (no
-  callers outside the module); `console::Error::MempoolFull` (never constructed); gate
-  `config.limiter` (never used); `Stamp::resume`/cache "resume" path justified by the deleted CLI,
-  now only `Local`.
+- **Likely dead code:** `Stamp::resume`/cache "resume" path justified by the deleted CLI, now
+  only `Local`.
 - **Logging:** the convention is [observability.md](design/observability.md) (event names,
   conventional fields and units, `Secret` redaction, quiet dependencies through a normalised
   `log` bridge, typed errors). Remains: run each service's text, colour, piped and JSON output

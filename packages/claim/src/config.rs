@@ -55,6 +55,22 @@ pub struct TelemetryConfig {
     pub listen: String,
 }
 
+/// What `subbit-claim fuel` reads: a subset of [`Config`]'s keys, so the serving-only
+/// ones (`server_endpoint`, ...) are not required to print the wallet.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FuelConfig {
+    pub network: Network,
+    pub wallet_key: KeyHex,
+    #[serde(default = "build_config")]
+    pub build_config: subbit_tx::queue::BuildConfig,
+}
+
+impl FuelConfig {
+    pub fn wallet_address(&self) -> Address<kind::Any> {
+        Config::wallet_address_of(self.network, self.wallet_key.clone())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkParametersError {
     #[error("network magic 42 requires `devnet_profile`")]

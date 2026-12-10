@@ -88,7 +88,10 @@ mod tests {
     }
 
     fn index(resources: Vec<(String, ResourceInfo)>) -> Catalog {
-        Catalog::new(Dto { resources }).unwrap()
+        Catalog::new(Dto {
+            resources: resources.into_iter().collect(),
+        })
+        .unwrap()
     }
 
     #[test]

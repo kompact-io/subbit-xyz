@@ -136,9 +136,6 @@ impl Ctx {
         let index_source = config.index.is_some();
         let max_staleness = config.health.max_index_staleness;
 
-        // `config.limiter` isn't consumed yet: no `Limiter` is built and
-        // `default_channel` never seeds a `Bucket`, so rate limiting is inert.
-
         let ctx = Self::new(
             db,
             mac,

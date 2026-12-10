@@ -33,11 +33,11 @@ fn demo_catalog() -> Catalog {
         icon_url: None,
     };
     Catalog {
-        resources: vec![
+        resources: std::collections::BTreeMap::from([
             ("/{*rest}".to_string(), resource_info(Cost::Flat(FLAT_COST))),
             ("/echo/bytes".to_string(), resource_info(Cost::Bytes(BYTES))),
             ("/echo/custom".to_string(), resource_info(Cost::Custom(50))),
-        ],
+        ]),
     }
 }
 

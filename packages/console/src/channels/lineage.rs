@@ -363,6 +363,8 @@ fn annotate(
     if crate::channels::timeline::elapsed(&items) {
         label = "Elapsed".into();
     }
+    // "pending" = unconfirmed or awaiting action; "" = normal colour.
+    let tone = if split < items.len() { "pending" } else { tone };
     let finality = match (&finalized, &current) {
         (None, _) => "pending".to_string(),
         (Some(f), Some(c)) if f.txo_ref == c.txo_ref => "final".to_string(),
@@ -417,7 +419,7 @@ fn describe(
                 amount_text(amount),
                 amount_text(subbed)
             ),
-            "pending",
+            "",
         ),
         Stagish::Settled => ("Settled".into(), tone),
         Stagish::Closed { .. } => ("Closed".into(), tone),
@@ -580,7 +582,15 @@ mod tests {
         let view = annotate(&Line(vec![item(50)]), 100, 10, &live, &|n| format!("{n}!"));
         assert_eq!(view.actions, vec!["Add", "Close"]);
         assert_eq!(view.label, "Opened -- 1! funded, 0! subbed");
-        assert_eq!((view.tone, view.finality.as_str()), ("pending", "final"));
+        assert_eq!((view.tone, view.finality.as_str()), ("", "final"));
+    }
+
+    #[test]
+    fn unconfirmed_opened_is_pending() {
+        let view = annotate(&Line(vec![item(95)]), 100, 10, &no_live(), &|n| {
+            n.to_string()
+        });
+        assert_eq!(view.tone, "pending");
     }
 
     #[test]

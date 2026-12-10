@@ -1,5 +1,7 @@
 //! Wire shapes (`subbit_l2_dto::Terms.catalog`, x402's `SubbitExtra`).
 
+use std::collections::BTreeMap;
+
 use minicbor::{Decode, Encode};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -81,11 +83,12 @@ impl Cost {
 /// matchit path pattern -> `ResourceInfo`. No default field: blanket coverage
 /// is a catch-all entry (`"/{*rest}"`), which specific routes outrank. A
 /// catch-all never matches bare `/`; pricing `/` needs a literal `"/"` entry too.
+/// Keyed by pattern so layered configs merge route by route.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Catalog {
     #[n(0)]
-    pub resources: Vec<(String, ResourceInfo)>,
+    pub resources: BTreeMap<String, ResourceInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
@@ -218,7 +221,7 @@ mod tests {
     #[test]
     fn catalog_roundtrips_with_no_resources() {
         let catalog = Catalog {
-            resources: Vec::new(),
+            resources: BTreeMap::new(),
         };
         let bytes = minicbor::to_vec(&catalog).expect("encode failed");
         let decoded: Catalog = minicbor::decode(&bytes).expect("decode failed");
@@ -228,7 +231,7 @@ mod tests {
     #[test]
     fn catalog_roundtrips_with_a_resource() {
         let catalog = Catalog {
-            resources: vec![("/special".to_string(), resource_info())],
+            resources: BTreeMap::from([("/special".to_string(), resource_info())]),
         };
         let bytes = minicbor::to_vec(&catalog).expect("encode failed");
         let decoded: Catalog = minicbor::decode(&bytes).expect("decode failed");

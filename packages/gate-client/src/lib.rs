@@ -71,10 +71,6 @@ impl Client {
         })
     }
 
-    pub async fn spend(&self, path: &str, headers: &HeaderMap) -> Outcome {
-        self.call("spend", path, headers).await
-    }
-
     /// Spend, for an application that gates its own routes: it learns no
     /// dialect, only who paid and where their channel stands
     /// ([`Spent`]). The dialect's own reply headers come back too, for

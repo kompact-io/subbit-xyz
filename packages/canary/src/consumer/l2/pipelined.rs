@@ -142,7 +142,7 @@ fn reply(g: &Gate, error: Option<CoreError>) -> Reply {
 
 fn catalog_of_ten() -> Catalog {
     Catalog {
-        resources: vec![(
+        resources: std::collections::BTreeMap::from([(
             "/{*rest}".to_string(),
             ResourceInfo {
                 cost: Cost::Flat(COST),
@@ -153,7 +153,7 @@ fn catalog_of_ten() -> Catalog {
                 tags: None,
                 icon_url: None,
             },
-        )],
+        )]),
     }
 }
 

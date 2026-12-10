@@ -1,4 +1,4 @@
-//! The index's query API. Every route is POST, the body in the same
+//! The index's query API. Every query is POST, the body in the same
 //! negotiated format (JSON or CBOR) as the response.
 
 use crate::{Channel, Point};
@@ -7,6 +7,9 @@ use crate::{Channel, Point};
 use serde::{Deserialize, Serialize};
 
 pub const SEARCH_CHANNELS_PATH: &str = "/query/search-channels";
+/// GET, empty 204: reachability only, for clients that can't POST a query (a browser
+/// probe). Readiness is the telemetry port's `/health`.
+pub const PING_PATH: &str = "/ping";
 
 /// Channels changed since the client's last cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]

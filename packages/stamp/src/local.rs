@@ -45,7 +45,7 @@ impl Default for Config {
             cache: PathBuf::from("/tmp/subbit-state.cbor"),
             stamp: crate::Config::new(account, subbit_core::Duration::from_secs(3600)),
             catalog: CatalogDto {
-                resources: vec![(
+                resources: std::collections::BTreeMap::from([(
                     "/{*rest}".to_string(),
                     subbit_l2_dto::ResourceInfo {
                         cost: subbit_l2_dto::Cost::Flat(0),
@@ -56,7 +56,7 @@ impl Default for Config {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             auto_write: true,
         }
