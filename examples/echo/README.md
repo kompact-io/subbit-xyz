@@ -9,6 +9,7 @@ On a private devnet, with no external wallet or faucet ([stack](../../stack/READ
 has the one-off tool setup):
 
 ```sh
+# from repo root
 STACK_NETWORK=devnet STACK_APPS=echo stack/bin/run.sh
 ```
 
