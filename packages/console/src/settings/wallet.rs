@@ -111,8 +111,8 @@ mod tests {
     #[test]
     fn address_is_none_until_a_key_exists() {
         let mut store = Store::default();
-        assert!(address(&store, NetworkId::from(cardano_sdk::Network::Preprod)).is_none());
+        assert!(address(&store, NetworkId::from(cardano_sdk::PublicNetwork::Preprod)).is_none());
         generate(&mut store, [9u8; 32]);
-        assert!(address(&store, NetworkId::from(cardano_sdk::Network::Preprod)).is_some());
+        assert!(address(&store, NetworkId::from(cardano_sdk::PublicNetwork::Preprod)).is_some());
     }
 }

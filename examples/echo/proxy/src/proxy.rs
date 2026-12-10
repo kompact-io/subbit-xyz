@@ -38,7 +38,7 @@ mod without_subbit {
             session: &mut Session,
             _ctx: &mut Self::CTX,
         ) -> Result<Box<HttpPeer>> {
-            tracing::info!(path = %session.req_header().uri.path(), "request in");
+            tracing::debug!(path = %session.req_header().uri.path(), "request_received");
             Ok(Box::new(HttpPeer::new(self.upstream, false, String::new())))
         }
 
@@ -48,12 +48,12 @@ mod without_subbit {
             _e: Option<&pingora::Error>,
             _ctx: &mut Self::CTX,
         ) {
-            tracing::info!(
+            tracing::debug!(
                 status = session
                     .response_written()
                     .map(|r| r.status.as_u16())
                     .unwrap_or(0),
-                "response given"
+                "response_sent"
             );
         }
     }
@@ -147,7 +147,7 @@ mod with_subbit {
             session: &mut Session,
             _ctx: &mut Self::CTX,
         ) -> Result<Box<HttpPeer>> {
-            tracing::info!(path = %session.req_header().uri.path(), "request in");
+            tracing::debug!(path = %session.req_header().uri.path(), "request_received");
             Ok(Box::new(HttpPeer::new(self.upstream, false, String::new())))
         }
 
@@ -171,10 +171,10 @@ mod with_subbit {
             {
                 let path = session.req_header().uri.path().to_string();
                 // Fire-and-forget: a failed refund never fails the response already served.
-                if let subbit_gate_client::Outcome::Ko { status, .. } =
+                if let subbit_gate_client::Outcome::Ko { status, error, .. } =
                     client.refund(&path, &report).await
                 {
-                    tracing::warn!(status, "refund call failed");
+                    tracing::warn!(status, path = %path, error = %error, "refund_failed");
                 }
             }
             Ok(())
@@ -186,12 +186,12 @@ mod with_subbit {
             _e: Option<&pingora::Error>,
             _ctx: &mut Self::CTX,
         ) {
-            tracing::info!(
+            tracing::debug!(
                 status = session
                     .response_written()
                     .map(|r| r.status.as_u16())
                     .unwrap_or(0),
-                "response given"
+                "response_sent"
             );
         }
     }

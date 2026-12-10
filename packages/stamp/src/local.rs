@@ -38,7 +38,7 @@ impl Default for Config {
     /// Placeholder identity, edit before real use.
     fn default() -> Self {
         let account = crate::id::Config {
-            signing_key: [0; 32],
+            signing_key: subbit_core::Secret::new([0; 32]),
             tag: subbit_core::Tag::from(hex::decode("deadbeef").expect("valid hex")),
         };
         Self {

@@ -28,7 +28,10 @@ const POLICY: Policy = catalog::reject;
 type AcceptPolicy = fn(&SubbitAccept, Option<&SubbitAccept>) -> TermsDecision;
 const ACCEPT_POLICY: AcceptPolicy = x402_dialect::accept_once;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Dialect {
     Vanilla,
     X402,

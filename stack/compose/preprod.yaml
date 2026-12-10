@@ -1,0 +1,16 @@
+# Generated from nix/stack.nix by the nix-sync hook: do not edit.
+---
+processes:
+  chain-ready:
+    availability:
+      restart: 'no'
+    command: curl -fsS --retry 10 --retry-all-errors --retry-delay 3 -o /dev/null https://grpc.floe.kompact.io/health
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/chain-ready.log
+version: '0.5'

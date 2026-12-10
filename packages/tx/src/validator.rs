@@ -1,4 +1,3 @@
-use anyhow::anyhow;
 use cardano_sdk::{
     Address, Credential, Hash, Input, NetworkId, Output, PlutusScript, PlutusVersion, address::kind,
 };
@@ -40,14 +39,16 @@ impl Validator {
     }
 }
 
-pub fn plutus_version_from_str(s: &str) -> anyhow::Result<PlutusVersion> {
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("unknown plutus version {0:?}; only v1, v2 and v3 are known")]
+pub struct UnknownPlutusVersion(pub String);
+
+pub fn plutus_version_from_str(s: &str) -> Result<PlutusVersion, UnknownPlutusVersion> {
     match s {
         "v1" => Ok(PlutusVersion::V1),
         "v2" => Ok(PlutusVersion::V2),
         "v3" => Ok(PlutusVersion::V3),
-        _ => Err(anyhow!(
-            "unknown plutus version version={s}; only v1, v2 and v3 are known"
-        )),
+        _ => Err(UnknownPlutusVersion(s.to_owned())),
     }
 }
 

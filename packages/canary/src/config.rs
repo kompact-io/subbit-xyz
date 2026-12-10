@@ -16,14 +16,18 @@ pub struct Config {
     pub network: subbit_l2_dto::Network,
     /// Floe gRPC endpoint, for canary's own L1 work.
     pub floe_endpoint: String,
+    /// The devnet seed's `profile.json`: its protocol parameters and clock. Required on
+    /// `devnet`, an error elsewhere.
+    #[serde(default)]
+    pub devnet_profile: Option<std::path::PathBuf>,
     /// The provider's gate: its terms and its L2 routes.
     pub gate_url: String,
     /// The index consumers follow their channels through.
     pub index_url: String,
     /// Hex-encoded 32-byte root seed every consumer key is derived from.
-    pub l2_seed_hex: String,
+    pub l2_seed_hex: subbit_core::Secret<String>,
     /// Hex-encoded 32-byte signing key of the funded wallet that pays for every `Open`.
-    pub wallet_skey: String,
+    pub wallet_skey: subbit_core::Secret<String>,
     /// Private `/metrics` listener. Absent, none is opened.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
@@ -40,8 +44,9 @@ pub struct TelemetryConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Scenario {
-    /// What kinds of consumer exist: each a distribution over deposit, dialect, adds and
-    /// L2 behaviour. Which one a consumer is comes from `[spawn].mix`.
+    /// What kinds of consumer exist: each a distribution over deposit, adds and L2
+    /// behaviour. Which one a consumer is comes from `[spawn].mix`, its dialect from
+    /// `[spawn].dialects`.
     pub personas: BTreeMap<String, Persona>,
     pub spawn: crate::spawn::Config,
     /// Last round in which consumers are spawned; after it they finish on their own schedules.
@@ -145,11 +150,11 @@ impl Config {
     }
 
     pub fn l2_seed(&self) -> anyhow::Result<[u8; 32]> {
-        decode_32(&self.l2_seed_hex, "l2_seed_hex")
+        decode_32(self.l2_seed_hex.expose(), "l2_seed_hex")
     }
 
     pub fn wallet_skey(&self) -> anyhow::Result<[u8; 32]> {
-        decode_32(&self.wallet_skey, "wallet_skey")
+        decode_32(self.wallet_skey.expose(), "wallet_skey")
     }
 }
 

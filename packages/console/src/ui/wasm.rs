@@ -12,12 +12,14 @@ use std::str::FromStr;
 use wasm_bindgen::prelude::*;
 
 use cardano_sdk::{
-    Address, Credential, Hash, Input, Network, NetworkId, Output, Signature, Transaction, Value,
-    VerificationKey, address::kind, transaction::state,
+    Address, Credential, Hash, Input, NetworkId, Output, PublicNetwork, Signature, Transaction,
+    Value, VerificationKey, address::kind, transaction::state,
 };
 use subbit_core::{Hash28, VerifyingKey};
+use subbit_tx::NetworkParameters;
 use subbit_wallet::{Mule, Policy, Wallet};
 
+use crate::tx::plain;
 use crate::{Ctx, Logs, ProviderEntry, SigningKeyHex};
 
 fn entropy<const N: usize>(bytes: &[u8]) -> Result<[u8; N], JsError> {
@@ -31,6 +33,13 @@ fn js_err<E: std::fmt::Display>(e: E) -> JsError {
 }
 
 const STORAGE_KEY: &str = "subbit-console.store";
+
+fn storage_key(scope: Option<String>) -> String {
+    match scope {
+        Some(scope) => format!("{STORAGE_KEY}.{scope}"),
+        None => STORAGE_KEY.to_owned(),
+    }
+}
 
 fn local_storage() -> Result<web_sys::Storage, JsError> {
     web_sys::window()
@@ -266,10 +275,10 @@ impl JsConsole {
 
     /// Routine startup from `localStorage`; a missing key is a fresh default.
     #[wasm_bindgen(js_name = load)]
-    pub fn load() -> Result<JsConsole, JsError> {
+    pub fn load(scope: Option<String>) -> Result<JsConsole, JsError> {
         let storage = local_storage()?;
         let ctx = match storage
-            .get_item(STORAGE_KEY)
+            .get_item(&storage_key(scope))
             .map_err(|_| js_err("localStorage.getItem failed"))?
         {
             Some(text) => serde_json::from_str(&text).map_err(js_err)?,
@@ -284,37 +293,37 @@ impl JsConsole {
 
     /// Tells a first run from a returning user. Creates nothing.
     #[wasm_bindgen(js_name = exists)]
-    pub fn exists() -> bool {
+    pub fn exists(scope: Option<String>) -> bool {
         local_storage()
             .ok()
-            .and_then(|s| s.get_item(STORAGE_KEY).ok().flatten())
+            .and_then(|s| s.get_item(&storage_key(scope)).ok().flatten())
             .is_some()
     }
 
     /// Exactly as stored, for when `load` can't parse it: offered as a download.
     #[wasm_bindgen(js_name = rawStored)]
-    pub fn raw_stored() -> Option<String> {
+    pub fn raw_stored(scope: Option<String>) -> Option<String> {
         local_storage()
             .ok()
-            .and_then(|s| s.get_item(STORAGE_KEY).ok().flatten())
+            .and_then(|s| s.get_item(&storage_key(scope)).ok().flatten())
     }
 
     /// Afterwards `exists` is false. The in-memory console is untouched; the
     /// host must not `save` it back until setup is done.
     #[wasm_bindgen(js_name = erase)]
-    pub fn erase() -> Result<(), JsError> {
+    pub fn erase(scope: Option<String>) -> Result<(), JsError> {
         local_storage()?
-            .remove_item(STORAGE_KEY)
+            .remove_item(&storage_key(scope))
             .map_err(|_| js_err("localStorage.removeItem failed"))
     }
 
     /// Call after every mutation.
     #[wasm_bindgen(js_name = save)]
-    pub fn save(&self) -> Result<(), JsError> {
+    pub fn save(&self, scope: Option<String>) -> Result<(), JsError> {
         let storage = local_storage()?;
         let text = serde_json::to_string(&self.ctx).map_err(js_err)?;
         storage
-            .set_item(STORAGE_KEY, &text)
+            .set_item(&storage_key(scope), &text)
             .map_err(|_| js_err("localStorage.setItem failed"))
     }
 
@@ -622,7 +631,7 @@ impl JsConsole {
 
     fn plan(&self, address: Option<&str>, lovelace: &str) -> Result<JsTxPlan, JsError> {
         Ok(JsTxPlan {
-            network: self.ctx.config().network.clone(),
+            parameters: self.ctx.config().network_parameters().map_err(js_err)?,
             to: address.map(parse_address).transpose()?,
             lovelace: self
                 .ctx
@@ -669,6 +678,21 @@ impl JsConsole {
     #[wasm_bindgen(js_name = configSetIndex)]
     pub fn config_set_index(&mut self, url: &str) {
         self.ctx.config_set_index(url.to_string());
+    }
+
+    /// Explicit local-devnet configuration. `parameters` is a `NetworkParameters` as JSON.
+    #[wasm_bindgen(js_name = configSetDevnet)]
+    pub fn config_set_devnet(
+        &mut self,
+        floe: String,
+        index: String,
+        scope: String,
+        parameters: &str,
+    ) -> Result<(), JsError> {
+        let parameters: NetworkParameters = serde_json::from_str(parameters).map_err(js_err)?;
+        self.ctx
+            .config_set_devnet(floe, index, crate::config::Devnet { scope, parameters });
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = configSetProviderMode)]
@@ -1059,7 +1083,12 @@ impl JsConsole {
 
     #[wasm_bindgen(js_name = walletAddress)]
     pub fn wallet_address(&self, network: &str) -> Result<Option<String>, JsError> {
-        let network = NetworkId::from(Network::try_from(network).map_err(js_err)?);
+        let network =
+            if network == crate::config::DEVNET_NETWORK && network == self.ctx.config().network {
+                self.ctx.config().network_id().map_err(js_err)?
+            } else {
+                NetworkId::from(PublicNetwork::try_from(network).map_err(js_err)?)
+            };
         Ok(self.ctx.wallet_address(network).map(|a| a.to_string()))
     }
 }
@@ -1094,7 +1123,7 @@ pub struct JsConnect {
 
 #[wasm_bindgen]
 pub struct JsTxPlan {
-    network: String,
+    parameters: NetworkParameters,
     to: Option<Address<kind::Any>>,
     lovelace: u64,
 }
@@ -1185,7 +1214,7 @@ impl JsWallet {
     #[wasm_bindgen(js_name = sendPayment)]
     pub async fn send_payment(&mut self, plan: JsTxPlan) -> Result<String, JsError> {
         let to = need_to(&plan)?;
-        let hash = crate::send_payment(&mut self.mule, &plan.network, to, plan.lovelace)
+        let hash = plain::send_payment(&mut self.mule, &plan.parameters, to, plan.lovelace)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
@@ -1194,7 +1223,7 @@ impl JsWallet {
     /// Everything but the plan's amount, in as many txs as it takes; returns how many.
     pub async fn sweep(&mut self, plan: JsTxPlan) -> Result<u32, JsError> {
         let to = need_to(&plan)?;
-        let txs = crate::sweep(&mut self.mule, &plan.network, to, 30, plan.lovelace)
+        let txs = plain::sweep(&mut self.mule, &plan.parameters, to, 30, plan.lovelace)
             .await
             .map_err(js_err)?;
         Ok(txs as u32)
@@ -1203,7 +1232,7 @@ impl JsWallet {
     /// At the plan's address, else the wallet's own.
     #[wasm_bindgen(js_name = uploadReferenceScript)]
     pub async fn upload_reference_script(&mut self, plan: JsTxPlan) -> Result<String, JsError> {
-        let hash = crate::upload_reference_script(&mut self.mule, &plan.network, plan.to)
+        let hash = plain::upload_reference_script(&mut self.mule, &plan.parameters, plan.to)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
@@ -1211,7 +1240,7 @@ impl JsWallet {
 
     #[wasm_bindgen(js_name = teardownReferenceScript)]
     pub async fn teardown_reference_script(&mut self, plan: JsTxPlan) -> Result<String, JsError> {
-        let hash = crate::teardown_reference_script(&mut self.mule, &plan.network)
+        let hash = plain::teardown_reference_script(&mut self.mule, &plan.parameters)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())

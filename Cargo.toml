@@ -60,7 +60,7 @@ bytes = "1"
 axum = { version = "0.8.9" }
 base64 = "0.23.1"
 blake3 = "1.8.6"
-cardano-sdk = { git = "https://github.com/cardano-lightning/konduit.git", branch = "main" }
+cardano-sdk = { git = "https://github.com/cardano-lightning/konduit.git", branch = "subbitify" }
 clap = { version = "4.6.1", features = ["env", "derive"] }
 floe-client = { git = "https://github.com/kompact-io/floe", branch = "main", default-features = false }
 floe-dto-http = { git = "https://github.com/kompact-io/floe", branch = "main", default-features = false }
@@ -88,6 +88,7 @@ thiserror = { version = "2.0.17", default-features = false }
 tokio = { version = "1" }
 toml = "1.1.4"
 tracing = "0.1"
+tracing-log = "0.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 web-time = "1.1.0"
 # Keep matched with nixpkgs' versioned wasm-bindgen CLI and Floe's exact pin;

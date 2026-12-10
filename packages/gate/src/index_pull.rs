@@ -78,10 +78,7 @@ impl Puller {
             }
         };
         if report.reset {
-            tracing::warn!(
-                pages = report.pages,
-                "index said Gone: dropped the view and resynced from origin"
-            );
+            tracing::warn!(pages = report.pages, "index_view_reset");
         }
         let Some(tip) = self.follower.ledger_tip().copied() else {
             return Ok(Tick {
@@ -92,11 +89,6 @@ impl Puller {
         let retained = self.follower.retained_depth();
         let finality_depth = self.ctx.finality_depth();
         if retained < finality_depth {
-            tracing::error!(
-                retained,
-                finality_depth,
-                "index retains less history than finality_depth: not serving"
-            );
             self.ctx.set_index_halted(true);
             self.dirty = true;
             return Err(TickError::RetainedTooShallow {
@@ -186,6 +178,65 @@ impl Puller {
     }
 }
 
+/// Logs the pull loop's transitions, so neither a failing tick nor a
+/// refused request logs above DEBUG on every repeat.
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// `None` until the first observation.
+    serving: Option<bool>,
+    /// Consecutive failed ticks.
+    failures: u64,
+}
+
+/// A failing streak re-logs at WARN every this many ticks.
+const STILL_FAILING_EVERY: u64 = 10;
+
+impl Watch {
+    /// `serving` is `Ctx::serving` read after the tick. Returns the new
+    /// serving state iff it changed.
+    pub fn observe(
+        &mut self,
+        tick: &Result<Tick, TickError>,
+        serving: Result<(), String>,
+    ) -> Option<bool> {
+        match tick {
+            Ok(tick) => {
+                let failures = std::mem::take(&mut self.failures);
+                if failures > 0 {
+                    tracing::info!(failures, "index_tick_recovered");
+                }
+                tracing::debug!(
+                    pages = tick.report.pages,
+                    changed = tick.report.changed.len(),
+                    recomputed = tick.recomputed.len(),
+                    "index_tick"
+                );
+            }
+            Err(e) => {
+                self.failures += 1;
+                let failures = self.failures;
+                if failures == 1 {
+                    tracing::warn!(error = %e, "index_tick_failed");
+                } else if failures.is_multiple_of(STILL_FAILING_EVERY) {
+                    tracing::warn!(failures, error = %e, "index_tick_still_failing");
+                } else {
+                    tracing::debug!(failures, error = %e, "index_tick_failed");
+                }
+            }
+        }
+        let now = serving.is_ok();
+        if self.serving == Some(now) {
+            return None;
+        }
+        self.serving = Some(now);
+        match serving {
+            Ok(()) => tracing::info!("index_serving"),
+            Err(reason) => tracing::warn!(%reason, "index_not_serving"),
+        }
+        Some(now)
+    }
+}
+
 /// Failures are retried at the same pace; `Ctx` stops serving on its own.
 #[cfg(feature = "main")]
 pub async fn run(
@@ -194,20 +245,14 @@ pub async fn run(
     poll_interval: std::time::Duration,
     max_items: Option<u32>,
 ) {
-    let mut puller = Puller::new(ctx, max_items);
+    let mut puller = Puller::new(ctx.clone(), max_items);
+    let mut watch = Watch::default();
     let mut interval = tokio::time::interval(poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        match puller.tick(&mut backend).await {
-            Ok(tick) => tracing::debug!(
-                pages = tick.report.pages,
-                changed = tick.report.changed.len(),
-                recomputed = tick.recomputed.len(),
-                "index tick"
-            ),
-            Err(e) => tracing::warn!(error = %e, "index tick failed"),
-        }
+        let tick = puller.tick(&mut backend).await;
+        watch.observe(&tick, ctx.serving());
     }
 }
 

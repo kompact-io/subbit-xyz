@@ -12,12 +12,10 @@
 # about a third of a pipelined one's ~6.6k/s. To keep ~0.033 ADA/s each, a spend costs
 # about 3x as much: levels `i` (5) and `v` (25) are drawn uniformly, mean 15 lovelace
 # (`gate.toml`). ~2.3k/s x 15 = ~0.035 ADA/s:
-#   deposit 20 ADA + 4 Adds x 10 ADA = 60 ADA paid in; closes with ~8 ADA left,
-#   so ~52 ADA spent, ~1,500-1,800 s. Adds land about every 300-350 s.
+#   deposit 20 ADA + 40 ADA of threshold Adds = 60 ADA paid in, all of it spent: each Add
+#   tops the balance back up to 18 ADA once it falls to 8 ADA (about 4 of ~10 ADA, every
+#   ~300 s), then the consumer spends down to `InsufficientFunds` and closes. ~1,700-1,800 s.
 # The per-consumer rate is an estimate: if the run is far off, retune `levels`.
-#
-# No `cutoff_frac`: it is a fraction of the deposit fixed at spawn, so it would stop the
-# loop before any Add could extend it.
 
 elapse_margin_secs = 120
 max_loop_time_secs = 3000
@@ -26,28 +24,16 @@ round_secs = 10
 max_rounds = 3
 drain_grace_rounds = 200
 
-[personas.byid_vanilla]
-deposit = [20_000_000, 20_000_000]
-x402 = 0.0
-adds = [4, 4]
-add_frac = [0.5, 0.5]
-add_below = [8_000_000, 8_000_000]
-levels = ["i", "v"]
-behaviour = { paced = { every_ms = [0, 0] } }
-pipeline = [1, 1]
-
-[personas.byid_x402]
-deposit = [20_000_000, 20_000_000]
-x402 = 1.0
-adds = [4, 4]
-add_frac = [0.5, 0.5]
-add_below = [8_000_000, 8_000_000]
-levels = ["i", "v"]
-behaviour = { paced = { every_ms = [0, 0] } }
-pipeline = [1, 1]
+[personas.byid]
+deposit = 20_000_000
+adds = { kind = "threshold", budget = 40_000_000, trigger_at = 8_000_000, up_to = 18_000_000 }
+levels = { i = 1, v = 1 }
+pipeline = 1
+behaviour = { paced = { every_ms = 0 } }
 
 [spawn]
-mix = { byid_vanilla = 1, byid_x402 = 1 }
+mix = { byid = 1 }
+dialects = { vanilla = 1, x402 = 1 }
 target_live = 10
 total = 10
 expected_lifetime_rounds = 1

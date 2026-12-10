@@ -3,6 +3,7 @@ use std::ops::Deref;
 
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
+use subbit_core::Secret;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode, Default,
@@ -10,25 +11,25 @@ use serde::{Deserialize, Serialize};
 pub struct Key(
     #[serde(with = "crate::hex_bytes")]
     #[n(0)]
-    [u8; blake3::KEY_LEN],
+    Secret<[u8; blake3::KEY_LEN]>,
 );
 
 impl Deref for Key {
     type Target = [u8; blake3::KEY_LEN];
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.0.expose()
     }
 }
 
 impl From<[u8; blake3::KEY_LEN]> for Key {
     fn from(bytes: [u8; blake3::KEY_LEN]) -> Self {
-        Self(bytes)
+        Self(Secret::new(bytes))
     }
 }
 
 impl From<Key> for [u8; blake3::KEY_LEN] {
     fn from(key: Key) -> Self {
-        key.0
+        key.0.into_inner()
     }
 }
 
@@ -91,6 +92,26 @@ impl Mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_debug_hides_the_key_but_serde_keeps_it() {
+        let config = crate::config::Config {
+            mac_key: Key::from([0xAB; blake3::KEY_LEN]),
+            ..Default::default()
+        };
+        let key_hex = hex::encode([0xABu8; blake3::KEY_LEN]);
+
+        let shown = format!("{config:?}");
+        assert!(shown.contains("mac_key: Key(<redacted>)"));
+        assert!(!shown.contains(&key_hex) && !shown.contains("171"));
+
+        let json = serde_json::to_string(&config.mac_key).unwrap();
+        assert_eq!(json, format!("\"{key_hex}\""));
+        let back: Key = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, config.mac_key);
+        let cbor = minicbor::to_vec(config.mac_key).unwrap();
+        assert_eq!(minicbor::decode::<Key>(&cbor).unwrap(), config.mac_key);
+    }
 
     #[test]
     fn signature_is_20_bytes() {

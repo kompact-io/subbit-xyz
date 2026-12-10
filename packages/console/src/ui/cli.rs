@@ -66,8 +66,25 @@ async fn dispatch(
                 *dirty = true;
                 r.out(ctx.config())?;
             }
+            ConfigCmd::Devnet {
+                floe,
+                index,
+                profile,
+            } => {
+                let devnet = crate::config::Devnet::from_profile_file(&profile)?;
+                ctx.config_set_devnet(floe, index, devnet);
+                *dirty = true;
+                r.out(ctx.config())?;
+            }
         },
-        Cmd::Channels { depth } => {
+        Cmd::Channels {
+            cmd: Some(ChannelsCmd::StampSetup { keytag }),
+            ..
+        } => {
+            let setup = ctx.stamp_setup_for_keytag(&keytag)?;
+            r.secret(&keytag, &setup.to_string())?;
+        }
+        Cmd::Channels { depth, cmd: None } => {
             let mut backend = floe(ctx).await?;
             // The synced lineage lives next to the store, so a run is a delta.
             let sync = io::sync_path(store);
@@ -303,9 +320,13 @@ async fn dispatch(
                     .map_err(|e| Error::Wallet(e.to_string()))?;
                 let mut wallet = embedded(ctx).await?;
                 r.note("sending -- waiting for it to land");
-                let hash =
-                    crate::send_payment(&mut wallet, &ctx.config().network.clone(), to, lovelace)
-                        .await?;
+                let hash = crate::send_payment(
+                    &mut wallet,
+                    &ctx.config().network_parameters()?,
+                    to,
+                    lovelace,
+                )
+                .await?;
                 r.out(&json!({ "tx": hash.to_string(), "amount": ctx.amount_text(&subbit_core::Asset::Lovelace, lovelace) }))?;
             }
             WalletCmd::Sweep {
@@ -320,7 +341,7 @@ async fn dispatch(
                 r.note("sweeping -- waiting for each batch to land");
                 let txs = crate::sweep(
                     &mut wallet,
-                    &ctx.config().network.clone(),
+                    &ctx.config().network_parameters()?,
                     to,
                     max_inputs,
                     margin,
@@ -332,17 +353,17 @@ async fn dispatch(
         },
         Cmd::Reference(c) => {
             let mut wallet = embedded(ctx).await?;
-            let network = ctx.config().network.clone();
+            let parameters = ctx.config().network_parameters()?;
             let hash = match c {
                 ReferenceCmd::Upload { address } => {
                     let address = address
                         .map(|a| cardano_sdk::Address::from_str(&a))
                         .transpose()
                         .map_err(|e| Error::Wallet(e.to_string()))?;
-                    crate::upload_reference_script(&mut wallet, &network, address).await?
+                    crate::upload_reference_script(&mut wallet, &parameters, address).await?
                 }
                 ReferenceCmd::Teardown => {
-                    crate::teardown_reference_script(&mut wallet, &network).await?
+                    crate::teardown_reference_script(&mut wallet, &parameters).await?
                 }
             };
             r.out(&json!({ "tx": hash.to_string() }))?;

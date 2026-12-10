@@ -45,7 +45,7 @@ impl From<db::Error> for Error {
     fn from(value: db::Error) -> Self {
         match value {
             db::Error::Backend(e) => {
-                tracing::error!(error = %e, "db backend error");
+                tracing::error!(error = %e, "db_backend_failed");
                 Self::Other
             }
             db::Error::NotFound => Self::NoChannel,
@@ -63,6 +63,8 @@ pub(crate) enum Outcome {
     Rejected(Error, Wire),
     /// `Error::Other`: our fault.
     Failed(Wire),
+    /// Index not serving: `index_pull` logs the transition, not each request.
+    Unavailable(Wire),
 }
 
 impl Outcome {
@@ -72,7 +74,8 @@ impl Outcome {
             | Outcome::Challenge(w)
             | Outcome::Decode(w)
             | Outcome::Rejected(_, w)
-            | Outcome::Failed(w) => w,
+            | Outcome::Failed(w)
+            | Outcome::Unavailable(w) => w,
         }
     }
 
@@ -82,7 +85,8 @@ impl Outcome {
             | Outcome::Challenge(w)
             | Outcome::Decode(w)
             | Outcome::Rejected(_, w)
-            | Outcome::Failed(w) => w,
+            | Outcome::Failed(w)
+            | Outcome::Unavailable(w) => w,
         }
     }
 }
@@ -228,7 +232,7 @@ impl Ctx {
     }
 
     /// Always `Ok` without an index source.
-    fn serving(&self) -> Result<(), String> {
+    pub fn serving(&self) -> Result<(), String> {
         let Some(max) = self.index_max_staleness else {
             return Ok(());
         };
@@ -272,8 +276,7 @@ impl Ctx {
     }
 
     fn not_serving(reason: String) -> Outcome {
-        tracing::warn!(%reason, "refusing request: index not serving");
-        Outcome::Failed(Wire::text(
+        Outcome::Unavailable(Wire::text(
             http::StatusCode::SERVICE_UNAVAILABLE,
             format!("index unavailable: {reason}"),
         ))
@@ -287,7 +290,7 @@ impl Ctx {
         span.record("status", outcome.wire().status.as_u16());
         span.record("outcome", kind.outcome());
         span.record("reason", kind.reason());
-        tracing::debug!("handled");
+        tracing::debug!("request_handled");
         outcome.into_wire()
     }
 
@@ -356,8 +359,8 @@ impl Ctx {
             .flatten();
         if let Some(current) = &current {
             tracing::debug!(
-                current_amount = current.iou.amount(),
-                "corrective status attached"
+                iou_amount = current.iou.amount(),
+                "corrective_status_attached"
             );
         }
         let wire = dialect.error(err, quote, current);
@@ -525,7 +528,7 @@ impl Ctx {
             tip_height,
             keytags = groups.len(),
             finality_depth = self.finality_depth,
-            "applying index decisions"
+            "index_decisions_applying"
         );
         let mut decisions = Vec::with_capacity(groups.len());
         for (keytag, channels) in groups {
@@ -550,7 +553,7 @@ impl Ctx {
                         tip_height,
                         previous_backing = previous.as_ref().map(tracing::field::display),
                         new_backing = decision.backing.as_ref().map(tracing::field::display),
-                        "backing changed"
+                        "backing_changed"
                     );
                 }
             }

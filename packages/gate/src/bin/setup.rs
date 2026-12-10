@@ -28,12 +28,12 @@ struct Cli {
 enum Command {
     /// Write or update the base in <DIR>: a walkthrough on a terminal, else flags and defaults
     Setup(SetupArgs),
-    /// Check <DIR>'s base, under an overlay, as the services load it
+    /// Check <DIR>'s base, under overlays, as the services load it
     Check {
         dir: PathBuf,
-        /// Scenario dir: files of the same names layered over the base
+        /// A dir of files of the same names layered over the base; repeatable, last wins
         #[arg(long)]
-        overlay: Option<PathBuf>,
+        overlay: Vec<PathBuf>,
         /// Print the summary as JSON
         #[arg(long)]
         json: bool,
@@ -70,14 +70,30 @@ struct SetupArgs {
     defaults: bool,
 }
 
-const NETWORKS: [Network; 3] = [Network::Preprod, Network::Preview, Network::Mainnet];
+const NETWORKS: [Network; 3] = [Network::PREPROD, Network::PREVIEW, Network::MAINNET];
 
 fn parse_network(s: &str) -> Result<Network, String> {
-    Network::try_from(s).map_err(|e| e.to_string())
+    s.parse::<Network>().map_err(|e| e.to_string())
 }
 
 fn parse_address(s: &str) -> Result<Address<kind::Shelley>, String> {
-    s.parse().map_err(|e: anyhow::Error| e.to_string())
+    s.parse::<Address<kind::Shelley>>()
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error(transparent)]
+    Setup(#[from] setup::Error),
+    #[error("prompt: {0}")]
+    Prompt(#[from] dialoguer::Error),
+    #[error("no default Floe endpoint on {0}: pass --floe")]
+    NoFloe(Network),
+    /// A prompt's answer its validator passed but its parser refused.
+    #[error("{0}")]
+    Invalid(String),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 fn parse_close_period(s: &str) -> Result<Duration, String> {
@@ -106,11 +122,36 @@ fn parse_key(s: &str) -> Result<[u8; 32], String> {
     subbit_config::key::parse(s).ok_or_else(|| "not 32 bytes of hex".to_string())
 }
 
-fn main() -> anyhow::Result<ExitCode> {
-    match Cli::parse().command {
+/// Scripted `setup` logs; the walkthrough and `check` print.
+fn main() -> ExitCode {
+    let command = Cli::parse().command;
+    let logs = matches!(&command, Command::Setup(args) if !interactive(args));
+    if logs {
+        subbit_telemetry::init_tracing("info");
+    }
+    match run(command) {
+        Ok(code) => code,
+        Err(e) if logs => {
+            tracing::error!(error = %e, "setup_failed");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn interactive(args: &SetupArgs) -> bool {
+    !args.defaults && std::io::stdin().is_terminal()
+}
+
+fn run(command: Command) -> Result<ExitCode, Error> {
+    match command {
         Command::Setup(args) => {
             let known = Defaults::load(&args.dir)?;
-            let plan = match !args.defaults && std::io::stdin().is_terminal() {
+            let interactive = interactive(&args);
+            let plan = match interactive {
                 true => match walkthrough(&args, &known)? {
                     Some(plan) => plan,
                     None => {
@@ -120,27 +161,34 @@ fn main() -> anyhow::Result<ExitCode> {
                 },
                 false => {
                     let (inputs, plan) = scripted(&args, &known)?;
-                    review(&args.dir, &inputs, &plan);
+                    tracing::info!(
+                        dir = %args.dir.display(),
+                        network = %inputs.network,
+                        "provider_configs_writing"
+                    );
                     plan
                 }
             };
             plan.apply()?;
-            println!();
-            report(setup::check(&args.dir, None), false)
+            let result = setup::check(&args.dir, &[]);
+            if interactive {
+                println!();
+                report(result, false)
+            } else {
+                Ok(log_setup(result))
+            }
         }
-        Command::Check { dir, overlay, json } => {
-            report(setup::check(&dir, overlay.as_deref()), json)
-        }
+        Command::Check { dir, overlay, json } => report(setup::check(&dir, &overlay), json),
     }
 }
 
-fn scripted(args: &SetupArgs, known: &Defaults) -> anyhow::Result<(Inputs, Plan)> {
+fn scripted(args: &SetupArgs, known: &Defaults) -> Result<(Inputs, Plan), Error> {
     let network = args.network.unwrap_or(known.network());
     let floe = args
         .floe
         .clone()
         .or(known.floe(network))
-        .ok_or_else(|| anyhow::anyhow!("no default Floe endpoint on {network}: pass --floe"))?;
+        .ok_or(Error::NoFloe(network))?;
     let offer = known.offer();
     let inputs = Inputs {
         network,
@@ -158,7 +206,7 @@ fn scripted(args: &SetupArgs, known: &Defaults) -> anyhow::Result<(Inputs, Plan)
 }
 
 /// The plan, once confirmed; `None` if declined.
-fn walkthrough(args: &SetupArgs, known: &Defaults) -> anyhow::Result<Option<Plan>> {
+fn walkthrough(args: &SetupArgs, known: &Defaults) -> Result<Option<Plan>, Error> {
     let dir = &args.dir;
     println!(
         "Writes the provider's base in {}:\n\
@@ -203,7 +251,7 @@ fn walkthrough(args: &SetupArgs, known: &Defaults) -> anyhow::Result<Option<Plan
     let mut planned = KeyPlans::ORDER
         .into_iter()
         .map(|secret| ask_key(dir, secret, network))
-        .collect::<anyhow::Result<Vec<_>>>()?
+        .collect::<Result<Vec<_>, Error>>()?
         .into_iter();
     let (Some(gate_mac), Some(provider), Some(claim_wallet)) =
         (planned.next(), planned.next(), planned.next())
@@ -216,7 +264,7 @@ fn walkthrough(args: &SetupArgs, known: &Defaults) -> anyhow::Result<Option<Plan
         claim_wallet,
     };
 
-    let wallet = setup::wallet_address(network, keys.claim_wallet.key).to_string();
+    let wallet = setup::wallet_address(network, *keys.claim_wallet.key.expose()).to_string();
     heading(
         "Reference script host",
         "Where claim puts the validator's reference script.",
@@ -323,7 +371,7 @@ impl KeyChoice {
     }
 }
 
-fn ask_key(dir: &Path, secret: Secret, network: Network) -> anyhow::Result<Planned> {
+fn ask_key(dir: &Path, secret: Secret, network: Network) -> Result<Planned, Error> {
     let About {
         title,
         about,
@@ -333,7 +381,7 @@ fn ask_key(dir: &Path, secret: Secret, network: Network) -> anyhow::Result<Plann
     let found = Found::read(&dir.join(secret.file));
     let choices: &[KeyChoice] = match &found {
         Found::Key(key) => {
-            if let Some(implied) = implies(secret, *key, network) {
+            if let Some(implied) = implies(secret, *key.expose(), network) {
                 println!("  existing: {implied}");
             }
             &[KeyChoice::Keep, KeyChoice::Generate, KeyChoice::Enter]
@@ -357,12 +405,14 @@ fn ask_key(dir: &Path, secret: Secret, network: Network) -> anyhow::Result<Plann
                 .with_prompt("Key (32 bytes, hex)")
                 .validate_with(|s: &String| parse_key(s).map(drop))
                 .interact_text()?;
-            KeyPlan::Import(parse_key(&text).map_err(anyhow::Error::msg)?)
+            KeyPlan::Import(subbit_core::Secret::new(
+                parse_key(&text).map_err(Error::Invalid)?,
+            ))
         }
     };
     let planned = Planned::new(dir, secret, &found, plan)?;
     if plan != KeyPlan::Keep
-        && let Some(implied) = implies(secret, planned.key, network)
+        && let Some(implied) = implies(secret, *planned.key.expose(), network)
     {
         println!("  new: {implied}");
     }
@@ -373,7 +423,7 @@ fn ask_key(dir: &Path, secret: Secret, network: Network) -> anyhow::Result<Plann
             .default(false)
             .interact()?;
         if !replace {
-            return Planned::new(dir, secret, &found, KeyPlan::Keep);
+            return Ok(Planned::new(dir, secret, &found, KeyPlan::Keep)?);
         }
     }
     Ok(planned)
@@ -384,7 +434,7 @@ fn ask_address(
     label: &str,
     wallet: &str,
     existing: Option<Address<kind::Shelley>>,
-) -> anyhow::Result<Option<Address<kind::Shelley>>> {
+) -> Result<Option<Address<kind::Shelley>>, Error> {
     let mut items = vec![format!("Claim's own wallet ({wallet})")];
     if let Some(existing) = &existing {
         items.push(format!("Keep existing ({existing})"));
@@ -404,12 +454,12 @@ fn ask_address(
                 .with_prompt(label)
                 .validate_with(|s: &String| parse_address(s).map(drop))
                 .interact_text()?;
-            Ok(Some(parse_address(&text).map_err(anyhow::Error::msg)?))
+            Ok(Some(parse_address(&text).map_err(Error::Invalid)?))
         }
     }
 }
 
-fn ask_offer(args: &SetupArgs, known: Offer) -> anyhow::Result<Offer> {
+fn ask_offer(args: &SetupArgs, known: Offer) -> Result<Offer, Error> {
     heading(
         "Close period",
         "Gate's `terms.close_period`: how long a consumer's close waits for the provider to \
@@ -427,7 +477,7 @@ fn ask_offer(args: &SetupArgs, known: Offer) -> anyhow::Result<Offer> {
                 .validate_with(|s: &String| parse_close_period(s).map(drop))
                 .interact_text()?,
         )
-        .map_err(anyhow::Error::msg)?,
+        .map_err(Error::Invalid)?,
     };
     heading(
         "Confirmation depth",
@@ -462,7 +512,7 @@ fn ask_offer(args: &SetupArgs, known: Offer) -> anyhow::Result<Offer> {
 
 /// What `plan` writes, and what it means.
 fn review(dir: &Path, inputs: &Inputs, plan: &Plan) {
-    let wallet = setup::wallet_address(inputs.network, plan.keys.claim_wallet.key);
+    let wallet = setup::wallet_address(inputs.network, *plan.keys.claim_wallet.key.expose());
     let or_wallet = |addr: &Option<Address<kind::Shelley>>| match addr {
         Some(addr) => addr.to_string(),
         None => format!("claim's wallet ({wallet})"),
@@ -481,7 +531,7 @@ fn review(dir: &Path, inputs: &Inputs, plan: &Plan) {
         ("validator", setup::validator().to_string()),
         (
             "provider",
-            setup::provider_hash(plan.keys.provider.key).to_string(),
+            setup::provider_hash(*plan.keys.provider.key.expose()).to_string(),
         ),
         ("claim wallet", format!("{wallet} (fund it)")),
     ];
@@ -524,7 +574,26 @@ fn print_summary(summary: &setup::Summary) {
     );
 }
 
-fn report(result: Result<setup::Summary, Vec<String>>, json: bool) -> anyhow::Result<ExitCode> {
+fn log_setup(result: Result<setup::Summary, Vec<String>>) -> ExitCode {
+    match result {
+        Ok(summary) => {
+            tracing::info!(
+                provider = %summary.provider,
+                claim_wallet = %summary.claim_wallet_address,
+                "provider_configs_ready"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(failures) => {
+            for failure in failures {
+                tracing::error!(error = %failure, "setup_failed");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report(result: Result<setup::Summary, Vec<String>>, json: bool) -> Result<ExitCode, Error> {
     match result {
         Ok(summary) if json => println!("{}", serde_json::to_string(&summary)?),
         Ok(summary) => print_summary(&summary),

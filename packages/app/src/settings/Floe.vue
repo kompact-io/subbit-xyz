@@ -16,6 +16,11 @@ import Wizard from "../components/Wizard.vue";
 import { health, probeAll } from "../health.js";
 
 const cfg = view((s) => J(s.configJson()));
+const networks = computed(() =>
+  cfg.value.devnet
+    ? ["testnet_42", "preprod", "mainnet", "preview"]
+    : ["preprod", "mainnet", "preview"],
+);
 const editing = ref(false);
 const url = ref("");
 const indexUrl = ref("");
@@ -73,11 +78,7 @@ import Info from "../components/Info.vue";
           ><label
             >Network
             <select v-model="net">
-              <option
-                v-for="n in ['preprod', 'mainnet', 'preview']"
-                :key="n"
-                :value="n"
-              >
+              <option v-for="n in networks" :key="n" :value="n">
                 {{ n }}
               </option>
             </select>

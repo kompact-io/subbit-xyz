@@ -21,7 +21,6 @@ done or decided; numbers behind items are in [`results.md`](../results.md).
   by ExUnits.
 - **Pin that a Sub never becomes a Settle.** Safe today; a test would lock it in: a Sub staged by
   keytag whose channel becomes Closed is evicted, no Will is built. Needs a signed IOU fixture.
-- **Claim out of collateral logs** "driving the lifecycle failed" about 10 times a second.
 - **`subbit_tx::queue` writes `tx-dump-*.txt`** into the current directory.
 
 ## Provider state and memory
@@ -108,8 +107,15 @@ Blocks production.
 - `max_rounds` caps spawns at about `r × max_rounds`, so a larger `total` is never reached.
 - Delete leftovers: the per-consumer terms re-fetch in `any_stamp`, `drain_landed`/`take_landed`,
   `require_claim_win`, possibly `StoreMirror`.
-- **Devnet stack** (later): one `mkCanaryStack { network }`; open: what serves Floe's API on a
-  devnet, and how it is seeded (genesis funds, reference script).
+- **Full rerun on the persona API.** Smoke passed on preprod and devnet (2026-12-09); the
+  firehose 1-1 and 8-8 scenarios (threshold `Add`s, budget 40 ADA) have never run, and
+  `results.md`'s canary numbers predate the rewrite.
+- **A backing from an earlier run?** Preprod smokes reuse keytags (same seed), and one
+  consumer showed `backing: Some` and an IOU off the 2,500 grid, while its siblings had
+  none. An old channel still on chain may back it, which could also mislead Gate's
+  settle-safety decisions.
+- `subbit-claim fuel` refuses to run without `server_endpoint`, though its help says it reads
+  only the config.
 
 ## Upstream
 
@@ -118,18 +124,25 @@ Blocks production.
   index cold start now, more for the console's first Floe sync.
 - **Floe/amaru:** serve protocol parameters and the network id, so claim and the console stop
   hardcoding per-network values. Blocked on amaru.
+- **Konduit SDK preprod `start_time`.** `7c4fc97` (branch `subbitify`) made `start_time` the
+  POSIX time of `first_shelley_slot` but kept a stale preprod value, `1_595_967_611_000`
+  (2020-07-28); it should be `1_655_769_600_000` (2022-06-21, slot 86400). Every preprod slot
+  came out ~59.8M too high. `NetworkParameters::for_public` re-anchors it (FIXME); not reported
+  upstream yet.
 
 ## Repo hygiene
 
+- **Keep `anyhow` out of libraries.** Replace `anyhow` in library targets with typed errors
+  that preserve their sources. Keep `anyhow` for executable targets only. Start with
+  `subbit_tx::NetworkParameters` and audit the rest of the workspace.
 - Commit the dirty tree in pieces; treefmt and prettier; commit `packages/app/package-lock.json`.
 - Clippy warnings in `subbit-tx`, `subbit-wallet`, `subbit-floe`.
 - **Likely dead code:** `index::lineage::{reconstruct, build_channels, spends_to_resolve}` (no
   callers outside the module); `console::Error::MempoolFull` (never constructed); gate
   `config.limiter` (never used); `Stamp::resume`/cache "resume" path justified by the deleted CLI,
   now only `Local`.
-- **Rationalize logging:** one convention for events across services. Today the message is
-  sometimes a snake_case event name (`tidy`, `l2_flat`, `fund`) and sometimes prose ("claim
-  batch final"); some events carry a JSON blob (`event = %event.log()`) where others use flat
-  fields; units sit in names inconsistently (`_ms`, `_s`, float `elapsed_s`);
-  `#[instrument(ret)]` emits a message-less event; the submit lifecycle is logged both by
-  console (`tx`) and by claim (its own prose per `Event`).
+- **Logging:** the convention is [observability.md](design/observability.md) (event names,
+  conventional fields and units, `Secret` redaction, quiet dependencies through a normalised
+  `log` bridge, typed errors). Remains: run each service's text, colour, piped and JSON output
+  and its `RUST_LOG` filters under request load and with Floe down, and check INFO stays
+  bounded.

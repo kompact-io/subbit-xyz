@@ -102,9 +102,9 @@ impl Wallet for Cip30 {
             .ok_or_else(|| Error::Js("getNetworkId didn't return a number".into()))?;
         // CIP-30 only distinguishes testnet (0) from mainnet (1).
         let network = if id as u64 == 1 {
-            cardano_sdk::Network::Mainnet
+            cardano_sdk::PublicNetwork::Mainnet
         } else {
-            cardano_sdk::Network::Preprod
+            cardano_sdk::PublicNetwork::Preprod
         };
         Ok(NetworkId::from(network))
     }

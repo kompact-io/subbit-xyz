@@ -81,7 +81,7 @@ fn smoke() -> PathBuf {
 fn a_written_base_checks_alone_and_under_a_scenario() {
     let dir = tempfile::tempdir().unwrap();
     setup_defaults(dir.path());
-    let summary = setup::check(dir.path(), None).unwrap();
+    let summary = setup::check(dir.path(), &[]).unwrap();
     assert_eq!(summary.network, "preprod");
     assert_eq!(summary.floe, "https://grpc.floe.kompact.io");
     assert_eq!(summary.validator, setup::validator().to_string());
@@ -91,14 +91,14 @@ fn a_written_base_checks_alone_and_under_a_scenario() {
         [dir.path().join("secrets/gate-mac.key")]
     );
     assert_eq!(summary.secrets[&Service::Claim].len(), 2);
-    setup::check(dir.path(), Some(&smoke())).unwrap();
+    setup::check(dir.path(), &[smoke()]).unwrap();
 }
 
 #[test]
 fn a_rerun_keeps_keys_and_edits_and_rewrites_identity() {
     let dir = tempfile::tempdir().unwrap();
     setup_defaults(dir.path());
-    let provider = setup::check(dir.path(), None).unwrap().provider;
+    let provider = setup::check(dir.path(), &[]).unwrap().provider;
     let gate = read(dir.path(), Service::Gate);
     assert!(
         !gate.contains("finality_depth"),
@@ -117,7 +117,7 @@ fn a_rerun_keeps_keys_and_edits_and_rewrites_identity() {
     assert!(plan.keys.iter().all(|p| p.action == Action::Keep));
     assert!(read(dir.path(), Service::Gate).contains("finality_depth = 3"));
     assert!(read(dir.path(), Service::Index).contains("poll_interval_secs = 5"));
-    assert_eq!(setup::check(dir.path(), None).unwrap().provider, provider);
+    assert_eq!(setup::check(dir.path(), &[]).unwrap().provider, provider);
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn a_rerun_refuses_a_secret_that_is_not_in_its_file() {
     );
     let before = snapshot(dir.path());
     let inputs = Inputs {
-        network: Network::Preprod,
+        network: Network::PREPROD,
         floe: "http://floe".into(),
         ref_script_host: None,
         change_address: None,
@@ -159,7 +159,7 @@ fn planning_touches_nothing_and_defaults_need_no_keys() {
 
     let known = Defaults::load(dir.path()).unwrap();
     assert_eq!(known.offer().min_iou_amount, 7);
-    assert_eq!(known.network(), Network::Preprod);
+    assert_eq!(known.network(), Network::PREPROD);
     let keys = KeyPlans::keep_or_generate(dir.path()).unwrap();
     assert!(
         keys.iter()
@@ -171,9 +171,9 @@ fn planning_touches_nothing_and_defaults_need_no_keys() {
     plan.apply().unwrap();
     assert_eq!(
         key_file(dir.path(), setup::PROVIDER),
-        plan.keys.provider.key
+        *plan.keys.provider.key.expose()
     );
-    setup::check(dir.path(), None).unwrap();
+    setup::check(dir.path(), &[]).unwrap();
 }
 
 #[test]
@@ -188,7 +188,10 @@ fn keep_keeps_generate_backs_up_import_writes_exactly() {
     let keys = KeyPlans {
         gate_mac: plan(setup::GATE_MAC, KeyPlan::Keep),
         provider: plan(setup::PROVIDER, KeyPlan::Generate),
-        claim_wallet: plan(setup::CLAIM_WALLET, KeyPlan::Import(imported)),
+        claim_wallet: plan(
+            setup::CLAIM_WALLET,
+            KeyPlan::Import(subbit_core::Secret::new(imported)),
+        ),
     };
     assert!(keys.provider.replaces_key && keys.claim_wallet.replaces_key);
     let Action::Replace {
@@ -206,23 +209,26 @@ fn keep_keeps_generate_backs_up_import_writes_exactly() {
 
     assert_eq!(
         key_file(dir.path(), setup::GATE_MAC),
-        first.keys.gate_mac.key
+        *first.keys.gate_mac.key.expose()
     );
-    assert_eq!(key_file(dir.path(), setup::PROVIDER), keys.provider.key);
+    assert_eq!(
+        key_file(dir.path(), setup::PROVIDER),
+        *keys.provider.key.expose()
+    );
     assert_ne!(keys.provider.key, first.keys.provider.key);
     assert_eq!(
         subbit_config::key::read(&backup).unwrap(),
-        first.keys.provider.key
+        *first.keys.provider.key.expose()
     );
     assert_eq!(key_file(dir.path(), setup::CLAIM_WALLET), imported);
-    let summary = setup::check(dir.path(), None).unwrap();
+    let summary = setup::check(dir.path(), &[]).unwrap();
     assert_eq!(
         summary.provider,
-        setup::provider_hash(keys.provider.key).to_string()
+        setup::provider_hash(*keys.provider.key.expose()).to_string()
     );
     assert_eq!(
         summary.claim_wallet_address,
-        setup::wallet_address(Network::Preprod, imported).to_string()
+        setup::wallet_address(Network::PREPROD, imported).to_string()
     );
 }
 
@@ -296,7 +302,7 @@ fn the_offer_round_trips_through_gate_toml() {
     assert_eq!(gate.terms.close_period, offer.close_period);
     assert_eq!(gate.terms.confirmation_depth, 5);
     assert_eq!(gate.terms.min_iou_amount, 2_000_000);
-    setup::check(dir.path(), None).unwrap();
+    setup::check(dir.path(), &[]).unwrap();
 }
 
 #[test]
@@ -310,7 +316,7 @@ fn check_reports_wiring_in_a_file() {
     )
     .unwrap();
     std::fs::write(overlay.path().join("gate.toml"), "[db]\ndb_path = \"/x\"\n").unwrap();
-    let failures = setup::check(dir.path(), Some(overlay.path())).unwrap_err();
+    let failures = setup::check(dir.path(), &[overlay.path().to_path_buf()]).unwrap_err();
     assert_eq!(failures.len(), 2, "{failures:?}");
     assert!(failures.iter().any(|f| f.contains("`listen` is wiring")));
     assert!(
@@ -323,7 +329,7 @@ fn check_reports_wiring_in_a_file() {
 #[test]
 fn check_reports_a_missing_base() {
     let dir = tempfile::tempdir().unwrap();
-    let failures = setup::check(dir.path(), None).unwrap_err();
+    let failures = setup::check(dir.path(), &[]).unwrap_err();
     assert!(
         failures.iter().any(|f| f.ends_with("index.toml: missing")),
         "{failures:?}"

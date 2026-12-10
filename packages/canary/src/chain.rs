@@ -59,11 +59,11 @@ macro_rules! retry_transient {
                 Ok(Ok(value)) => break value,
                 Ok(Err(e)) if started.elapsed() < give_up_after => {
                     tracing::warn!(
-                        error = %e,
+                        error = format!("{e:#}"),
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         give_up_after_ms = give_up_after.as_millis() as u64,
                         delay_ms = delay.as_millis() as u64,
-                        "transient discovery error, retrying"
+                        "discovery_retrying"
                     );
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(DISCOVERY_BACKOFF_CAP);
@@ -75,7 +75,7 @@ macro_rules! retry_transient {
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         give_up_after_ms = give_up_after.as_millis() as u64,
                         delay_ms = delay.as_millis() as u64,
-                        "discovery call hung, retrying"
+                        "discovery_hung"
                     );
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(DISCOVERY_BACKOFF_CAP);
@@ -97,7 +97,9 @@ pub struct Chain {
     /// Kept as a `kind::Shelley` address.
     funding_credential: cardano_sdk::Credential,
     discovery: Backend,
-    network: &'static str,
+    /// The console's name for it (`Ctx` config).
+    network: String,
+    parameters: subbit_tx::NetworkParameters,
     settings: Settings,
     /// See [`Chain::mirror_store`].
     store_mirror: Option<StoreMirror>,
@@ -121,22 +123,37 @@ impl Chain {
     /// none is tracked yet.
     pub async fn build(
         network: subbit_l2_dto::Network,
+        devnet_profile: Option<&std::path::Path>,
         floe_endpoint: String,
         signing_key: [u8; 32],
         settings: Settings,
     ) -> anyhow::Result<Self> {
-        let (network, cardano_network) = match network {
-            subbit_l2_dto::Network::Mainnet => ("mainnet", cardano_sdk::Network::Mainnet),
-            subbit_l2_dto::Network::Preprod => ("preprod", cardano_sdk::Network::Preprod),
-            subbit_l2_dto::Network::Preview => ("preview", cardano_sdk::Network::Preview),
-        };
-        let network_id = cardano_sdk::NetworkId::from(cardano_network);
+        let mut ctx = Ctx::default();
+        match (network, devnet_profile) {
+            (subbit_l2_dto::Network::Devnet, Some(path)) => {
+                let profile = subbit_console::Devnet::from_profile_file(path)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                ctx.config_set_devnet(floe_endpoint.clone(), String::new(), profile);
+            }
+            (subbit_l2_dto::Network::Devnet, None) => {
+                anyhow::bail!("network `devnet` needs `devnet_profile`")
+            }
+            (_, Some(_)) => anyhow::bail!("`devnet_profile` is only for network `devnet`"),
+            (public, None) => ctx
+                .config_set_floe(floe_endpoint.clone(), public.to_string())
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        }
+        let parameters = ctx
+            .config()
+            .network_parameters()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let network = ctx.config().network.clone();
+        let network_id = parameters.network_id;
         let signing_key_typed = cardano_sdk::SigningKey::from(signing_key);
         let funding_credential =
             subbit_wallet::wallet::embedded::credential_of(signing_key_typed.to_verification_key());
         let wallet = tracked(&floe_endpoint, signing_key_typed, network_id).await?;
         let discovery = Backend::connect(&floe_endpoint).await?;
-        let mut ctx = Ctx::default();
         ctx.config_set_max_in_flight(settings.max_in_flight);
         let mut chain = Self {
             ctx,
@@ -144,6 +161,7 @@ impl Chain {
             funding_credential,
             discovery,
             network,
+            parameters,
             settings,
             store_mirror: None,
             funds: Funds::default(),
@@ -152,7 +170,7 @@ impl Chain {
         if chain.ctx.queue_reference_utxo().is_none() {
             tracing::info!("ref_script_upload");
             let hash =
-                subbit_console::upload_reference_script(&mut chain.wallet, chain.network, None)
+                subbit_console::upload_reference_script(&mut chain.wallet, &chain.parameters, None)
                     .await?;
             chain.wait_for_landing(hash).await?;
             chain.refresh().await?;
@@ -187,7 +205,7 @@ impl Chain {
         };
         let write = || -> anyhow::Result<()> {
             let mut ctx = self.ctx.clone();
-            ctx.config_set_floe(mirror.floe_url.clone(), self.network.to_string())
+            ctx.config_set_floe(mirror.floe_url.clone(), self.network.clone())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let json = serde_json::to_string(&ctx)?;
             let tmp = mirror.path.with_extension("json.tmp");
@@ -223,11 +241,11 @@ impl Chain {
             give_up_after,
             floe_client::search_live(&mut self.discovery, pay_hash, None)
         );
-        self.ctx.queue_refresh_txos(self.network, items);
+        self.ctx.queue_refresh_txos(&self.network, items);
         // A want whose utxo moved or whose channel ended is dead; say so, then forget it.
         let evicted = self.ctx.queue_evict_invalid();
         if !evicted.is_empty() {
-            tracing::debug!(count = evicted.len(), "evicted stale wants after a refresh");
+            tracing::debug!(count = evicted.len(), "stale_wants_evicted");
         }
 
         let funding_pay_hash = credential_hash28(&self.funding_credential);
@@ -373,13 +391,13 @@ impl Chain {
             })
             .count();
         let paying = utxos.saturating_sub(have);
-        tracing::info!(%address, have, want = utxos, lovelace, paying, "fund");
+        tracing::info!(%address, have, want = utxos, utxo_lovelace = lovelace, paying, "fund");
         if paying == 0 {
             return Ok(0);
         }
         let hash = subbit_console::send_payments(
             &mut self.wallet,
-            self.network,
+            &self.parameters,
             vec![(address.into(), lovelace); paying],
         )
         .await?;

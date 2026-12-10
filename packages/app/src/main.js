@@ -14,21 +14,25 @@ try {
     import("./App.vue"),
     import("./engine.js"),
   ]);
-  const updateSW = registerSW({
-    onNeedRefresh() {
-      engine.update.apply = () => updateSW(true);
-      engine.update.ready = true;
-    },
-    // Look for a new version hourly while the app stays open.
-    onRegisteredSW(_url, reg) {
-      if (reg) setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
-    },
-  });
+  if (!engine.echoDevnet) {
+    const updateSW = registerSW({
+      onNeedRefresh() {
+        engine.update.apply = () => updateSW(true);
+        engine.update.ready = true;
+      },
+      // Look for a new version hourly while the app stays open.
+      onRegisteredSW(_url, reg) {
+        if (reg)
+          setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+      },
+    });
+  }
   createApp(App).directive("copy", vCopy).mount(app);
   startIcons(engine.prefs);
   (await import("./router.js")).startRouter();
   if (!engine.host.firstRun && !engine.host.problem) {
     engine.restoreSession();
+    engine.startEchoDevnet();
     (await import("./health.js")).startHealth();
   }
 } catch (e) {

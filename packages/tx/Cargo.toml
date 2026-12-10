@@ -19,7 +19,6 @@ serde = [
 ]
 
 [dependencies]
-anyhow.workspace = true
 cardano-sdk = { workspace = true }
 hex.workspace = true
 serde_json.workspace = true
@@ -31,6 +30,7 @@ subbit-floe = { workspace = true, features = ["submit"] }
 floe-client = { workspace = true, default-features = false }
 minicbor = { workspace = true, features = ["half"] }
 minicbor_old.workspace = true
+num = "0.4.3"
 thiserror.workspace = true
 tracing.workspace = true
 serde = { workspace = true, optional = true }

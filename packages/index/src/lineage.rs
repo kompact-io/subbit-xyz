@@ -235,8 +235,8 @@ pub async fn build_channels(
                 spends.insert(hash, chain_point_to_point(&resp.tx.block_ref));
             }
             None => tracing::warn!(
-                tx = %hex::encode(hash),
-                "spending tx not found; end-marker falls back to the ledger tip"
+                tx_id = %hex::encode(hash),
+                "spending_tx_missing"
             ),
         }
     }

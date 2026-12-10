@@ -18,7 +18,7 @@ pub mod step;
 pub mod iou;
 
 mod network_parameters;
-pub use network_parameters::NetworkParameters;
+pub use network_parameters::{NetworkParameters, UnknownNetwork};
 
 pub mod ops;
 

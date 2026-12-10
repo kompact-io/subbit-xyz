@@ -19,7 +19,7 @@ fn id() -> Id {
 fn config() -> Config {
     Config::new(
         id::Config {
-            signing_key: [1; 32],
+            signing_key: subbit_core::Secret::new([1; 32]),
             tag: Tag::from(b"t".to_vec()),
         },
         Duration::from_secs(60),

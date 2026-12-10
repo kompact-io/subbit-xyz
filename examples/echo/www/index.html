@@ -397,8 +397,7 @@
           <h2>Pay a little, echo a lot</h2>
           <p class="dim">
             Metered requests from your browser: open a channel in a Subbit
-            console, paste its stamp setup here, fetch the provider's terms, and
-            send.
+            console, paste its stamp setup here, connect, then send a request.
           </p>
           <p>
             <a id="open-console" href="#"
@@ -462,7 +461,9 @@
             >Pop TTL (seconds)
             <input id="ttl" value="3600" inputmode="numeric" />
           </label>
-          <div class="row"><button id="create-stamp">Create stamp</button></div>
+          <div class="row">
+            <button id="create-stamp">Connect channel</button>
+          </div>
           <p id="stamp-err" class="err" role="alert" hidden></p>
           <dl id="stamp-out" class="kv" hidden>
             <dt>Committed</dt>
@@ -551,14 +552,13 @@
 
       const $ = (id) => document.getElementById(id);
       let stamp = null;
-      let cachedCatalog = null;
+      let sending = false;
 
       const STORAGE_KEYS = ["base-url"];
       for (const id of STORAGE_KEYS) {
         const saved = localStorage.getItem(`echo-demo.${id}`);
         if (saved !== null) $(id).value = saved;
       }
-      $("base-url").addEventListener("input", () => consoleLink());
 
       // Toasts, copy and help as the console app has them (packages/app/src/toast.js, copy.js, Help.vue).
       const TTL = { info: 3500, success: 2200, error: 9000 };
@@ -642,12 +642,33 @@
 
       const base = () =>
         $("base-url").value.replace(/\/$/, "") || location.origin;
+      const termsUrl = () => `${base()}${$("terms-path").value}`;
       // The console's link page forwards to whichever console the visitor uses.
       const OPEN_IN_CONSOLE = "https://app.subbit.xyz/open/";
-      const consoleLink = () =>
-        ($("open-console").href =
-          OPEN_IN_CONSOLE + "?provider=" + encodeURIComponent(base()));
+      const consoleLink = () => {
+        const localStack =
+          location.hostname === "127.0.0.1" &&
+          location.port === "6432" &&
+          base() === location.origin;
+        $("open-console").href = localStack
+          ? "http://127.0.0.1:6433/?open=" + encodeURIComponent(base())
+          : OPEN_IN_CONSOLE + "?provider=" + encodeURIComponent(base());
+      };
       consoleLink();
+      function updateSend() {
+        $("send-request").disabled = !stamp || sending;
+      }
+      function disconnect() {
+        stamp = null;
+        $("stamp-out").hidden = true;
+        $("catalog-out").hidden = true;
+        updateSend();
+      }
+      for (const id of ["base-url", "terms-path", "setup", "ttl"])
+        $(id).addEventListener("input", () => {
+          disconnect();
+          if (id === "base-url") consoleLink();
+        });
       const pretty = (text) => {
         try {
           return JSON.stringify(JSON.parse(text), null, 2);
@@ -667,35 +688,47 @@
         }
       };
 
+      async function fetchTerms(url) {
+        const resp = await fetch(url);
+        const text = await resp.text();
+        $("terms-out").textContent = pretty(text);
+        $("terms").hidden = false;
+        if (!resp.ok)
+          throw new Error(`fetch terms: server returned ${resp.status}`);
+        return JSON.stringify(JSON.parse(text).catalog);
+      }
+
       $("fetch-terms").addEventListener("click", () =>
         run("terms-err", async () => {
-          const resp = await fetch(`${base()}${$("terms-path").value}`);
-          const text = await resp.text();
-          $("terms-out").textContent = pretty(text);
-          $("terms").hidden = false;
-          if (!resp.ok)
-            throw new Error(`fetch terms: server returned ${resp.status}`);
-          cachedCatalog = JSON.parse(text).catalog;
-          if (stamp) {
-            stamp.setCatalog(JSON.stringify(cachedCatalog));
-            note("fetch terms: ok, catalog cached into stamp");
-          } else {
-            note("fetch terms: ok, catalog held pending stamp creation");
-          }
+          await fetchTerms(termsUrl());
+          note("Provider terms fetched");
         }),
       );
 
-      $("create-stamp").addEventListener("click", () =>
-        run("stamp-err", () => {
-          stamp = JsStamp.fromSetup($("setup").value, BigInt($("ttl").value));
-          if (cachedCatalog) stamp.setCatalog(JSON.stringify(cachedCatalog));
+      $("create-stamp").addEventListener("click", async () => {
+        $("create-stamp").disabled = true;
+        disconnect();
+        await run("stamp-err", async () => {
+          const url = termsUrl();
+          const setup = $("setup").value.trim();
+          const ttl = $("ttl").value;
+          const next = JsStamp.fromSetup(setup, BigInt(ttl));
+          next.setCatalog(await fetchTerms(url));
+          if (
+            url !== termsUrl() ||
+            setup !== $("setup").value.trim() ||
+            ttl !== $("ttl").value
+          )
+            throw new Error("Channel settings changed. Connect again.");
+          stamp = next;
           localStorage.setItem("echo-demo.base-url", $("base-url").value);
           $("committed").textContent = stamp.balance();
           $("stamp-out").hidden = false;
-          $("send-request").disabled = false;
-          note("stamp created");
-        }),
-      );
+          updateSend();
+          note("Channel connected");
+        });
+        $("create-stamp").disabled = false;
+      });
 
       $("show-catalog").addEventListener("click", () =>
         run("catalog-err", () => {
@@ -708,16 +741,21 @@
         }),
       );
 
-      $("send-request").addEventListener("click", () =>
-        run("request-err", async () => {
+      $("send-request").addEventListener("click", async () => {
+        const activeStamp = stamp;
+        if (!activeStamp || sending) return;
+        sending = true;
+        updateSend();
+        await run("request-err", async () => {
           const path = $("path").value;
           const costInput = $("cost").value.trim();
-          const cost = costInput !== "" ? BigInt(costInput) : stamp.quote(path);
+          const cost =
+            costInput !== "" ? BigInt(costInput) : activeStamp.quote(path);
           if (cost === undefined)
             throw new Error(
-              `${path} has no quote in the cached catalog: fetch terms, or set a cost`,
+              `${path} has no quote in the provider catalog: set a cost or choose another route`,
             );
-          const envelope = stamp.spend(cost);
+          const envelope = activeStamp.spend(cost);
           const resp = await fetch(`${base()}${path}`, {
             method: "POST",
             headers: { subbit: envelope },
@@ -732,16 +770,19 @@
           $("request-out").hidden = false;
           // A refusal carries the channel status: `failure` resyncs a stamp that is behind, then throws.
           try {
-            if (replyEnvelope) stamp.response(replyEnvelope);
-            else stamp.failure(resp.status, bytes);
+            if (replyEnvelope) activeStamp.response(replyEnvelope);
+            else activeStamp.failure(resp.status, bytes);
           } finally {
-            $("committed").textContent = stamp.balance();
+            if (stamp === activeStamp)
+              $("committed").textContent = activeStamp.balance();
           }
           note(
-            `send request: status ${resp.status}, committed now ${stamp.balance()}`,
+            `send request: status ${resp.status}, committed now ${activeStamp.balance()}`,
           );
-        }),
-      );
+        });
+        sending = false;
+        updateSend();
+      });
 
       log("ready");
     </script>

@@ -69,7 +69,7 @@ fn spawn_sibling(name: &str, scratch_dir: &Path, config_path: &Path) -> Child {
             .stdout(Stdio::null());
         if inherit_log {
             // `main.rs::init_tracing` writes to stderr, not stdout.
-            cmd.env("RUST_LOG", "subbit_gate::db=info,spend_diag=info")
+            cmd.env("RUST_LOG", "subbit_gate::db=info")
                 .stderr(Stdio::inherit());
         } else {
             cmd.stderr(Stdio::null());

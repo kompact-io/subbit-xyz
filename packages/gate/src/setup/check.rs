@@ -25,8 +25,8 @@ pub struct Configs {
     pub claim: ClaimConfig,
 }
 
-/// `dir`'s base under `overlay`'s files: the summary, or every failure.
-pub fn check(dir: &Path, overlay: Option<&Path>) -> Result<Summary, Vec<String>> {
+/// `dir`'s base under each overlay's files in turn: the summary, or every failure.
+pub fn check(dir: &Path, overlays: &[PathBuf]) -> Result<Summary, Vec<String>> {
     let mut failures = Vec::new();
     let mut secrets = BTreeMap::new();
     let mut layers = BTreeMap::new();
@@ -36,7 +36,7 @@ pub fn check(dir: &Path, overlay: Option<&Path>) -> Result<Summary, Vec<String>>
             failures.push(format!("{}: missing", base.display()));
         }
         let files: Vec<PathBuf> = std::iter::once(base)
-            .chain(overlay.map(|o| absolute(&o.join(service.file()))))
+            .chain(overlays.iter().map(|o| absolute(&o.join(service.file()))))
             .collect();
         match layer_secrets(service, &files) {
             Ok(paths) => {
@@ -226,7 +226,7 @@ mod tests {
                 [1; 32].into(),
             ),
             claim: ClaimConfig::new(
-                Network::Preview,
+                Network::PREVIEW,
                 floe,
                 [2; 32].into(),
                 provider_key,
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn each_mismatch_is_reported() {
         let other = Hash28::from([9; 28]);
-        fails(|c| c.claim.network = Network::Preprod, "network:");
+        fails(|c| c.claim.network = Network::PREPROD, "network:");
         fails(|c| c.claim.floe.endpoint = "http://other".into(), "floe:");
         fails(
             |c| c.index.cardano.validator_hash = other,
@@ -269,7 +269,7 @@ mod tests {
             |c| c.gate.finality_depth = c.index.retained_depth + 1,
             "depth:",
         );
-        let mainnet = ClaimConfig::wallet_address_of(Network::Mainnet, [1; 32].into())
+        let mainnet = ClaimConfig::wallet_address_of(Network::MAINNET, [1; 32].into())
             .to_string()
             .parse()
             .unwrap();
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn every_failure_is_reported() {
         let mut configs = consistent();
-        configs.claim.network = Network::Mainnet;
+        configs.claim.network = Network::MAINNET;
         configs.gate.finality_depth = u64::MAX;
         assert_eq!(invariants(&configs).len(), 2);
     }

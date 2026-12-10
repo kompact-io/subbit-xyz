@@ -6,4 +6,4 @@ cd "$(git rev-parse --show-toplevel)"
 
 wasm-pack build packages/stamp --target web \
   --out-dir ../../examples/echo/www/pkg --out-name subbit_stamp \
-  -- --no-default-features --features wasm
+  -- --locked --no-default-features --features wasm

@@ -1,10 +1,10 @@
 //! The one log line format: one JSON object per event,
 //! `{"timestamp","level","target","type","fields","spans"}` (`type` is the message).
-//! Rendered for people: `<timestamp> <LEVEL> <type> {fields.., "spans"}`, coloured on a
-//! terminal unless `NO_COLOR`. The target is in the JSON only.
+//! Rendered for people: `<UTC date-time> <LEVEL> <component> <type> {fields.., "spans"}`.
+//! Bridged `log` records carry their own target and level, without `log.*` fields.
 //!
 //! Field values stay JSON: numbers and bools as such, and a `%` value whose text is a JSON
-//! object or array (`event = %event.log()`) inlined rather than quoted. Anything else is a
+//! object or array (`%serde_json::json!(..)`) inlined rather than quoted. Anything else is a
 //! string. Log values with `%` (Display), never `?` (Debug).
 
 use std::fmt::{self, Write as _};
@@ -14,6 +14,7 @@ use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
 };
+use tracing_log::NormalizeEvent;
 use tracing_subscriber::{
     field::RecordFields,
     fmt::{
@@ -49,6 +50,7 @@ impl<'w> FormatFields<'w> for Fields {
 pub struct Line {
     pub json: bool,
     pub ansi: bool,
+    pub component: Option<String>,
 }
 
 impl<S, N> FormatEvent<S, N> for Line
@@ -65,9 +67,15 @@ where
         let mut stamp = String::new();
         SystemTime.format_time(&mut Writer::new(&mut stamp))?;
 
-        let meta = event.metadata();
+        // A bridged `log` record: its real target and level, not `log`, and
+        // none of the `log.*` bookkeeping fields.
+        let normalized = event.normalized_metadata();
+        let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
         let mut fields = Map::new();
         event.record(&mut Collect(&mut fields));
+        if normalized.is_some() {
+            fields.retain(|k, _| !k.starts_with("log."));
+        }
         let kind = match fields.remove("message") {
             Some(Value::String(message)) => message,
             Some(other) => other.to_string(),
@@ -114,14 +122,17 @@ where
             write_value(&mut out, &Value::Object(body), self.ansi)?;
         }
         let level = level.as_str();
+        // RFC 3339 to the second: `2026-12-09T11:25:49Z`.
+        let time = stamp.get(..19).map_or(stamp.clone(), |s| format!("{s}Z"));
+        let component = self.component.as_deref().unwrap_or(meta.target());
         if self.ansi {
             writeln!(
                 writer,
-                "{DIM}{stamp}{RESET} {}{level:<5}{RESET} {BOLD}{kind}{RESET}{out}",
+                "{DIM}{time}{RESET} {}{level:<5}{RESET} {KEY}{component}{RESET} {BOLD}{kind}{RESET}{out}",
                 level_colour(meta.level()),
             )
         } else {
-            writeln!(writer, "{stamp} {level:<5} {kind}{out}")
+            writeln!(writer, "{time} {level:<5} {component} {kind}{out}")
         }
     }
 }
@@ -280,12 +291,20 @@ mod tests {
     }
 
     fn capture(json: bool, f: impl FnOnce()) -> String {
+        capture_as(json, Some("echo-test"), f)
+    }
+
+    fn capture_as(json: bool, component: Option<&str>, f: impl FnOnce()) -> String {
         let buf = Buf::default();
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(move || writer.clone())
             .fmt_fields(Fields)
-            .event_format(Line { json, ansi: false })
+            .event_format(Line {
+                json,
+                ansi: false,
+                component: component.map(Into::into),
+            })
             .finish();
         tracing::subscriber::with_default(subscriber, f);
         String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
@@ -299,14 +318,11 @@ mod tests {
     }
 
     #[test]
-    fn text_is_stamp_level_type_fields() {
+    fn text_is_time_level_component_message_fields() {
         let out = capture(false, emit);
-        let (stamp, rest) = out.split_once(' ').unwrap();
-        assert!(stamp.ends_with('Z'), "{out}");
-        let (level, rest) = rest.split_once(' ').unwrap();
-        assert_eq!(level, "WARN");
-        let (kind, body) = rest.trim_start().split_once(' ').unwrap();
-        assert_eq!(kind, "tx");
+        let (time, rest) = out.split_once(' ').unwrap();
+        assert_time(time);
+        let body = rest.strip_prefix("WARN  echo-test tx ").unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
             serde_json::json!({
@@ -325,8 +341,55 @@ mod tests {
         let line: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(line["type"], "tx");
         assert_eq!(line["level"], "WARN");
+        assert_eq!(line["target"], module_path!());
         assert_eq!(line["fields"]["event"]["inputs"][0], "ab#0");
         assert_eq!(line["fields"]["n"], 5);
         assert_eq!(line["spans"][0]["round"], 3);
+    }
+
+    /// `2026-12-09T11:25:49Z`.
+    fn assert_time(time: &str) {
+        let b = time.as_bytes();
+        assert_eq!(b.len(), 20, "{time}");
+        for (i, c) in b.iter().enumerate() {
+            match i {
+                4 | 7 => assert_eq!(*c, b'-', "{time}"),
+                10 => assert_eq!(*c, b'T', "{time}"),
+                13 | 16 => assert_eq!(*c, b':', "{time}"),
+                19 => assert_eq!(*c, b'Z', "{time}"),
+                _ => assert!(c.is_ascii_digit(), "{time}"),
+            }
+        }
+    }
+
+    /// What `LogTracer` does with a record from a `log` user such as pingora.
+    fn emit_log() {
+        let record = tracing_log::log::Record::builder()
+            .target("pingora_core::server")
+            .level(tracing_log::log::Level::Info)
+            .module_path(Some("pingora_core::server"))
+            .file(Some("src/server/mod.rs"))
+            .line(Some(42))
+            .args(format_args!("Bootstrap starting"))
+            .build();
+        tracing_log::format_trace(&record).unwrap();
+    }
+
+    #[test]
+    fn text_bridged_log_has_real_target_and_no_log_fields() {
+        let out = capture_as(false, None, emit_log);
+        let (time, rest) = out.split_once(' ').unwrap();
+        assert_time(time);
+        assert_eq!(rest, "INFO  pingora_core::server Bootstrap starting\n");
+    }
+
+    #[test]
+    fn json_bridged_log_has_real_target_and_no_log_fields() {
+        let out = capture_as(true, None, emit_log);
+        let line: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(line["target"], "pingora_core::server");
+        assert_eq!(line["level"], "INFO");
+        assert_eq!(line["type"], "Bootstrap starting");
+        assert_eq!(line["fields"], serde_json::json!({}));
     }
 }

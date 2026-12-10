@@ -62,6 +62,8 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
     ctx: &mut Ctx,
     progress: &mut impl FnMut(String),
 ) -> Result<Hash<32>, Error> {
+    // Fail before doing I/O if a private-network store lacks its profile.
+    ctx.config().network_id()?;
     progress("syncing with Floe".to_string());
     ctx.refresh(backend).await?;
     if let Err(not_found) = ctx.resolve_reference() {
@@ -83,7 +85,7 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
 /// `Error::NothingStaged` if nothing was staged or nothing went final (a want
 /// whose channel moved waits on a later view). A node refusal is
 /// `Error::Wallet` and doesn't stop the other txs being followed.
-#[tracing::instrument(skip_all, ret(Display), err(Display))]
+#[tracing::instrument(skip_all, err(Display))]
 pub async fn submit<W: Wallet, B: floe_client::Backend>(
     wallet: &mut W,
     backend: &mut B,
@@ -106,7 +108,14 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     let mut last_final: Option<Hash<32>> = None;
     let mut refused: Option<String> = None;
     let mut landed = Vec::new();
+    let mut observe_failing = false;
 
+    let horizon = ctx
+        .lifecycle_mut()
+        .queue()
+        .settings()
+        .network_parameters()
+        .forecast_horizon;
     // Lent to the driver (`sign` reads `ctx`'s keys); put back whatever it returns.
     let mut lifecycle = std::mem::take(ctx.lifecycle_mut());
     let result = subbit_wallet::drive(
@@ -115,7 +124,7 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
         backend,
         clock,
         Until::Idle,
-        crate::time::pick_bounds,
+        || crate::time::pick_bounds(horizon),
         |tx| sign(ctx, tx),
         |n| {
             if let Note::Event(event) = &n
@@ -123,7 +132,13 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
             {
                 progress(line);
             }
-            log(n, &mut last_final, &mut refused, &mut landed)
+            log(
+                n,
+                &mut last_final,
+                &mut refused,
+                &mut landed,
+                &mut observe_failing,
+            )
         },
     )
     .await;
@@ -149,15 +164,28 @@ fn sign(ctx: &Ctx, tx: &mut Transaction<ReadyForSigning>) {
     }
 }
 
+/// `observe_failing`: Floe sightings are failing. The driver reports no clean sighting, so
+/// recovery shows as the first event only a sighting produces (`InBlock`, `Final`).
 fn log(
     note: Note,
     last_final: &mut Option<Hash<32>>,
     refused: &mut Option<String>,
     landed: &mut Vec<Landing>,
+    observe_failing: &mut bool,
 ) {
     match note {
-        Note::ObserveFailed(message) => tracing::warn!(%message, "could not ask Floe"),
+        Note::ObserveFailed(message) if *observe_failing => {
+            tracing::debug!(error = %message, "observe_failed")
+        }
+        Note::ObserveFailed(message) => {
+            *observe_failing = true;
+            tracing::warn!(error = %message, "observe_failed");
+        }
         Note::Event(event) => {
+            if *observe_failing && matches!(event, Event::InBlock { .. } | Event::Final { .. }) {
+                *observe_failing = false;
+                tracing::info!("observe_recovered");
+            }
             match &event {
                 Event::Final { id } => *last_final = Some(*id),
                 Event::Refused { message, .. } => {
@@ -176,17 +204,7 @@ fn log(
                 Event::RolledBack { id } => landed.push(Landing::RolledBack(*id)),
                 _ => {}
             }
-            match &event {
-                Event::Accepted { .. } | Event::Final { .. } | Event::InBlock { .. } => {
-                    tracing::info!(event = %event.log(), "tx");
-                }
-                Event::Dead { .. }
-                | Event::Scrapped { .. }
-                | Event::Orphaned { .. }
-                | Event::Abandoned { .. }
-                | Event::Refused { .. } => tracing::warn!(event = %event.log(), "tx"),
-                _ => tracing::debug!(event = %event.log(), "tx"),
-            }
+            event.emit();
         }
     }
 }

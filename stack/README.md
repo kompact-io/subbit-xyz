@@ -2,17 +2,19 @@
 
 ## About
 
-A process-compose stack for running tests. It is comprised of:
+A process-compose stack for running tests: a **base** (the network), the providers, and
+a set of **apps** on top (only `canary` so far). It is comprised of:
 
+- `chain-ready` (the base's: on preprod, a probe of Floe);
 - provider services: `subbit-index`, `subbit-gate`, `subbit-claim`;
 - the consumer load generator: `canary`;
 - auxiliary: `config-check` (`subbit-gate-setup check`, before the providers start),
   `canary-init` (fuels claim), `canary-tidy` (on demand), VictoriaMetrics, `canary-stats`,
   `vm-snapshot`.
 
-It is defined in `nix/canary-stack.nix`. Nix users run it with `nix run .#canary-stack`;
-everyone else with `stack/bin/run.sh`, which runs the same stack from
-`stack/process-compose.yaml` (see [Run](#run)).
+It is defined in `nix/stack.nix` as process-compose fragments in `stack/compose/`, which
+`stack/bin/run.sh` merges. `nix run .#stack` runs `run.sh` with the nix-built binaries (see
+[Run](#run)).
 
 ## Setup
 
@@ -45,8 +47,7 @@ stack/
     claim.toml             polling, claim thresholds
     index.toml             polling
   bin/                     run.sh, and the stack's helpers
-  process-compose.yaml     the stack for run.sh; generated, see Run
-  victoriametrics.yml      its scrape config; generated
+  compose/                 the fragments run.sh merges, and the scrape config; generated
   canary-stats/            the dashboard page
   .state/                  gitignored: VictoriaMetrics data and runs/
 ```
@@ -145,7 +146,7 @@ can be committed and run on any base.
 ```sh
 cp -r stack/scenarios/smoke stack/scenarios/slow-close
 $EDITOR stack/scenarios/slow-close/gate.toml      # e.g. terms.close_period = 600_000
-STACK_SCENARIO=slow-close nix run .#canary-stack  # or stack/bin/run.sh
+STACK_SCENARIO=slow-close nix run .#stack        # or stack/bin/run.sh
 ```
 
 - The terms and catalog are part of the test: canary reads them from the gate's
@@ -158,23 +159,27 @@ STACK_SCENARIO=slow-close nix run .#canary-stack  # or stack/bin/run.sh
 - A scenario kept out of git can live anywhere: `STACK_SCENARIO=path/to/dir` (anything with
   a `/` is a path).
 - To try one value without a new scenario, set it by env for one run:
-  `SUBBIT_GATE_LIMITER__CAPACITY=60000 nix run .#canary-stack`.
+  `SUBBIT_GATE_LIMITER__CAPACITY=60000 nix run .#stack`.
 
 ## Run
 
 ```sh
-nix run .#canary-stack                       # smoke on preprod, with the TUI
-nix run .#canary-stack -- -t=false           # headless
-STACK_SCENARIO=firehose-8-8 nix run .#canary-stack
-STACK_NETWORK=<network> nix run .#canary-stack
+nix run .#stack                              # canary's smoke on preprod, with the TUI
+nix run .#stack -- -t=false                  # headless
+STACK_SCENARIO=firehose-8-8 nix run .#stack
+STACK_NETWORK=<network> STACK_APPS=<app>,<app> nix run .#stack
 ```
 
 Without nix, `stack/bin/run.sh` takes the same env and process-compose's arguments
 (`stack/bin/run.sh -t=false`).
 
-- `STACK_SCENARIO` is a dir under `stack/scenarios/` (or a path to one), by default
-  `smoke`. It runs when the stack starts, and canary exits when it is done.
-- `STACK_NETWORK` is the base, a dir under `stack/`, by default `preprod`.
+- `STACK_NETWORK` is the base, by default `preprod`: config in `stack/<network>/`, its
+  processes in `stack/compose/<network>.yaml`.
+- `STACK_APPS` is a comma-separated list of apps, by default `canary`, each a
+  `stack/compose/<app>.yaml`.
+
+- `STACK_SCENARIO`, with canary, is a dir under `stack/scenarios/` (or a path to one), by
+  default `smoke`. It runs when the stack starts, and canary exits when it is done.
 - `STACK_CPUS_*` pin the processes to cpus; off by default (see
   [Benchmarking](#benchmarking)).
 
@@ -199,9 +204,8 @@ keytag.
 
 ### Without nix
 
-`stack/bin/run.sh` runs `stack/process-compose.yaml`, the same stack as
-`nix run .#canary-stack` but with the repo's cargo builds, tools from `PATH`, and every
-helper from `stack/bin/`. It needs:
+`stack/bin/run.sh` is what `nix run .#stack` runs, with the repo's cargo builds and tools
+from `PATH`. It needs:
 
 - the subbit binaries, built with cargo (`rust-toolchain.toml` pins the toolchain, so
   rustup fetches it):
@@ -218,12 +222,12 @@ helper from `stack/bin/`. It needs:
   and [darkhttpd](https://github.com/emikulic/darkhttpd), on `PATH`;
 - `git`, `jq`, `curl`, `sha256sum`, and `taskset` (util-linux) if you pin cpus.
 
-It checks for all of them before starting anything, and names what is missing. On its
+It checks for what the selected fragments run before starting anything, and names what is
+missing. On its
 first run it fetches the dashboard's uPlot into `stack/canary-stats/vendor/` (gitignored),
 at the version and hash nix pins.
 
-`stack/process-compose.yaml` and `stack/victoriametrics.yml` are generated from
-`nix/canary-stack.nix`: don't edit them. The `nix-sync` pre-commit hook rewrites them on
+`stack/compose/` is generated from `nix/stack.nix`: don't edit it. The `nix-sync` pre-commit hook rewrites them on
 every commit, so a change to the stack's definition reaches both ways of running it.
 
 ## Canary
@@ -253,7 +257,7 @@ starts.
   whose charts are PromQL queries against VictoriaMetrics; `(?)` on a chart shows its
   queries. Ranges: the last 15 min, 1 h, 6 h, or the last canary process (`run`).
   `?vm=<url>` points it at another VictoriaMetrics, such as a reloaded archive.
-- **Runs.** Each launch is a run: `stack/.state/runs/<UTC>-<network>-<scenario>/`, with
+- **Runs.** Each launch is a run: `stack/.state/runs/<UTC>-<network>-<apps>[-<scenario>]/`, with
   `runs/current` pointing at it. Each process writes its own lines there as
   `<process>.log`. When canary ends (done, failed or stopped), `vm-snapshot` copies a
   VictoriaMetrics snapshot into `<run>/vm`. Reload it on its own with
@@ -264,9 +268,10 @@ starts.
 
 Each process loads its config with `subbit-config`, in this order (later wins):
 
-1. **files**: each `--config`, in order. The stack passes two: the base,
-   `stack/<network>/<name>.toml`, then the scenario's, `<scenario>/<name>.toml`. A missing
-   file is an empty layer.
+1. **files**: each `--config`, in order. The stack passes one per layer in ``
+   (`stack/bin/layered.sh`): the base, `stack/<network>/<name>.toml`; each app's (canary:
+   the scenario's, `<scenario>/<name>.toml`; others: `stack/apps/<app>/<name>.toml`); then
+   the run's, `stack/.state/runs/current/<name>.toml`. A missing file is an empty layer.
 2. **env**: under the binary's own prefix (`SUBBIT_INDEX_`, `SUBBIT_GATE_`, `SUBBIT_CLAIM_`,
    `SUBBIT_CANARY_`), always read, with `__` for nesting: `SUBBIT_GATE_METRICS__LISTEN`
    sets `metrics.listen`. The stack sets only how processes connect this way: listen
@@ -337,7 +342,7 @@ A group whose var is unset is not pinned. The laptop the stack was set up on use
 
 ```sh
 STACK_CPUS_PROVIDERS=0-1 STACK_CPUS_CANARY=4-11 STACK_CPUS_OBSERVE=2-3 \
-  STACK_SCENARIO=firehose-8-8 nix run .#canary-stack
+  STACK_SCENARIO=firehose-8-8 nix run .#stack
 ```
 
 Keep the observation off the providers' cpus, so it never competes with what it measures,

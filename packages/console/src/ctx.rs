@@ -121,6 +121,9 @@ pub struct Ctx {
     /// Last Floe fetch. Session-only.
     #[serde(skip)]
     live: Option<Vec<Utxo>>,
+    /// Known providers' published reference scripts, unspent, from the same fetch as `live`.
+    #[serde(skip)]
+    references: Vec<Utxo>,
     /// What `lineage()` reads, in either mode. Not stored: hosts carry it via
     /// `sync_state_export`/`sync_state_import`.
     #[serde(skip)]
@@ -325,7 +328,7 @@ impl Ctx {
     fn edit<R>(&mut self, f: impl FnOnce(&mut Queue) -> R) -> R {
         let (r, events) = self.lifecycle.edit(f);
         for event in events {
-            tracing::debug!(event = %event.log(), "lifecycle");
+            event.emit();
         }
         r
     }
@@ -367,10 +370,17 @@ impl Ctx {
 
     /// The queue is long-lived and owns replacing them (`Queue::replace_utxos`).
     pub fn queue_refresh_txos(&mut self, network: &str, utxos: impl IntoIterator<Item = Utxo>) {
-        let network_parameters =
+        let network_parameters = if network == crate::config::DEVNET_NETWORK {
+            // Never build private-network transactions with public parameters.
+            let Some(profile) = self.config.devnet.as_ref() else {
+                return;
+            };
+            profile.parameters.clone()
+        } else {
             subbit_tx::NetworkParameters::for_network(network).unwrap_or_else(|_| {
                 subbit_tx::NetworkParameters::for_network("preprod").expect("preprod always parses")
-            });
+            })
+        };
         let map: BTreeMap<_, _> = utxos
             .into_iter()
             .filter_map(|utxo| crate::floe::to_input_output(&utxo).ok())
@@ -609,6 +619,23 @@ impl Ctx {
         Ok(())
     }
 
+    pub fn config_set_devnet(
+        &mut self,
+        floe: String,
+        index: String,
+        profile: crate::config::Devnet,
+    ) {
+        self.edit(|q| {
+            q.settings_mut()
+                .set_network_parameters(profile.parameters.clone());
+        });
+        self.config.devnet = Some(profile);
+        self.config.network = crate::config::DEVNET_NETWORK.to_string();
+        self.config.floe_url = floe;
+        self.config.index_url = index;
+        self.sync_reset();
+    }
+
     /// The held view is dropped: it belongs to the old index.
     pub fn config_set_index(&mut self, url: String) {
         self.config.index_url = url.trim().to_string();
@@ -817,6 +844,17 @@ impl Ctx {
         Ok(subbit_stamp::StampSetup::new(key.to_bytes(), tag))
     }
 
+    /// `stamp_setup` from a keytag: the IOU key's 64 hex chars, then the tag's hex.
+    pub fn stamp_setup_for_keytag(&self, keytag: &str) -> Result<subbit_stamp::StampSetup, Error> {
+        let bad = |why: String| Error::Key(format!("keytag {keytag:?}: {why}"));
+        let (key, tag) = keytag
+            .split_at_checked(64)
+            .ok_or_else(|| bad("shorter than an IOU key".into()))?;
+        let key: VerifyingKey = key.parse().map_err(|e| bad(format!("{e}")))?;
+        let tag = Tag::from(hex::decode(tag).map_err(|e| bad(e.to_string()))?);
+        self.stamp_setup(&key, tag)
+    }
+
     /// Usually one; a keytag can recur under another consumer, provider or close period.
     pub fn channels_with_keytag(
         &self,
@@ -848,21 +886,16 @@ impl Ctx {
         serde_json::from_value(base).map_err(bad)
     }
 
-    /// Unix ms. Channel txos are post-Shelley (1s slots), so `slot + offset`,
-    /// the offset from the network's `posix_to_slot`.
+    /// Unix ms, using the network's own slot length and time origin.
     fn slot_clock(&self) -> Result<impl Fn(u64) -> u64, Error> {
-        let network = cardano_sdk::Network::try_from(self.config.network.as_str())
-            .map_err(|e| Error::Network(e.to_string()))?;
-        let params = cardano_sdk::ProtocolParameters::from(network);
-        let t0 = 1_700_000_000u64; // any post-Shelley moment
-        let offset = t0 as i64 - params.posix_to_slot(std::time::Duration::from_secs(t0)) as i64;
-        Ok(move |slot: u64| ((slot as i64 + offset) as u64) * 1000)
+        let params = self.config.network_parameters()?.protocol_parameters;
+        Ok(move |slot: u64| u64::from(params.slot_to_posix(slot.into())))
     }
 
     // --- Floe + index snapshots ----------------------------------------
 
-    /// The live txos at every whitelisted validator, loaded into the queue.
-    /// Returns the count. Lineage is `refresh_lineage`.
+    /// The live txos at every whitelisted validator, loaded into the queue, and the known
+    /// providers' reference scripts. Returns the live count. Lineage is `refresh_lineage`.
     pub async fn refresh(
         &mut self,
         backend: &mut impl floe_client::Backend,
@@ -871,14 +904,32 @@ impl Ctx {
         if validators.is_empty() {
             validators.insert(subbit_tx::VALIDATOR.hash);
         }
+        let floe = |e: floe_client::Error| Error::Floe(e.to_string());
         let live = crate::discover_live(backend, &validators)
             .await
-            .map_err(|e| Error::Floe(e.to_string()))?;
+            .map_err(floe)?;
+        self.references = crate::read_unspent(backend, self.reference_keys())
+            .await
+            .map_err(floe)?;
         let n = live.len();
         let network = self.config.network.clone();
         self.queue_refresh_txos(&network, live.clone());
         self.live = Some(live);
         Ok(n)
+    }
+
+    /// Where each known provider says its reference script is (`Terms::reference_script`).
+    fn reference_keys(&self) -> Vec<floe_dto_http::query::TxoRef> {
+        self.providers
+            .iter()
+            .filter_map(|(_, e)| e.terms.as_ref()?.reference_script)
+            .filter_map(|r| {
+                Some(floe_dto_http::query::TxoRef {
+                    hash: r.tx_hash.to_bytes(),
+                    index: u16::try_from(r.index).ok()?,
+                })
+            })
+            .collect()
     }
 
     /// Copies out what the fetch needs so the `Ctx` isn't borrowed while it
@@ -904,8 +955,10 @@ impl Ctx {
             floe_url: self.config.floe_url.clone(),
             validators: self.whitelist.hashes().clone(),
             want_live: live,
+            reference_keys: self.reference_keys(),
             lineage,
             live: None,
+            references: Vec::new(),
             error: None,
         })
     }
@@ -924,6 +977,7 @@ impl Ctx {
             let network = self.config.network.clone();
             self.queue_refresh_txos(&network, live.clone());
             self.live = Some(live);
+            self.references = job.references;
         }
         self.follower = job.lineage.into_follower();
         match job.error {
@@ -1046,7 +1100,7 @@ impl Ctx {
             .collect();
         for id in &ids {
             if let Some(e) = self.lifecycle.finalize_seen(*id) {
-                tracing::debug!(event = %e.log(), "lifecycle");
+                e.emit();
             }
         }
         ids.len()
@@ -1057,7 +1111,7 @@ impl Ctx {
         self.editable()?;
         let event = self.lifecycle.finalize_seen(id);
         if let Some(e) = &event {
-            tracing::debug!(event = %e.log(), "lifecycle");
+            e.emit();
         }
         Ok(event.is_some())
     }
@@ -1080,6 +1134,7 @@ impl Ctx {
             assets: self.assets.clone(),
             metas: self.metas.clone(),
             live: self.live.clone(),
+            references: self.references.clone(),
             follower: subbit_index_client::Follower::new(),
             local: crate::refresh::LocalIndex::default(),
             sync_epoch: self.sync_epoch,
@@ -1118,11 +1173,17 @@ impl Ctx {
 
     /// The index URL, or the Floe URL and network.
     fn sync_key(&self) -> String {
-        match self.lineage_source() {
+        let source = match self.lineage_source() {
             LineageSource::Index => self.config.index_url.trim().to_string(),
             LineageSource::Floe => {
                 format!("{} {}", self.config.floe_url.trim(), self.config.network)
             }
+        };
+        match &self.config.devnet {
+            Some(profile) if self.config.network == crate::config::DEVNET_NETWORK => {
+                format!("{source} {}", profile.scope)
+            }
+            _ => source,
         }
     }
 
@@ -1202,6 +1263,7 @@ impl Ctx {
     /// From the last snapshot: a known provider's published one first, else our own.
     pub fn resolve_reference(&mut self) -> Result<crate::ReferenceSource, Error> {
         let live: Vec<Utxo> = self.live.clone().ok_or(Error::NotFetched)?;
+        let published: Vec<Utxo> = self.references.iter().chain(&live).cloned().collect();
         let candidates: Vec<(String, subbit_l2_dto::Terms)> = self
             .providers
             .iter()
@@ -1209,7 +1271,7 @@ impl Ctx {
             .collect();
         for (label, terms) in candidates {
             if self
-                .queue_set_reference_utxo_from_terms(&terms, &live)
+                .queue_set_reference_utxo_from_terms(&terms, &published)
                 .is_ok()
             {
                 return Ok(crate::ReferenceSource::Provider(label));
@@ -1523,7 +1585,7 @@ mod tests {
     fn own_utxos(with_script: bool) -> BTreeMap<Input, Output> {
         let address: cardano_sdk::Address<cardano_sdk::address::kind::Any> =
             cardano_sdk::Address::new(
-                cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+                cardano_sdk::NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
                 cardano_sdk::Credential::from_key(Hash::<28>::from([3u8; 28])),
             )
             .into();
@@ -1815,6 +1877,46 @@ mod tests {
     }
 
     #[test]
+    fn devnet_profile_survives_save_and_refresh() {
+        use crate::config::{DEVNET_NETWORK, Devnet};
+
+        let mut ctx = Ctx::default();
+        assert!(
+            ctx.config_set_floe("http://floe".into(), DEVNET_NETWORK.into())
+                .is_err()
+        );
+        let parameters = subbit_tx::NetworkParameters {
+            network_id: NetworkId::TESTNET,
+            protocol_parameters: cardano_sdk::ProtocolParameters::default()
+                .with_start_time(1796752227043u64.into())
+                .with_first_shelley_slot(0.into())
+                .with_slot_length_ms(100u64.into()),
+            forecast_horizon: subbit_core::Duration::from_secs(6),
+        };
+        ctx.config_set_devnet(
+            "http://floe".into(),
+            "http://index".into(),
+            Devnet {
+                scope: "first-run".into(),
+                parameters,
+            },
+        );
+        let mut ctx: Ctx = serde_json::from_slice(&serde_json::to_vec(&ctx).unwrap()).unwrap();
+        assert_eq!(ctx.sync_key(), "http://index first-run");
+        assert_eq!(ctx.config().l2_network(), subbit_l2_dto::Network::Devnet);
+        assert_eq!(ctx.config().network_id().unwrap(), NetworkId::TESTNET);
+        assert_eq!(ctx.slot_clock().unwrap()(2), 1796752227243);
+        ctx.queue_refresh_txos(DEVNET_NETWORK, []);
+        let params = &ctx
+            .lifecycle
+            .queue()
+            .settings()
+            .network_parameters()
+            .protocol_parameters;
+        assert_eq!(u64::from(params.slot_length_ms()), 100);
+    }
+
+    #[test]
     fn config_rejects_unknown_network_and_provider_mode_gates_admin() {
         let mut ctx = Ctx::default();
         assert!(
@@ -1934,9 +2036,11 @@ mod tests {
     }
 
     fn validator_utxo(tx_hash: [u8; 32], index: u32) -> Utxo {
-        let address: Address<kind::Any> =
-            subbit_tx::validator::address(NetworkId::from(cardano_sdk::Network::Preprod), None)
-                .into();
+        let address: Address<kind::Any> = subbit_tx::validator::address(
+            NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
+            None,
+        )
+        .into();
         Utxo {
             txo_ref: floe_dto_http::query::TxoRef {
                 hash: tx_hash,

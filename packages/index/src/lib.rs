@@ -1,5 +1,5 @@
 mod config;
-pub use config::{Cardano, Config, FloeScheme, TelemetryConfig};
+pub use config::{Cardano, CardanoError, Config, FloeScheme, TelemetryConfig};
 
 #[cfg(feature = "server")]
 pub mod fake;

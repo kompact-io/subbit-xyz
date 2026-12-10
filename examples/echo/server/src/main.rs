@@ -18,26 +18,26 @@ async fn run(addr: String, port: u16) {
         .route("/echo/flat", post(echo))
         .route("/echo/bytes", post(echo))
         .route("/echo/custom", post(echo_custom));
-    tracing::info!(listen=%bind, "Starting");
+    tracing::info!(addr = %bind, "started");
     axum::serve(listener, app).await.expect("server error");
 }
 
 async fn echo(body: axum::body::Bytes) -> axum::body::Bytes {
-    tracing::info!(body_len = body.len(), "request in");
-    tracing::info!(status = 200, body_len = body.len(), "response given");
+    tracing::debug!(body_len = body.len(), "request_received");
+    tracing::debug!(status = 200, body_len = body.len(), "response_sent");
     body
 }
 
 /// Reports a claimed cost, standing in for a provider's own usage metric (e.g. AI tokens):
 /// what `Cost::Custom` is for.
 async fn echo_custom(body: axum::body::Bytes) -> axum::response::Response {
-    tracing::info!(body_len = body.len(), "request in");
+    tracing::debug!(body_len = body.len(), "request_received");
     let claimed = 1 + body.len() as u64 / 4;
-    tracing::info!(
+    tracing::debug!(
         status = 200,
         body_len = body.len(),
         claimed,
-        "response given"
+        "response_sent"
     );
     let mut resp = body.into_response();
     resp.headers_mut().insert(

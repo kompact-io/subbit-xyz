@@ -166,9 +166,11 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn spawn_due(&mut self, spawner: &mut Spawner) -> anyhow::Result<()> {
+    /// Returns how many it spawned.
+    async fn spawn_due(&mut self, spawner: &mut Spawner) -> anyhow::Result<usize> {
         let unfinished = self.consumers.iter().filter(|c| !c.is_concluded()).count();
-        for _ in 0..spawner.due(unfinished) {
+        let due = spawner.due(unfinished);
+        for _ in 0..due {
             let (consumer, seed) = spawner.build().await.context("spawning a consumer")?;
             let label = format!("consumer-{}", consumer.settings().index);
             self.chain
@@ -176,7 +178,7 @@ impl Orchestrator {
                 .context("registering a spawned consumer")?;
             self.consumers.push(consumer);
         }
-        Ok(())
+        Ok(due)
     }
 
     fn observe(&self, rounds: u64) {
@@ -235,9 +237,11 @@ impl Orchestrator {
                 .context("refreshing tracked channels")?;
 
             let spawning = round <= limits.max_rounds && !spawner.exhausted();
-            if spawning {
-                self.spawn_due(&mut spawner).await?;
-            }
+            let spawned = if spawning {
+                self.spawn_due(&mut spawner).await?
+            } else {
+                0
+            };
 
             let dashboard = self.chain.dashboard();
             let index = Chain::index(&dashboard);
@@ -359,15 +363,16 @@ impl Orchestrator {
             }
             let cumulative_ious = self.retired.ious() + live_ious;
 
-            if cumulative_ious > 0 || submitted > 0 || steps_dropped > 0 {
+            if cumulative_ious > 0 || submitted > 0 || steps_dropped > 0 || spawned > 0 {
                 tracing::info!(
                     round,
                     live = self.consumers.len(),
+                    spawned,
                     spends = live_ious,
                     spends_total = cumulative_ious,
                     steps_submitted = submitted,
                     steps_dropped,
-                    elapsed_s = chain_elapsed.as_secs_f64(),
+                    elapsed_ms = chain_elapsed.as_millis() as u64,
                     "round"
                 );
             }
@@ -413,7 +418,7 @@ fn report_flush(
     took: StdDuration,
     error: Option<String>,
 ) {
-    let elapsed_s = took.as_secs_f64();
+    let elapsed_ms = took.as_millis() as u64;
     let outcome_name = outcome.name();
     if outcome == FlushOutcome::Ok {
         tracing::info!(
@@ -422,7 +427,7 @@ fn report_flush(
             opens_queued,
             carried,
             outcome = outcome_name,
-            elapsed_s,
+            elapsed_ms,
             "flush"
         );
     } else {
@@ -432,7 +437,7 @@ fn report_flush(
             opens_queued,
             carried,
             outcome = outcome_name,
-            elapsed_s,
+            elapsed_ms,
             error,
             "flush"
         );

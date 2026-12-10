@@ -53,63 +53,11 @@ pub(crate) struct Outcome {
     pub result: Result<(), Reject>,
     pub committed: u64,
     /// The stamp's `spent`: exact for a consumer with one request in flight, only an upper
-    /// bound for a pipelined one (which reads `Flight`'s served costs instead).
+    /// bound for a pipelined one (which sums its served costs instead).
     pub spent: u64,
     /// Outstanding at the stamp as this one ended, itself included: actual overlap, not what
     /// the loop issued.
     pub overlap: u64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Room {
-    Open,
-    Full,
-    /// Spent plus in flight reaches the cutoff; a rejection frees room again.
-    Cutoff,
-}
-
-#[derive(Debug)]
-struct Flight {
-    window: usize,
-    cutoff: Option<u64>,
-    outstanding: usize,
-    /// What the outstanding requests would cost if every one were served.
-    cost: u64,
-}
-
-impl Flight {
-    fn new(window: usize, cutoff: Option<u64>) -> Self {
-        Self {
-            window: window.max(1),
-            cutoff,
-            outstanding: 0,
-            cost: 0,
-        }
-    }
-
-    /// `spent` is what the consumer has had served so far.
-    fn room(&self, spent: u64) -> Room {
-        if self
-            .cutoff
-            .is_some_and(|cutoff| spent.saturating_add(self.cost) >= cutoff)
-        {
-            Room::Cutoff
-        } else if self.outstanding >= self.window {
-            Room::Full
-        } else {
-            Room::Open
-        }
-    }
-
-    fn issued(&mut self, cost: u64) {
-        self.outstanding += 1;
-        self.cost += cost;
-    }
-
-    fn ended(&mut self, cost: u64) {
-        self.outstanding -= 1;
-        self.cost -= cost;
-    }
 }
 
 /// Runs until a guard fires or `closing` goes true (the consumer wants its L1 `Close`),
@@ -124,20 +72,20 @@ async fn run_loop<F, Fut>(
     window: usize,
     mut behaviour: Box<dyn Behaviour>,
     tuning: Tuning,
-    amount_cutoff: Option<u64>,
     mut closing: watch::Receiver<bool>,
     publish: impl Fn(&Ctx, Option<StopReason>),
 ) where
     F: FnMut(char) -> Fut,
     Fut: Future<Output = Outcome>,
 {
+    let window = window.max(1);
     let started = Instant::now();
     let mut ctx = Ctx {
         tally: Tally::default(),
         streak: 0,
-        elapsed: Duration::ZERO,
+        spending_for: Duration::ZERO,
+        insufficient_funds: false,
     };
-    let mut flight = Flight::new(window, amount_cutoff);
     let mut running = FuturesUnordered::new();
     let mut stop: Option<StopReason> = None;
     // No request is issued before this: a behaviour's `Wait`, or a rejection's backoff.
@@ -146,34 +94,28 @@ async fn run_loop<F, Fut>(
         if stop.is_none() && *closing.borrow() {
             stop = Some(StopReason::Closing);
         }
-        ctx.elapsed = started.elapsed();
-        let room = flight.room(ctx.tally.spent);
-        if stop.is_none() && room == Room::Cutoff && flight.outstanding == 0 {
-            stop = Some(StopReason::Cutoff);
-        }
+        ctx.spending_for = started.elapsed();
         if let Some(reason) = stop
             && running.is_empty()
         {
             break reason;
         }
-        let may_issue = stop.is_none() && room == Room::Open;
+        let may_issue = stop.is_none() && running.len() < window;
         let now = tokio::time::Instant::now();
         if may_issue && now >= not_before {
             match behaviour.decide(&ctx) {
                 Action::Wait(d) => not_before = now + d,
                 Action::Spend(level) => {
                     let cost = cost_of(level);
-                    flight.issued(cost);
-                    ctx.tally.observe_in_flight(flight.outstanding as u64);
                     let request = spend(level);
                     running.push(async move { (cost, request.await) });
+                    ctx.tally.observe_in_flight(running.len() as u64);
                 }
             }
             continue;
         }
         tokio::select! {
             Some((cost, outcome)) = running.next(), if !running.is_empty() => {
-                flight.ended(cost);
                 let ever_accepted = ctx.tally.ious > 0;
                 if window > 1 {
                     ctx.tally.record_served(outcome.result, outcome.committed, cost);
@@ -181,6 +123,7 @@ async fn run_loop<F, Fut>(
                     ctx.tally.record(outcome.result, outcome.committed, outcome.spent);
                 }
                 ctx.tally.observe_in_flight(outcome.overlap);
+                ctx.insufficient_funds = outcome.result == Err(Reject::InsufficientFunds);
                 publish(&ctx, None);
                 let Err(reject) = outcome.result else {
                     ctx.streak = 0;
@@ -211,6 +154,7 @@ async fn run_loop<F, Fut>(
 #[derive(Default)]
 struct Snapshot {
     tally: Tally,
+    insufficient_funds: bool,
     stopped: Option<StopReason>,
 }
 
@@ -218,7 +162,6 @@ struct Snapshot {
 struct Pending {
     behaviour: Box<dyn Behaviour>,
     tuning: Tuning,
-    amount_cutoff: Option<u64>,
     window: usize,
 }
 
@@ -240,7 +183,6 @@ impl L2 {
         provider_base_url: String,
         behaviour: Box<dyn Behaviour>,
         tuning: Tuning,
-        amount_cutoff: Option<u64>,
         window: usize,
     ) -> anyhow::Result<Self> {
         let stamp = AnyStamp::init(seed, tag, dialect, provider_base_url, window).await?;
@@ -250,7 +192,6 @@ impl L2 {
             pending: Some(Pending {
                 behaviour,
                 tuning,
-                amount_cutoff,
                 window,
             }),
             closing: watch::channel(false).0,
@@ -284,6 +225,7 @@ impl L2 {
         let publish = move |ctx: &Ctx, stopped: Option<StopReason>| {
             let mut s = shared.lock().unwrap();
             s.tally = ctx.tally.clone();
+            s.insufficient_funds = ctx.insufficient_funds;
             if stopped.is_some() {
                 s.stopped = stopped;
             }
@@ -294,7 +236,6 @@ impl L2 {
             p.window,
             p.behaviour,
             p.tuning,
-            p.amount_cutoff,
             self.closing.subscribe(),
             publish,
         )));
@@ -328,6 +269,11 @@ impl L2 {
     pub fn stopped(&self) -> Option<StopReason> {
         self.shared.lock().unwrap().stopped
     }
+
+    /// The latest outcome was `InsufficientFunds`: a fact for L1, which tops up or closes.
+    pub fn insufficient_funds(&self) -> bool {
+        self.shared.lock().unwrap().insufficient_funds
+    }
 }
 
 #[cfg(test)]
@@ -339,7 +285,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::consumer::behaviour::{Span, Spec};
+    use crate::consumer::behaviour::{Span, Spec, only};
     use rand::SeedableRng;
 
     const TUNING: Tuning = Tuning {
@@ -349,17 +295,21 @@ mod tests {
 
     fn flat_out() -> Box<dyn Behaviour> {
         Spec::Paced {
-            every_ms: Span(0, 0),
+            every_ms: Span::fixed(0),
         }
-        .build(vec!['i'], rand::rngs::StdRng::seed_from_u64(1))
+        .build(&only('i'), rand::rngs::StdRng::seed_from_u64(1))
     }
 
-    async fn drive(
-        script: Vec<Result<u64, Reject>>,
-        tuning: Tuning,
-        cutoff: Option<u64>,
-    ) -> (Tally, Option<StopReason>, Duration) {
-        drive_closing(script, tuning, cutoff, None).await
+    struct Driven {
+        tally: Tally,
+        stopped: Option<StopReason>,
+        took: Duration,
+        /// `insufficient_funds` as published after each outcome.
+        insufficient: Vec<bool>,
+    }
+
+    async fn drive(script: Vec<Result<u64, Reject>>, tuning: Tuning) -> Driven {
+        drive_closing(script, tuning, None).await
     }
 
     /// As `drive`, but the close signal goes up during the `close_during`th request (1-based),
@@ -367,15 +317,15 @@ mod tests {
     async fn drive_closing(
         script: Vec<Result<u64, Reject>>,
         tuning: Tuning,
-        cutoff: Option<u64>,
         close_during: Option<usize>,
-    ) -> (Tally, Option<StopReason>, Duration) {
+    ) -> Driven {
         let (close_tx, close_rx) = watch::channel(false);
         let calls = RefCell::new(0usize);
         let script = RefCell::new(script.into_iter());
         // The stamp's view: every accepted amount is committed and spent.
         let funds = RefCell::new((0u64, 0u64));
         let last = RefCell::new((Tally::default(), None));
+        let insufficient = RefCell::new(Vec::new());
         let t0 = Instant::now();
         run_loop(
             |_| {
@@ -405,19 +355,25 @@ mod tests {
             1,
             flat_out(),
             tuning,
-            cutoff,
             close_rx,
             |ctx, stopped| {
                 let mut l = last.borrow_mut();
                 l.0 = ctx.tally.clone();
                 if stopped.is_some() {
                     l.1 = stopped;
+                } else {
+                    insufficient.borrow_mut().push(ctx.insufficient_funds);
                 }
             },
         )
         .await;
         let (tally, stopped) = last.into_inner();
-        (tally, stopped, t0.elapsed())
+        Driven {
+            tally,
+            stopped,
+            took: t0.elapsed(),
+            insufficient: insufficient.into_inner(),
+        }
     }
 
     struct Run {
@@ -427,12 +383,11 @@ mod tests {
         issued_at: Vec<Duration>,
     }
 
-    /// Runs a flat-out loop with `window`, `delay_ms` and the result `script` giving what the
-    /// `n`th request does (1-based; past the script it is served after 1ms). A request costs 1.
-    /// `close_after`, if set, raises the close signal that long after the start.
+    /// Runs a flat-out loop with `window`, the `script` giving what the `n`th request does
+    /// (1-based): its delay in ms and its result. A request costs 1. `close_after`, if set,
+    /// raises the close signal that long after the start.
     async fn drive_window(
         window: usize,
-        cutoff: Option<u64>,
         tuning: Tuning,
         script: impl Fn(usize) -> (u64, Result<(), Reject>),
         close_after: Option<Duration>,
@@ -468,7 +423,6 @@ mod tests {
             window,
             flat_out(),
             tuning,
-            cutoff,
             close_rx,
             |ctx, stopped| {
                 let mut l = last.borrow_mut();
@@ -494,47 +448,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn flight_stops_issuing_at_the_window_and_at_the_cutoff() {
-        let mut f = Flight::new(3, Some(10));
-        assert_eq!(f.room(0), Room::Open);
-        f.issued(2);
-        f.issued(2);
-        assert_eq!(f.room(0), Room::Open);
-        f.issued(2);
-        assert_eq!(f.room(0), Room::Full);
-        f.ended(2);
-        assert_eq!(f.room(0), Room::Open);
-        // Spent 4, 4 more in flight: 8 < 10, still room; one more request reaches 10.
-        assert_eq!(f.room(4), Room::Open);
-        f.issued(2);
-        assert_eq!(f.room(4), Room::Cutoff);
-        // A rejection frees what it had in flight: back under the cutoff.
-        f.ended(2);
-        assert_eq!(f.room(4), Room::Open);
-        assert_eq!(Flight::new(1, None).room(u64::MAX), Room::Open);
+    /// Served up to the `n`th request, `Inactive` after: the channel closes under the loop.
+    fn served_until(n: usize, ms: u64) -> impl Fn(usize) -> (u64, Result<(), Reject>) {
+        move |i| {
+            (
+                ms,
+                if i <= n {
+                    Ok(())
+                } else {
+                    Err(Reject::Inactive)
+                },
+            )
+        }
     }
 
     #[tokio::test]
-    async fn a_window_keeps_that_many_requests_in_flight_and_the_cutoff_never_overshoots() {
-        let run = drive_window(4, Some(40), TUNING, |_| (20, Ok(())), None).await;
-        assert_eq!(run.stopped, Some(StopReason::Cutoff));
+    async fn a_window_keeps_that_many_requests_in_flight() {
+        let run = drive_window(4, TUNING, served_until(40, 20), None).await;
+        assert_eq!(run.stopped, Some(StopReason::Closed));
         assert_eq!(run.max_active, 4);
         assert_eq!(run.tally.peak_in_flight, 4);
-        // In flight counts toward the cutoff: exactly 40 were issued, none beyond.
         assert_eq!((run.tally.ious, run.tally.spent), (40, 40));
     }
 
     #[tokio::test]
     async fn a_window_of_one_is_one_at_a_time() {
-        let run = drive_window(
-            1,
-            None,
-            TUNING,
-            |n| (2, if n < 5 { Ok(()) } else { Err(Reject::Inactive) }),
-            None,
-        )
-        .await;
+        let run = drive_window(1, TUNING, served_until(4, 2), None).await;
         assert_eq!(run.stopped, Some(StopReason::Closed));
         assert_eq!(run.max_active, 1);
         assert_eq!(run.tally.peak_in_flight, 1);
@@ -550,21 +489,19 @@ mod tests {
         // Request 1 is rejected quickly; 2 and 3 are slow and still served.
         let run = drive_window(
             3,
-            Some(6),
             tuning,
             |n| match n {
                 1 => (5, Err(Reject::NoChannel)),
                 2 | 3 => (60, Ok(())),
-                _ => (1, Ok(())),
+                4..=6 => (1, Ok(())),
+                _ => (1, Err(Reject::Inactive)),
             },
             None,
         )
         .await;
-        assert_eq!(run.stopped, Some(StopReason::Cutoff));
+        assert_eq!(run.stopped, Some(StopReason::Closed));
         assert_eq!(run.tally.errors[&Reject::NoChannel], 1);
-        // The slow ones completed and were counted, plus the later ones; the rejected
-        // request no longer counts toward the cutoff, so one more was issued for it.
-        assert_eq!(run.tally.ious, 6);
+        assert_eq!(run.tally.ious, 5);
         // Three went out at once; the fourth waited out the backoff after the rejection.
         assert!(run.issued_at[2] < Duration::from_millis(50));
         assert!(
@@ -582,28 +519,27 @@ mod tests {
         };
         // Failures all counted as they complete; the cap stops further issuing, and every
         // request already issued is still recorded.
-        let run = drive_window(3, None, tuning, |_| (5, Err(Reject::OldIou)), None).await;
+        let run = drive_window(3, tuning, |_| (5, Err(Reject::OldIou)), None).await;
         assert_eq!(run.stopped, Some(StopReason::TooManyFailures));
         assert!(run.tally.errors[&Reject::OldIou] >= 3);
         assert_eq!(
             run.tally.errors[&Reject::OldIou],
             run.issued_at.len() as u64
         );
-        // The fast failure and the slow success: the success lands last and resets the streak,
-        // so two fast failures then a late success never reach a cap of 3 ...
+        // Two fast failures, then successes: a cap of 3 is never reached.
         let run = drive_window(
             3,
-            Some(6),
             tuning,
             |n| match n {
                 1 | 2 => (5, Err(Reject::OldIou)),
                 3 => (30, Ok(())),
-                _ => (1, Ok(())),
+                4..=6 => (1, Ok(())),
+                _ => (1, Err(Reject::Inactive)),
             },
             None,
         )
         .await;
-        assert_eq!(run.stopped, Some(StopReason::Cutoff));
+        assert_eq!(run.stopped, Some(StopReason::Closed));
     }
 
     #[tokio::test]
@@ -614,7 +550,6 @@ mod tests {
         };
         let run = drive_window(
             4,
-            None,
             tuning,
             |n| match n {
                 1 => (5, Err(Reject::Inactive)),
@@ -630,14 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_lets_every_request_in_flight_finish() {
-        let run = drive_window(
-            4,
-            None,
-            TUNING,
-            |_| (60, Ok(())),
-            Some(Duration::from_millis(20)),
-        )
-        .await;
+        let run = drive_window(4, TUNING, |_| (60, Ok(())), Some(Duration::from_millis(20))).await;
         assert_eq!(run.stopped, Some(StopReason::Closing));
         assert_eq!(run.issued_at.len(), 4);
         assert_eq!((run.tally.ious, run.tally.spent), (4, 4));
@@ -682,31 +610,57 @@ mod tests {
     #[tokio::test]
     async fn a_rejection_backs_off_even_when_flat_out() {
         // Two awaited rejections, then the channel closes: two backoffs must have elapsed.
-        let (tally, stopped, took) = drive(
+        let run = drive(
             vec![
                 Err(Reject::NoChannel),
                 Err(Reject::NoChannel),
                 Err(Reject::Inactive),
             ],
             TUNING,
-            None,
         )
         .await;
-        assert_eq!(stopped, Some(StopReason::Closed));
-        assert_eq!(tally.errors[&Reject::NoChannel], 2);
-        assert!(took >= TUNING.reject_backoff * 2, "{took:?}");
+        assert_eq!(run.stopped, Some(StopReason::Closed));
+        assert_eq!(run.tally.errors[&Reject::NoChannel], 2);
+        assert!(run.took >= TUNING.reject_backoff * 2, "{:?}", run.took);
     }
 
     #[tokio::test]
     async fn awaited_rejections_never_hit_the_failure_cap() {
-        let mut script = vec![Err(Reject::NoChannel); 10];
+        let mut script = vec![Err(Reject::NoChannel); 5];
+        script.extend(vec![Err(Reject::InsufficientFunds); 5]);
         script.push(Err(Reject::Inactive));
         let tuning = Tuning {
             reject_backoff: Duration::ZERO,
             ..TUNING
         };
-        let (_, stopped, _) = drive(script, tuning, None).await;
-        assert_eq!(stopped, Some(StopReason::Closed));
+        assert_eq!(
+            drive(script, tuning).await.stopped,
+            Some(StopReason::Closed)
+        );
+    }
+
+    /// The loop never ends itself for lack of funds: it reports the latest outcome and keeps
+    /// trying, so an `Add` landing lets it carry on.
+    #[tokio::test]
+    async fn insufficient_funds_is_published_until_a_spend_is_served() {
+        let tuning = Tuning {
+            reject_backoff: Duration::ZERO,
+            ..TUNING
+        };
+        let run = drive(
+            vec![
+                Ok(1),
+                Err(Reject::InsufficientFunds),
+                Err(Reject::InsufficientFunds),
+                Ok(1),
+                Err(Reject::Inactive),
+            ],
+            tuning,
+        )
+        .await;
+        assert_eq!(run.insufficient, vec![false, true, true, false, false]);
+        assert_eq!(run.stopped, Some(StopReason::Closed));
+        assert_eq!(run.tally.ious, 2);
     }
 
     #[tokio::test]
@@ -715,7 +669,7 @@ mod tests {
             reject_backoff: Duration::ZERO,
             ..TUNING
         };
-        let (_, stopped, _) = drive(
+        let run = drive(
             vec![
                 Err(Reject::OldIou),
                 Err(Reject::OldIou),
@@ -725,26 +679,18 @@ mod tests {
                 Err(Reject::OldIou),
             ],
             tuning,
-            None,
         )
         .await;
-        assert_eq!(stopped, Some(StopReason::TooManyFailures));
-    }
-
-    #[tokio::test]
-    async fn the_amount_cutoff_stops_the_loop() {
-        let (tally, stopped, _) = drive(vec![Ok(10), Ok(10), Ok(10)], TUNING, Some(20)).await;
-        assert_eq!(stopped, Some(StopReason::Cutoff));
-        assert_eq!((tally.ious, tally.spent), (2, 20));
+        assert_eq!(run.stopped, Some(StopReason::TooManyFailures));
     }
 
     #[tokio::test]
     async fn the_close_signal_stops_the_loop_after_the_request_in_flight() {
         // The signal arrives during request 3; its outcome is still recorded, and the
         // script has more in it (a 4th request would be a spend after Close).
-        let (tally, stopped, _) = drive_closing(vec![Ok(10); 6], TUNING, None, Some(3)).await;
-        assert_eq!(stopped, Some(StopReason::Closing));
-        assert_eq!((tally.ious, tally.spent), (3, 30));
+        let run = drive_closing(vec![Ok(10); 6], TUNING, Some(3)).await;
+        assert_eq!(run.stopped, Some(StopReason::Closing));
+        assert_eq!((run.tally.ious, run.tally.spent), (3, 30));
     }
 
     #[tokio::test]
@@ -753,16 +699,15 @@ mod tests {
             reject_backoff: Duration::from_secs(60),
             ..TUNING
         };
-        let (tally, stopped, took) =
-            drive_closing(vec![Err(Reject::NoChannel)], tuning, None, Some(1)).await;
-        assert_eq!(stopped, Some(StopReason::Closing));
-        assert_eq!(tally.errors[&Reject::NoChannel], 1);
-        assert!(took < Duration::from_secs(5), "{took:?}");
+        let run = drive_closing(vec![Err(Reject::NoChannel)], tuning, Some(1)).await;
+        assert_eq!(run.stopped, Some(StopReason::Closing));
+        assert_eq!(run.tally.errors[&Reject::NoChannel], 1);
+        assert!(run.took < Duration::from_secs(5), "{:?}", run.took);
     }
 
     #[tokio::test]
     async fn no_channel_after_a_success_completes() {
-        let (_, stopped, _) = drive(vec![Ok(1), Err(Reject::NoChannel)], TUNING, None).await;
-        assert_eq!(stopped, Some(StopReason::Completed));
+        let run = drive(vec![Ok(1), Err(Reject::NoChannel)], TUNING).await;
+        assert_eq!(run.stopped, Some(StopReason::Completed));
     }
 }

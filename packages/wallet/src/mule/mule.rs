@@ -295,7 +295,7 @@ mod tests {
     impl Wallet for MockWallet {
         type Error = MockError;
         async fn network_id(&self) -> Result<NetworkId, Self::Error> {
-            Ok(NetworkId::from(cardano_sdk::Network::Preprod))
+            Ok(NetworkId::from(cardano_sdk::PublicNetwork::Preprod))
         }
         async fn change_address(&self) -> Result<Address<kind::Any>, Self::Error> {
             Ok(self.address.clone())
@@ -327,7 +327,7 @@ mod tests {
 
     fn address() -> Address<kind::Any> {
         Address::new(
-            NetworkId::from(cardano_sdk::Network::Preprod),
+            NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
             Credential::from_key(Hash::<28>::from([9u8; 28])),
         )
         .into()

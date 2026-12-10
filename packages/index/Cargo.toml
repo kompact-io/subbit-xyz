@@ -40,7 +40,6 @@ server = [
 
 [dependencies]
 subbit-build-info.workspace = true
-anyhow.workspace = true
 clap = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "time",

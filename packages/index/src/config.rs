@@ -12,6 +12,19 @@ pub enum FloeScheme {
     HttpCbor,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum CardanoError {
+    #[error("cardano.validator_hash is unset (all zero)")]
+    ValidatorHashUnset,
+    #[cfg(feature = "server")]
+    #[error("connecting to floe ({scheme:?} {endpoint}): {source}")]
+    Connect {
+        scheme: FloeScheme,
+        endpoint: String,
+        source: Box<floe_client::Error>,
+    },
+}
+
 /// `validator_hash` and `min_ada_buffer` are required: this crate has no
 /// opinion on which validator it indexes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,11 +48,10 @@ impl Cardano {
 
     /// A config left at the demo placeholder fails at startup instead of
     /// silently finding nothing.
-    pub fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.validator_hash != Hash28::from([0; 28]),
-            "cardano.validator_hash is unset (all zero)"
-        );
+    pub fn check(&self) -> Result<(), CardanoError> {
+        if self.validator_hash == Hash28::from([0; 28]) {
+            return Err(CardanoError::ValidatorHashUnset);
+        }
         Ok(())
     }
 }
@@ -166,7 +178,7 @@ impl Default for Config {
 #[cfg(feature = "server")]
 impl Cardano {
     /// gRPC retries until the endpoint listens (up to 30s); http does no I/O.
-    pub async fn connect(&self) -> anyhow::Result<floe_client::AnyClient> {
+    pub async fn connect(&self) -> Result<floe_client::AnyClient, CardanoError> {
         use floe_client::{Scheme, SchemeArgs};
         let (scheme, args) = match self.scheme {
             FloeScheme::Grpc => (
@@ -195,12 +207,10 @@ impl Cardano {
         };
         floe_client::connect(scheme, &args, std::time::Duration::from_secs(30))
             .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "connecting to floe ({:?} {}): {e}",
-                    self.scheme,
-                    self.endpoint
-                )
+            .map_err(|source| CardanoError::Connect {
+                scheme: self.scheme,
+                endpoint: self.endpoint.clone(),
+                source: Box::new(source),
             })
     }
 }

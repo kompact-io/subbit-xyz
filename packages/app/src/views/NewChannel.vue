@@ -10,6 +10,7 @@ import {
   J,
   short,
   entropy,
+  echoDevnet,
   JsConsole,
 } from "../engine.js";
 import Modal from "../components/Modal.vue";
@@ -17,8 +18,12 @@ import Modal from "../components/Modal.vue";
 const providers = view((s) => J(s.providersJson()).filter(([, e]) => e.terms));
 const ious = view((s) => J(s.iouEffectiveJson()));
 const consumers = view((s) => J(s.consumersEffectiveJson()));
-const provider = ref(nav.dialog?.provider ?? ""); // set by a link (link.js)
-const iou = ref("");
+// A link can choose the provider; in the seeded demo the two default labels
+// are ready to use without changing anything in Settings.
+const seeded = (rows, label) =>
+  echoDevnet && rows.some(([name]) => name === label) ? label : "";
+const provider = ref(nav.dialog?.provider ?? seeded(providers.value, "echo"));
+const iou = ref(seeded(ious.value, "echo-iou"));
 const consumer = ref("");
 const amount = ref("");
 const tag = ref("");

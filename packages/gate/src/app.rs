@@ -137,7 +137,7 @@ fn into_axum_response(wire: Wire) -> AxumResponse {
     response
 }
 
-/// Both 500, logged by `#[instrument(err)]` on the readers.
+/// Both 500, logged once in `cbor_response`.
 #[derive(Debug, thiserror::Error)]
 enum ReadError {
     #[error("db: {0}")]
@@ -146,17 +146,15 @@ enum ReadError {
     Encode(#[from] minicbor::encode::Error<std::convert::Infallible>),
 }
 
-#[tracing::instrument(skip_all, err(Display))]
 fn read_ious(state: &AppState) -> Result<Vec<u8>, ReadError> {
     Ok(minicbor::to_vec(state.ctx.ious()?)?)
 }
 
-#[tracing::instrument(skip_all, err(Display))]
 fn read_channels(state: &AppState) -> Result<Vec<u8>, ReadError> {
     Ok(minicbor::to_vec(state.ctx.channel_summaries()?)?)
 }
 
-fn cbor_response(result: Result<Vec<u8>, ReadError>) -> AxumResponse {
+fn cbor_response(what: &'static str, result: Result<Vec<u8>, ReadError>) -> AxumResponse {
     match result {
         Ok(body) => (
             StatusCode::OK,
@@ -164,14 +162,17 @@ fn cbor_response(result: Result<Vec<u8>, ReadError>) -> AxumResponse {
             body,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("err: {e}")).into_response(),
+        Err(e) => {
+            tracing::error!(what, error = %e, "read_failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("err: {e}")).into_response()
+        }
     }
 }
 
 async fn handle_ious(State(state): State<AppState>) -> AxumResponse {
-    cbor_response(read_ious(&state))
+    cbor_response("ious", read_ious(&state))
 }
 
 async fn handle_channels(State(state): State<AppState>) -> AxumResponse {
-    cbor_response(read_channels(&state))
+    cbor_response("channels", read_channels(&state))
 }

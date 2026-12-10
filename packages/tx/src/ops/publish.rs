@@ -11,7 +11,7 @@ pub fn tx(
     script: PlutusScript,
     host_address: Address<address::kind::Any>,
     change_address: Address<address::kind::Any>,
-) -> anyhow::Result<Transaction<ReadyForSigning>> {
+) -> Result<Transaction<ReadyForSigning>, super::BuildFailed> {
     let outputs = vec![Output::to(host_address).with_plutus_script(script)];
 
     let inputs = utxos.keys().map(|input| (input.clone(), None));
@@ -21,4 +21,5 @@ pub fn tx(
             .with_change_strategy(ChangeStrategy::as_last_output(change_address.to_owned()))
             .ok()
     })
+    .map_err(|e| super::BuildFailed(format!("{e:#}")))
 }

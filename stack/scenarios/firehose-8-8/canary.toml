@@ -8,18 +8,16 @@
 # bench's "mix" workload, not ById; for the signed-every-spend case see firehose-1-1.toml.
 #
 # Lifetime is set by money, not a clock: a consumer closes once its Add budget is spent
-# and its balance is back at `add_below`. Measured 2026-12-01 (`93da595`): ~6.6k spends/s
+# and it meets `InsufficientFunds`. Measured 2026-12-01 (`93da595`): ~6.6k spends/s
 # per consumer (~65k/s total), i.e. ~0.033 ADA/s each:
-#   deposit 20 ADA + 4 Adds x 10 ADA = 60 ADA paid in; closes with ~8 ADA left,
-#   so ~52 ADA spent, ~1,600-1,800 s. Adds land about every 300-350 s.
-# A faster gate shortens the run in proportion; to retune, scale `adds` or `add_frac`.
-#
-# No `cutoff_frac`: it is a fraction of the deposit fixed at spawn, so it would stop the
-# loop before any Add could extend it.
+#   deposit 20 ADA + 40 ADA of threshold Adds = 60 ADA paid in, all of it spent: each Add
+#   tops the balance back up to 18 ADA once it falls to 8 ADA (about 4 of ~10 ADA, every
+#   ~300 s), then the consumer spends down to `InsufficientFunds` and closes. ~1,800 s.
+# A faster gate shortens the run in proportion; to retune, scale `adds.budget`.
 #
 # Claim (`claim.toml`: `min_total` 10 ADA, `min_single` 0.7 ADA) sees ~0.18 ADA/s across
 # the run, so a Sub batch every ~50-75 s plus landing time: each channel gets a Sub every
-# ~75-100 s, ~30-40 per channel. `add_below` 8 ADA is ~450 s of spending, which covers an Add's
+# ~75-100 s, ~30-40 per channel. `trigger_at` 8 ADA is ~240 s of spending, which covers an Add's
 # latency (a round's wait plus a flush) with room to spare.
 
 elapse_margin_secs = 120
@@ -29,28 +27,16 @@ round_secs = 10
 max_rounds = 3
 drain_grace_rounds = 200
 
-[personas.pipelined_vanilla]
-deposit = [20_000_000, 20_000_000]
-x402 = 0.0
-adds = [4, 4]
-add_frac = [0.5, 0.5]
-add_below = [8_000_000, 8_000_000]
-levels = ["i"]
-behaviour = { paced = { every_ms = [0, 0] } }
-pipeline = [8, 8]
-
-[personas.pipelined_x402]
-deposit = [20_000_000, 20_000_000]
-x402 = 1.0
-adds = [4, 4]
-add_frac = [0.5, 0.5]
-add_below = [8_000_000, 8_000_000]
-levels = ["i"]
-behaviour = { paced = { every_ms = [0, 0] } }
-pipeline = [8, 8]
+[personas.pipelined]
+deposit = 20_000_000
+adds = { kind = "threshold", budget = 40_000_000, trigger_at = 8_000_000, up_to = 18_000_000 }
+levels = { i = 1 }
+pipeline = 8
+behaviour = { paced = { every_ms = 0 } }
 
 [spawn]
-mix = { pipelined_vanilla = 1, pipelined_x402 = 1 }
+mix = { pipelined = 1 }
+dialects = { vanilla = 1, x402 = 1 }
 target_live = 10
 total = 10
 expected_lifetime_rounds = 1

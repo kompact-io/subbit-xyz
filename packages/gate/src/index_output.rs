@@ -108,7 +108,7 @@ pub fn choose_for_keytag(
                 tip_height,
                 finality_depth,
                 item_heights = %serde_json::json!(heights),
-                "choose_for_keytag: opened line has no candidate clearing depth"
+                "opened_line_not_final"
             );
         }
     }

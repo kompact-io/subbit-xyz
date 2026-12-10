@@ -141,10 +141,13 @@ pub fn wallet_address(network: cardano_sdk::Network, key: [u8; 32]) -> Address<k
 
 /// The gate's name for claim's network.
 pub fn l2_network(network: cardano_sdk::Network) -> subbit_l2_dto::Network {
-    match network {
-        cardano_sdk::Network::Mainnet => subbit_l2_dto::Network::Mainnet,
-        cardano_sdk::Network::Preprod => subbit_l2_dto::Network::Preprod,
-        cardano_sdk::Network::Preview => subbit_l2_dto::Network::Preview,
+    if network.magic() == 42 {
+        return subbit_l2_dto::Network::Devnet;
+    }
+    match cardano_sdk::PublicNetwork::try_from(network).expect("public network") {
+        cardano_sdk::PublicNetwork::Mainnet => subbit_l2_dto::Network::Mainnet,
+        cardano_sdk::PublicNetwork::Preprod => subbit_l2_dto::Network::Preprod,
+        cardano_sdk::PublicNetwork::Preview => subbit_l2_dto::Network::Preview,
     }
 }
 
@@ -205,13 +208,75 @@ fn file_refs(table: &toml::Table) -> Vec<(String, String)> {
 }
 
 /// The file as raw TOML, `_file` refs unresolved; `None` if there is no file.
-fn read_raw(path: &Path) -> anyhow::Result<Option<toml::Table>> {
+fn read_raw(path: &Path) -> Result<Option<toml::Table>, Error> {
     if !path.exists() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
-    let table =
-        toml::from_str(&text).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let table = toml::from_str(&text).map_err(|e| Error::Parse {
+        path: path.to_path_buf(),
+        source: Box::new(e),
+    })?;
     Ok(Some(table))
+}
+
+/// Why planning or applying `setup` failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("reading {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("parsing {}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+    #[error("{}: `{key}`: {source}", path.display())]
+    Value {
+        path: PathBuf,
+        key: String,
+        source: Box<toml::de::Error>,
+    },
+    #[error("{}: no key to keep", path.display())]
+    NoKeyToKeep { path: PathBuf },
+    #[error("cannot keep {0}")]
+    UnusableKey(String),
+    #[error(transparent)]
+    Key(#[from] subbit_config::key::Error),
+    #[error("writing {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(
+        "{}: `{name}{}` is {file}, not {expected}: move the key there first",
+        path.display(),
+        subbit_config::FILE_SUFFIX
+    )]
+    SecretRefElsewhere {
+        path: PathBuf,
+        name: String,
+        file: String,
+        expected: &'static str,
+    },
+    #[error("{}: `{key}` is not the key planned for {file}: put it there first", path.display())]
+    SecretMismatch {
+        path: PathBuf,
+        key: &'static str,
+        file: &'static str,
+    },
+    #[error("{}: {source}", path.display())]
+    Merge {
+        path: PathBuf,
+        source: Box<figment::Error>,
+    },
+    #[error(transparent)]
+    Serialize(#[from] toml::ser::Error),
+    #[error(transparent)]
+    Template(#[from] subbit_config::TemplateError),
 }

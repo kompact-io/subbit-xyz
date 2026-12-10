@@ -12,7 +12,7 @@ use subbit_core::Duration;
 use subbit_l2_dto::Catalog;
 
 use super::{
-    ClaimConfig, IndexConfig, KeyPlans, Service, file_refs, get, l2_network, provider_hash,
+    ClaimConfig, Error, IndexConfig, KeyPlans, Service, file_refs, get, l2_network, provider_hash,
     read_raw, remove, set, validator,
 };
 
@@ -66,7 +66,7 @@ pub struct Defaults {
 }
 
 impl Defaults {
-    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+    pub fn load(dir: &Path) -> Result<Self, Error> {
         let claim = Raw::read(dir, Service::Claim)?;
         let gate = Raw::read(dir, Service::Gate)?;
         let builtin = Offer::default();
@@ -93,14 +93,17 @@ impl Defaults {
     }
 
     pub fn network(&self) -> Network {
-        self.network.unwrap_or(Network::Preprod)
+        self.network.unwrap_or(Network::PREPROD)
     }
 
     /// The existing endpoint if it serves `network`, else Kompact's public one, if any.
     pub fn floe(&self, network: Network) -> Option<String> {
         match (&self.floe, self.network) {
             (Some(floe), Some(existing)) if existing == network => Some(floe.clone()),
-            _ => subbit_floe::public_endpoint(network).map(str::to_string),
+            _ => cardano_sdk::PublicNetwork::try_from(network)
+                .ok()
+                .and_then(subbit_floe::public_endpoint)
+                .map(str::to_string),
         }
     }
 
@@ -129,19 +132,20 @@ struct Raw {
 }
 
 impl Raw {
-    fn read(dir: &Path, service: Service) -> anyhow::Result<Self> {
+    fn read(dir: &Path, service: Service) -> Result<Self, Error> {
         let path = dir.join(service.file());
         let table = read_raw(&path)?.unwrap_or_default();
         Ok(Self { path, table })
     }
 
-    fn value<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+    fn value<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, Error> {
         get(&self.table, key)
             .map(|value| {
-                value
-                    .clone()
-                    .try_into()
-                    .map_err(|e| anyhow::anyhow!("{}: `{key}`: {e}", self.path.display()))
+                value.clone().try_into().map_err(|e| Error::Value {
+                    path: self.path.clone(),
+                    key: key.to_string(),
+                    source: Box::new(e),
+                })
             })
             .transpose()
     }
@@ -173,13 +177,13 @@ pub struct Plan {
 impl Plan {
     /// Renders each config in memory; fails on what the files hold that the inputs can't
     /// replace.
-    pub fn new(dir: &Path, keys: KeyPlans, inputs: &Inputs) -> anyhow::Result<Self> {
+    pub fn new(dir: &Path, keys: KeyPlans, inputs: &Inputs) -> Result<Self, Error> {
         let validator = validator();
         let mut gate = crate::Config::new(
             l2_network(inputs.network),
             validator,
-            provider_hash(keys.provider.key),
-            keys.gate_mac.key.into(),
+            provider_hash(*keys.provider.key.expose()),
+            keys.gate_mac.key.into_inner().into(),
         );
         gate.terms.close_period = inputs.offer.close_period;
         gate.terms.confirmation_depth = inputs.offer.confirmation_depth;
@@ -197,8 +201,8 @@ impl Plan {
                 &ClaimConfig::new(
                     inputs.network,
                     inputs.floe.clone(),
-                    keys.claim_wallet.key.into(),
-                    keys.provider.key.into(),
+                    keys.claim_wallet.key.into_inner().into(),
+                    keys.provider.key.into_inner().into(),
                     inputs.ref_script_host.clone(),
                     inputs.change_address.clone(),
                 ),
@@ -207,12 +211,14 @@ impl Plan {
         Ok(Self { keys, files })
     }
 
-    pub fn apply(&self) -> anyhow::Result<()> {
+    pub fn apply(&self) -> Result<(), Error> {
         self.keys.apply()?;
         for file in &self.files {
             if file.change != Change::Unchanged {
-                std::fs::write(&file.path, &file.text)
-                    .map_err(|e| anyhow::anyhow!("writing {}: {e}", file.path.display()))?;
+                std::fs::write(&file.path, &file.text).map_err(|source| Error::Write {
+                    path: file.path.clone(),
+                    source,
+                })?;
             }
         }
         Ok(())
@@ -226,7 +232,7 @@ impl ConfigFile {
         dir: &Path,
         service: Service,
         fresh: &T,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, Error> {
         let path = dir.join(service.file());
         let raw = read_raw(&path)?;
         let fresh_table = toml::Table::try_from(fresh)?;
@@ -249,12 +255,12 @@ impl ConfigFile {
             if let Some(secret) = service.secrets().iter().find(|s| s.key == name)
                 && file != secret.file
             {
-                anyhow::bail!(
-                    "{}: `{name}{}` is {file}, not {}: move the key there first",
-                    path.display(),
-                    subbit_config::FILE_SUFFIX,
-                    secret.file
-                );
+                return Err(Error::SecretRefElsewhere {
+                    path,
+                    name: name.clone(),
+                    file: file.clone(),
+                    expected: secret.file,
+                });
             }
             remove(
                 &mut existing,
@@ -269,20 +275,23 @@ impl ConfigFile {
                     .as_str()
                     .zip(new.as_str())
                     .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new));
-                anyhow::ensure!(
-                    same,
-                    "{}: `{}` is not the key planned for {}: put it there first",
-                    path.display(),
-                    secret.key,
-                    secret.file
-                );
+                if !same {
+                    return Err(Error::SecretMismatch {
+                        path,
+                        key: secret.key,
+                        file: secret.file,
+                    });
+                }
             }
         }
         let merged: T = Figment::from(Serialized::defaults(fresh))
             .merge(Serialized::defaults(existing))
             .merge(Serialized::defaults(top))
             .extract()
-            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+            .map_err(|e| Error::Merge {
+                path: path.clone(),
+                source: Box::new(e),
+            })?;
 
         let mut out = toml::Table::try_from(&merged)?;
         for key in service.wiring() {

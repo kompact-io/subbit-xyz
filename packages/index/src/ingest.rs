@@ -23,7 +23,7 @@ use floe_dto_http::query::{ChainPoint, ReadTxRequest, Utxo};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use subbit_floe::ChannelSpec;
 use subbit_index_dto_http::Point;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::DEFAULT_FLOE_K;
 use crate::lineage::chain_point_to_point;
@@ -100,15 +100,26 @@ impl<B: Backend> Ingest<B> {
         let stats = self.state.write().expect("state lock").prune(cutoff);
         self.metrics.pruned(&stats);
         self.metrics.state(&self.state.read().expect("state lock"));
-        info!(
-            cutoff_slot = cutoff.slot,
-            cutoff_height = cutoff.height,
-            items = stats.items,
-            zeroed = stats.zeroed,
-            spends = stats.spends,
-            partitions = stats.partitions,
-            "pruned"
-        );
+        let changed = stats.items + stats.zeroed + stats.spends + stats.partitions > 0;
+        macro_rules! pruned {
+            ($log:ident) => {
+                $log!(
+                    cutoff_slot = cutoff.slot,
+                    cutoff_height = cutoff.height,
+                    items = stats.items,
+                    zeroed = stats.zeroed,
+                    spends = stats.spends,
+                    partitions = stats.partitions,
+                    "pruned"
+                )
+            };
+        }
+        // A prune that dropped nothing is no state change.
+        if changed {
+            pruned!(info);
+        } else {
+            pruned!(debug);
+        }
         Some(stats)
     }
 
@@ -168,14 +179,19 @@ async fn fetch_delta<B: Backend>(
             Ok((utxos, tip)) => return Ok(Ok((since, utxos, tip))),
             Err(SearchError::RolledBack { .. }) => {
                 warn!(
-                    %since,
-                    "floe rolled back the checkpoint; trying an older tip"
+                    since_slot = since.slot,
+                    since_height = since.height,
+                    "checkpoint_rolled_back"
                 );
                 state.write().expect("state lock").forget_tips_from(&since);
                 reason = RebuildReason::RolledBack;
             }
             Err(SearchError::TooOld { .. }) => {
-                warn!(%since, "floe no longer knows the checkpoint; full rebuild");
+                warn!(
+                    since_slot = since.slot,
+                    since_height = since.height,
+                    "checkpoint_too_old"
+                );
                 return Ok(Err(RebuildReason::TooOld));
             }
             Err(SearchError::Other(e)) => return Err(e),
@@ -227,7 +243,7 @@ async fn delta<B: Backend>(
             Ok(Tick::Delta)
         }
         Err(e) => {
-            warn!(error = %e, "delta contradicts the cache; full rebuild");
+            warn!(error = %e, "delta_inconsistent");
             full(
                 client,
                 spec,
@@ -254,17 +270,19 @@ async fn full<B: Backend>(
     let reused = kept.len();
     let mut spends = fetch_spends(client, metrics, fork, needed).await?;
     spends.extend(kept);
-    info!(
-        rows = utxos.len(),
-        tip_height = tip.height,
-        reason = reason.as_str(),
-        reused_spends = reused,
-        "rebuilding"
-    );
+    let rows = utxos.len();
+    let tip_height = tip.height;
     state
         .write()
         .expect("state lock")
         .rebuild(utxos, spends, tip);
+    info!(
+        rows,
+        tip_height,
+        reason = reason.as_str(),
+        reused_spends = reused,
+        "rebuilt"
+    );
     Ok(Tick::Rebuilt(reason))
 }
 
@@ -332,7 +350,7 @@ pub async fn tick_in_steps<B: Backend>(
         {
             Ok(()) => applied = Some((rows, Tick::Delta)),
             Err(e) => {
-                warn!(error = %e, "delta contradicts the cache; full rebuild");
+                warn!(error = %e, "delta_inconsistent");
                 reason = RebuildReason::Inconsistent;
             }
         }
@@ -365,8 +383,8 @@ pub async fn tick_in_steps<B: Backend>(
             }
             (hash, None) => {
                 warn!(
-                    tx = %hex::encode(hash),
-                    "spending tx not found; end-marker falls back to the ledger tip"
+                    tx_id = %hex::encode(hash),
+                    "spending_tx_missing"
                 );
                 state.write().expect("state lock").mark_unfound(hash);
             }
@@ -469,8 +487,8 @@ async fn fetch_spends<B: Backend>(
                 spends.insert(hash, p);
             }
             None => warn!(
-                tx = %hex::encode(hash),
-                "spending tx not found; end-marker falls back to the ledger tip"
+                tx_id = %hex::encode(hash),
+                "spending_tx_missing"
             ),
         }
     }

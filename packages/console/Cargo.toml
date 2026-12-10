@@ -22,7 +22,7 @@ required-features = ["cli"]
 default = ["cli"]
 # Native test-driving bin -- "native build for testing / test-driving",
 # not the shipped frontend. Mirrors `subbit-stamp`'s own `cli` feature.
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:subbit-telemetry"]
 # Talk to Floe over gRPC (as the canary does) instead of HTTP/JSON, for a Floe
 # whose HTTP side does not route `/submit`. Native CLI only.
 grpc = ["floe-client/grpc"]
@@ -97,6 +97,8 @@ tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }
 floe-client = { workspace = true, default-features = false, features = [
   "http-json",
 ] }
+# The `subbit-console` bin's log subscriber (`cli` feature).
+subbit-telemetry = { workspace = true, optional = true }
 
 # `packages/app`'s wasm-bindgen bundle (`src/ui/wasm.rs`) --
 # gated by target, not a Cargo feature: `ui::wasm`'s module declaration

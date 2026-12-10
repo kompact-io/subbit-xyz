@@ -124,8 +124,11 @@ pub struct RefreshJob {
     pub(crate) floe_url: String,
     pub(crate) validators: std::collections::BTreeSet<cardano_sdk::Hash<28>>,
     pub(crate) want_live: bool,
+    /// Read with the live set: the known providers' reference scripts.
+    pub(crate) reference_keys: Vec<floe_dto_http::query::TxoRef>,
     pub(crate) lineage: LineageJob,
     pub(crate) live: Option<Vec<Utxo>>,
+    pub(crate) references: Vec<Utxo>,
     pub(crate) error: Option<Error>,
 }
 
@@ -158,9 +161,13 @@ impl RefreshJob {
             if validators.is_empty() {
                 validators.insert(subbit_tx::VALIDATOR.hash);
             }
+            let floe = |e: floe_client::Error| Error::Floe(e.to_string());
             let live = crate::discover_live(backend, &validators)
                 .await
-                .map_err(|e| Error::Floe(e.to_string()))?;
+                .map_err(floe)?;
+            self.references = crate::read_unspent(backend, self.reference_keys.clone())
+                .await
+                .map_err(floe)?;
             self.live = Some(live);
         }
         match &mut self.lineage {
@@ -617,8 +624,11 @@ mod tests {
             Stage::Opened { subbed: 0 },
         );
         let address: cardano_sdk::Address<cardano_sdk::address::kind::Any> =
-            subbit_tx::validator::address(NetworkId::from(cardano_sdk::Network::Preprod), None)
-                .into();
+            subbit_tx::validator::address(
+                NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
+                None,
+            )
+            .into();
         floe_dto_http::query::Utxo {
             txo_ref: TxoRef {
                 hash: [tag; 32],

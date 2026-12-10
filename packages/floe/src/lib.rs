@@ -22,9 +22,9 @@ pub use channel::{ChannelError, ChannelSpec, ParsedChannel, parse_channel};
 
 /// Kompact's public Floe gRPC endpoint for `network`, where there is one.
 #[cfg(feature = "network")]
-pub fn public_endpoint(network: cardano_sdk::Network) -> Option<&'static str> {
+pub fn public_endpoint(network: cardano_sdk::PublicNetwork) -> Option<&'static str> {
     match network {
-        cardano_sdk::Network::Preprod => Some("https://grpc.floe.kompact.io"),
-        cardano_sdk::Network::Preview | cardano_sdk::Network::Mainnet => None,
+        cardano_sdk::PublicNetwork::Preprod => Some("https://grpc.floe.kompact.io"),
+        cardano_sdk::PublicNetwork::Preview | cardano_sdk::PublicNetwork::Mainnet => None,
     }
 }

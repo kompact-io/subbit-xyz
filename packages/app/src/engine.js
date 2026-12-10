@@ -30,6 +30,43 @@ export const J = JSON.parse;
 // Randomness is the host's job; the engine's constructors take it as bytes.
 export const entropy = (n) => crypto.getRandomValues(new Uint8Array(n));
 
+// Only the Echo runner injects this marker into its packaged index.html.
+// Production/Vite deployments make no bootstrap request.
+export const echoDevnet =
+  location.hostname === "127.0.0.1" &&
+  document.querySelector('meta[name="subbit-echo-devnet"]')?.content === "1";
+async function readEchoBootstrap() {
+  const r = await fetch("./echo-console-bootstrap.json", {
+    headers: { "X-Subbit-Echo-Console": "1" },
+    cache: "no-store",
+  });
+  if (!r.ok) throw new Error(`Echo devnet bootstrap: HTTP ${r.status}`);
+  const seed = await r.json();
+  if (!/^[0-9a-f]{64}$/.test(seed.scope))
+    throw new Error("Invalid Echo devnet scope");
+  return seed;
+}
+const echo = echoDevnet ? await readEchoBootstrap() : null;
+const scope = echo?.scope;
+const scoped = (key) => (scope ? `${key}.${scope}` : key);
+function seedEchoConsole() {
+  const s = new JsConsole(undefined);
+  s.configSetDevnet(
+    echo.floe,
+    echo.index,
+    scope,
+    JSON.stringify(echo.parameters),
+  );
+  s.walletImport(echo.consumerKey);
+  if (s.walletAddress("testnet_42") !== echo.consumerAddress)
+    throw new Error(
+      "Echo consumer key does not match its seeded wallet address",
+    );
+  s.keyringGenerate("echo-iou", false, true, false, entropy(32));
+  s.providersSetUrl("echo", echo.provider);
+  return s;
+}
+
 // What can this browser keep? Private windows and some embedded browsers
 // refuse localStorage outright; ask before relying on it.
 function storageUsable() {
@@ -56,22 +93,26 @@ if (!usable) {
   initial = new JsConsole(undefined);
 } else {
   try {
-    initial = JsConsole.load();
+    initial = JsConsole.load(scope);
   } catch (e) {
     problem = "corrupt";
     loadError = e?.message ?? String(e);
-    rawStored = JsConsole.rawStored() ?? null;
+    rawStored = JsConsole.rawStored(scope) ?? null;
     initial = new JsConsole(undefined);
   }
 }
+if (echo && !problem && !JsConsole.exists(scope)) {
+  initial = seedEchoConsole();
+  initial.save(scope);
+}
 // A first run: no persisted store at all (or none can exist: blocked).
-const firstRun = !usable || (!problem && !JsConsole.exists());
+const firstRun = !usable || (!problem && !JsConsole.exists(scope));
 export const store = shallowRef(initial);
 const tick = ref(0);
 
 // When the last sync finished, kept across reloads so a restored view can say
 // how old it is. Cleared with the store or a change of source.
-const LAST_KEY = "subbit-console.lastRefresh";
+const LAST_KEY = scoped("subbit-console.lastRefresh");
 function readLastRefresh() {
   try {
     const v = JSON.parse(localStorage.getItem(LAST_KEY) ?? "null");
@@ -124,7 +165,7 @@ export const sync = reactive({ syncing: false, progress: null, error: "" });
 
 // App-level preferences ("app meta"): how the app presents itself, not
 // engine data. Kept in this browser only, as one JSON object.
-const PREFS_KEY = "subbit-console.prefs";
+const PREFS_KEY = scoped("subbit-console.prefs");
 const read = () => {
   try {
     return JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}");
@@ -201,7 +242,7 @@ function drainLogs() {
 function persist() {
   if (!host.firstRun && !host.sessionOnly && !host.problem)
     try {
-      store.value.save();
+      store.value.save(scope);
     } catch (e) {
       note(`could not save: ${e}`, true);
     }
@@ -222,10 +263,12 @@ function tickSoon() {
 // browser extension last used. Never a key. Switching backends keeps the other
 // choice, so going back to it is one click; only the embedded key itself lives
 // in the store.
-const SESSION_KEY = "subbit-console.session";
+const SESSION_KEY = scoped("subbit-console.session");
 const readChoice = () => {
   try {
-    const c = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "null") ?? {};
+    const saved = localStorage.getItem(SESSION_KEY);
+    if (!saved && echoDevnet) return { active: "embedded", cip30: null };
+    const c = JSON.parse(saved ?? "null") ?? {};
     // from before the choice held both: { backend: "cip30", key }
     if (c.backend === "cip30") return { active: "cip30", cip30: c.key ?? null };
     return { active: c.active ?? null, cip30: c.cip30 ?? null };
@@ -274,11 +317,13 @@ async function readWalletInfo() {
 // tab's submit wallet, and remember it for next time.
 export const connectCip30 = (key) => serial(() => doConnectCip30(key));
 async function doConnectCip30(key) {
+  const cfg = J(store.value.configJson());
+  if (cfg.network === "testnet_42")
+    throw new Error("use the embedded wallet for the local devnet");
   const ext = window.cardano?.[key];
   if (!ext?.enable)
     throw new Error(`wallet "${key}" not found in this browser`);
   const api = await ext.enable();
-  const cfg = J(store.value.configJson());
   if (!store.value.walletNetworkOk(await api.getNetworkId()))
     throw new Error(`wallet is on the wrong network (Floe: ${cfg.network})`);
   const addr =
@@ -403,7 +448,7 @@ export async function restoreSession() {
 // back to the first-run setup, as if the app had never been opened.
 export function startOver() {
   try {
-    JsConsole.erase();
+    JsConsole.erase(scope);
   } catch {} // nothing to erase if storage is unusable
   try {
     localStorage.removeItem(PREFS_KEY);
@@ -413,6 +458,11 @@ export function startOver() {
   try {
     localStorage.removeItem(SESSION_KEY);
   } catch {}
+  if (echoDevnet) {
+    setLastRefresh(null);
+    location.reload();
+    return;
+  }
   replaceStore(new JsConsole(undefined));
   prefs.showLogs = true;
   prefs.iconsOnly = false;
@@ -432,16 +482,33 @@ export function startOver() {
 export function continueSessionOnly() {
   host.problem = null;
   host.sessionOnly = true;
+  if (echoDevnet) {
+    host.firstRun = false;
+    replaceStore(seedEchoConsole());
+    choice.active = "embedded";
+    startEchoDevnet();
+    restoreSession();
+  }
 }
 
 // Replace an unreadable store with a backup the user supplies, and keep it.
 export function recoverFrom(text) {
   replaceStore(new JsConsole(text));
-  store.value.save();
+  store.value.save(scope);
   host.problem = null;
   host.loadError = "";
   host.rawStored = null;
   note("restored from backup");
+}
+
+export function startEchoDevnet() {
+  if (!echoDevnet || host.problem || host.firstRun) return;
+  // Refresh terms on launch (publishing a reference script can change them).
+  const entry = J(store.value.providersJson()).find(
+    ([label]) => label === "echo",
+  );
+  if (entry) run(() => fetchProvider("echo", entry[1].base_url));
+  refreshChannels();
 }
 
 // Ask the browser not to evict this origin's data under storage pressure or

@@ -5,7 +5,7 @@
 mod submit;
 pub use submit::{submit, sync_and_submit};
 
-mod plain;
+pub(crate) mod plain;
 pub use plain::{
     send_payment, send_payments, sweep, teardown_reference_script, upload_reference_script,
 };

@@ -63,7 +63,7 @@ fn client_config(
             cache,
             stamp: subbit_stamp::Config::new(
                 subbit_stamp::id::Config {
-                    signing_key: seed,
+                    signing_key: subbit_core::Secret::new(seed),
                     tag: subbit_core::Tag::from(tag.to_vec()),
                 },
                 subbit_core::Duration::from_secs(3600),

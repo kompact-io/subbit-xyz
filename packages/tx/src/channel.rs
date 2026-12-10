@@ -130,7 +130,7 @@ impl Channel {
     /// (network only changes a nibble, so any network works).
     pub fn size_estimate(&self) -> usize {
         let address = crate::validator::address(
-            cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+            cardano_sdk::NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
             None,
         );
         let output = Output::new(address.into(), self.buffered_value())

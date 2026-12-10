@@ -1,6 +1,4 @@
-use cardano_sdk::{
-    Address, Hash, Network, NetworkId, ProtocolParameters, SigningKey, address::kind,
-};
+use cardano_sdk::{Address, Hash, Network, NetworkId, SigningKey, address::kind};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -13,6 +11,9 @@ pub struct Config {
     /// Floe serves no protocol parameters, so a hardcoded per-network snapshot is used:
     /// a hard fork that changes them needs a bump and redeploy.
     pub network: Network,
+    /// Required for private magic-42 claims; public networks never read this file.
+    #[serde(default)]
+    pub devnet_profile: Option<std::path::PathBuf>,
     /// Pays fees, supplies collateral, witnesses the tx. Separate from `keyring`, the
     /// provider identity that signs `specified_signatories`.
     pub wallet_key: KeyHex,
@@ -54,11 +55,28 @@ pub struct TelemetryConfig {
     pub listen: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum NetworkParametersError {
+    #[error("network magic 42 requires `devnet_profile`")]
+    MissingDevnetProfile,
+    #[error("could not load devnet profile {path:?}")]
+    DevnetProfile {
+        path: std::path::PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("`devnet_profile` is only valid for network magic 42")]
+    UnexpectedDevnetProfile,
+    #[error("unsupported Claim network {0}")]
+    UnsupportedNetwork(Network),
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             floe: Default::default(),
-            network: Network::Preprod,
+            network: Network::PREPROD,
+            devnet_profile: None,
             wallet_key: [0; 32].into(),
             ref_script_host: None,
             change_address: None,
@@ -128,11 +146,27 @@ impl Config {
             .map(KeyHex::vkh)
     }
 
-    pub fn network_parameters(&self) -> subbit_tx::NetworkParameters {
-        subbit_tx::NetworkParameters {
-            network_id: NetworkId::from(self.network),
-            protocol_parameters: ProtocolParameters::from(self.network),
+    pub fn network_parameters(
+        &self,
+    ) -> Result<subbit_tx::NetworkParameters, NetworkParametersError> {
+        if self.network.magic() == 42 {
+            let path = self
+                .devnet_profile
+                .as_ref()
+                .ok_or(NetworkParametersError::MissingDevnetProfile)?;
+            return subbit_tx::NetworkParameters::from_devnet_file(path).map_err(|source| {
+                NetworkParametersError::DevnetProfile {
+                    path: path.clone(),
+                    source,
+                }
+            });
         }
+        if self.devnet_profile.is_some() {
+            return Err(NetworkParametersError::UnexpectedDevnetProfile);
+        }
+        let public = cardano_sdk::PublicNetwork::try_from(self.network)
+            .map_err(|_| NetworkParametersError::UnsupportedNetwork(self.network))?;
+        Ok(subbit_tx::NetworkParameters::for_public(public))
     }
 }
 
@@ -169,5 +203,31 @@ mod defaults {
     }
     pub fn wait_interval_secs() -> u64 {
         10
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, NetworkParametersError};
+
+    #[test]
+    fn magic_42_requires_a_devnet_profile() {
+        let config = Config {
+            network: cardano_sdk::Network::new(42),
+            ..Config::default()
+        };
+        assert!(matches!(
+            config.network_parameters(),
+            Err(NetworkParametersError::MissingDevnetProfile)
+        ));
+    }
+
+    #[test]
+    fn public_network_parameters_remain_the_existing_snapshot() {
+        let config = Config::default();
+        assert_eq!(
+            config.network_parameters().unwrap().network_id,
+            cardano_sdk::NetworkId::from(cardano_sdk::Network::PREPROD)
+        );
     }
 }

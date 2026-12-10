@@ -14,8 +14,7 @@ mod persona;
 mod tally;
 
 pub use any_stamp::Dialect;
-#[cfg(test)]
-pub(crate) use behaviour::Span;
+pub use l1::AddPolicy;
 pub use l2::Tuning as AgentTuning;
 pub use persona::{Persona, Plan};
 pub use tally::{Reject, Tally};
@@ -156,7 +155,6 @@ impl Consumer {
             provider_base_url,
             plan.behaviour,
             tuning,
-            plan.amount_cutoff,
             plan.window,
         )
         .await?;
@@ -167,11 +165,7 @@ impl Consumer {
             dialect: plan.dialect,
         };
         Ok(Self {
-            life: Lifecycle::new(
-                settings,
-                terms,
-                L1::new(plan.deposit, plan.add_amounts, plan.add_below),
-            ),
+            life: Lifecycle::new(settings, terms, L1::new(plan.deposit, plan.adds)),
             l2,
             stall: Stall::new(),
         })
@@ -188,6 +182,7 @@ impl Consumer {
         let spend = l1::Spend {
             spent: self.l2.tally().spent,
             stopped: self.l2.stopped().is_some(),
+            insufficient_funds: self.l2.insufficient_funds(),
         };
         let request = self.life.run(view, spend);
         if !was_live && self.life.is_live() {
@@ -239,7 +234,7 @@ impl Consumer {
             tracing::warn!(
                 index = idx,
                 events,
-                timeout_s = stall_timeout.as_secs_f64(),
+                timeout_ms = stall_timeout.as_millis() as u64,
                 "stalled"
             );
             l2.kill();
@@ -268,15 +263,15 @@ impl Consumer {
             (None, true) => ("killed", Some(why)),
             (None, false) => ("never_ran", Some(why)),
         };
-        tracing::info!(
+        tracing::debug!(
             index = idx,
             transition = "ended",
             reason,
             why,
             ok = tally.ious,
             ko = tally.ko(),
-            committed = tally.committed,
-            spent = tally.spent,
+            committed_lovelace = tally.committed,
+            spent_lovelace = tally.spent,
             peak_in_flight = tally.peak_in_flight,
             "consumer"
         );

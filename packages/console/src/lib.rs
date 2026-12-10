@@ -14,7 +14,7 @@
 //! (`admin`), and building, signing and submitting (`tx`).
 
 mod config;
-pub use config::{Config, Display};
+pub use config::{Config, Devnet, Display};
 
 mod fmt;
 pub use fmt::{
@@ -31,7 +31,7 @@ pub use error::Error;
 mod settings;
 pub use settings::{
     AssetClass, Assets, Consumers, IouKeys, Keyring, ManualTerms, ProviderEntry, Providers,
-    ReferenceSource, SigningKeyHex, WalletView, Whitelist, discover_live,
+    ReferenceSource, SigningKeyHex, WalletView, Whitelist, discover_live, read_unspent,
 };
 
 mod channels;

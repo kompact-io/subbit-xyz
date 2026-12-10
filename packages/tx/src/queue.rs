@@ -69,7 +69,9 @@ pub struct BuildConfig {
     ///
     /// When short, a tx tops up from what its channel inputs release (`Sub` gain, `Settle`
     /// payout), one `fuel_lovelace` each; never from fuel, so `Open`/`Add` pay nothing.
-    /// In-flight fuel isn't counted, so the wallet can end up a few over. 0: never.
+    /// Still short once the tx's own fuel inputs are gone: change goes to the fuel wallet,
+    /// not the change address. In-flight fuel isn't counted, so the wallet can end up a
+    /// few over. 0: never.
     #[cfg_attr(feature = "serde", serde(default))]
     pub fuel_utxos: usize,
 }
@@ -140,14 +142,33 @@ impl BuildConfig {
     /// channel outputs) funds beyond the fee reserve.
     fn fuel_top_up(&self, fuel: &Utxos, released: Lovelace) -> usize {
         let piece = self.fuel_lovelace();
-        let have = collateral_candidates(fuel)
-            .values()
-            .filter(|output| output.value().lovelace() >= piece)
-            .count();
+        let have = self.fuel_pieces(fuel).count();
         let affordable = released.saturating_sub(self.fee_buffer + MIN_CHANGE) / piece;
         self.fuel_utxos
             .saturating_sub(have)
             .min(affordable as usize)
+    }
+
+    /// Fewer than `fuel_utxos` pieces left once this tx spends `fuel_inputs` and pays
+    /// the top-up pieces among `outputs`: its change goes back to the fuel wallet, since
+    /// that is the spent fuel's own money. Else a tx with no top-up to fund (small
+    /// `Settle`, `Add`) would drain one piece to `change_address` for good.
+    fn fuel_short_after(&self, fuel: &Utxos, fuel_inputs: &[Input], top_up: usize) -> bool {
+        let kept = self
+            .fuel_pieces(fuel)
+            .filter(|input| !fuel_inputs.contains(input))
+            .count();
+        kept + top_up < self.fuel_utxos
+    }
+
+    /// Plain utxos big enough to be fuel or collateral.
+    fn fuel_pieces<'a>(&self, fuel: &'a Utxos) -> impl Iterator<Item = &'a Input> {
+        let piece = self.fuel_lovelace();
+        fuel.iter()
+            .filter(move |(_, output)| {
+                is_collateral_candidate(output) && output.value().lovelace() >= piece
+            })
+            .map(|(input, _)| input)
     }
 
     /// `[]` when no script runs (a pure `Open` batch).
@@ -745,9 +766,10 @@ impl Queue {
         let spent = self.picked.spent(&self.utxos);
         let channel_lovelace: Lovelace = outputs.iter().map(|o| o.value().lovelace()).sum();
         // See `BuildConfig::fuel_utxos`.
+        let mut top_up = 0;
         if let Some(fuel_address) = self.settings.fuel_address() {
             let released = spent.lovelace().saturating_sub(channel_lovelace);
-            let top_up = build_config.fuel_top_up(fuel, released);
+            top_up = build_config.fuel_top_up(fuel, released);
             outputs.extend((0..top_up).map(|_| {
                 Output::new(
                     fuel_address.clone(),
@@ -761,6 +783,12 @@ impl Queue {
         });
         let fuel_inputs = build_config.select_fuel(fuel, &spent, &produced)?;
         let collaterals = build_config.select_collateral(!self.picked.wills.is_empty(), fuel)?;
+        let change_address = match self.settings.fuel_address() {
+            Some(fuel_address) if build_config.fuel_short_after(fuel, &fuel_inputs, top_up) => {
+                fuel_address.clone()
+            }
+            _ => change_address,
+        };
 
         let inputs: Vec<_> = self
             .tx_inputs()
@@ -862,12 +890,7 @@ impl Queue {
                 {
                     retries_left -= 1;
                     let next_max = attempt_max * build_config.shrink_factor as usize / 256;
-                    tracing::warn!(
-                        attempt_max,
-                        next_max,
-                        retries_left,
-                        "build: real tx exceeds its ExUnits budget, shrinking and re-picking"
-                    );
+                    tracing::warn!(attempt_max, next_max, retries_left, "build_over_ex_units");
                     attempt_max = next_max;
                     self.unpick();
                     self.pick_at(bounds.clone(), attempt_max, exclude.clone())?;
@@ -886,7 +909,7 @@ impl Queue {
                         attempt_max,
                         next_max,
                         retries_left,
-                        "build: real tx exceeds its size limit, shrinking and re-picking"
+                        "build_oversized"
                     );
                     attempt_max = next_max;
                     self.unpick();
@@ -1022,17 +1045,19 @@ impl Queue {
 
     fn validity_interval(&self) -> (SlotBound, SlotBound) {
         let protocol_parameters = &self.settings.network_parameters().protocol_parameters;
-        let to_slot = |d: Instant| protocol_parameters.posix_to_slot(*d);
+        let to_slot = |d: Instant| {
+            protocol_parameters.posix_to_slot(cardano_sdk::PosixMilliseconds::new(u64::from(d)))
+        };
         let lower = self
             .picked
             .bounds
             .lower
-            .map_or(SlotBound::None, |d| SlotBound::Inclusive(to_slot(d)));
+            .map_or(SlotBound::None, |d| SlotBound::Inclusive(to_slot(d).into()));
         let upper = self
             .picked
             .bounds
             .upper
-            .map_or(SlotBound::None, |d| SlotBound::Exclusive(to_slot(d)));
+            .map_or(SlotBound::None, |d| SlotBound::Exclusive(to_slot(d).into()));
         (lower, upper)
     }
 }
@@ -1067,11 +1092,11 @@ fn dump_for_simulate<State: IsTransactionBodyState>(
         ("outputs", outputs.to_cbor()),
     ] {
         let path = dir.join(format!("tx-dump-{id}-{suffix}.txt"));
-        if let Err(error) = std::fs::write(&path, hex::encode(bytes)) {
-            tracing::warn!(path = %path.display(), %error, "failed to write tx dump file");
+        if let Err(e) = std::fs::write(&path, hex::encode(bytes)) {
+            tracing::warn!(path = %path.display(), error = %e, "tx_dump_failed");
         }
     }
-    tracing::info!(%id, dir = %dir.display(), "dumped tx for `aiken tx simulate`");
+    tracing::debug!(tx_id = %tx.id(), tag, dir = %dir.display(), "tx_dumped");
 }
 
 fn sub_gain(will: &Will) -> Option<u64> {
@@ -1160,13 +1185,13 @@ fn usable_fuel(fuel: &Utxos) -> Utxos {
 /// Collateral candidates: no datum, no script, no native assets.
 fn collateral_candidates(fuel: &Utxos) -> Utxos {
     fuel.iter()
-        .filter(|(_, output)| {
-            output.datum().is_none()
-                && output.script().is_none()
-                && output.value().assets().is_empty()
-        })
+        .filter(|(_, output)| is_collateral_candidate(output))
         .map(|(i, o)| (i.clone(), o.clone()))
         .collect()
+}
+
+fn is_collateral_candidate(output: &Output) -> bool {
+    output.datum().is_none() && output.script().is_none() && output.value().assets().is_empty()
 }
 
 /// serde_json cannot handle non-string map keys.
@@ -1213,6 +1238,19 @@ mod tests {
 
     fn network_parameters() -> NetworkParameters {
         NetworkParameters::for_network("preprod").unwrap()
+    }
+
+    #[test]
+    fn validity_bounds_preserve_posix_milliseconds() {
+        let params = &network_parameters().protocol_parameters;
+        let instant = Instant::from_millis(1_655_769_600_123);
+        let slot = params.posix_to_slot(cardano_sdk::PosixMilliseconds::new(u64::from(instant)));
+        assert_eq!(u64::from(slot), 86_400);
+        assert_eq!(
+            u64::from(params.slot_to_posix(slot)),
+            1_655_769_600_000,
+            "slot conversion keeps sub-second input in milliseconds"
+        );
     }
 
     fn change_address() -> Address<kind::Any> {
@@ -1862,7 +1900,9 @@ mod tests {
 
     /// A tx that releases funds tops the fuel wallet up to `fuel_utxos` fuel-sized utxos
     /// and sends the rest to the change address; once the wallet holds enough, it stops.
-    /// A tx that locks funds (an `Add`) never pays for fuel.
+    /// A tx that locks funds (an `Add`) never pays for fuel. A tx that spends a piece and
+    /// can't afford a top-up returns its change to the fuel wallet: the 2026-12-09 preprod
+    /// smoke drained all four pieces to the change address in four small `Settle`s.
     #[test]
     fn released_funds_top_up_the_fuel_wallet_then_go_to_change() {
         let fuel_address: Address<kind::Any> = cardano_sdk::Address::new(
@@ -1894,7 +1934,8 @@ mod tests {
                 Output::new(fuel_address.clone(), Value::new(lovelace)),
             )
         };
-        let topped_up = |channel: Channel, want: Want, fuel: &Utxos| -> Vec<u64> {
+        // (top-up pieces, change went to the fuel wallet). Change is the last output.
+        let topped_up = |channel: Channel, want: Want, fuel: &Utxos| -> (Vec<u64>, bool) {
             let mut queue = base.clone();
             let output = Output::new(validator_address.clone(), channel.buffered_value())
                 .with_datum(to_plutus_data(channel.datum()));
@@ -1903,13 +1944,15 @@ mod tests {
                 .unwrap();
             queue.propose(input.clone(), want).unwrap();
             queue.pick(Bounds::default()).unwrap();
-            queue
-                .build(fuel)
-                .unwrap()
-                .outputs()
+            let tx = queue.build(fuel).unwrap();
+            let mut outputs: Vec<_> = tx.outputs().collect();
+            let change = outputs.pop().unwrap();
+            let pieces = outputs
+                .iter()
                 .filter(|o| *o.address() == fuel_address)
                 .map(|o| o.value().lovelace())
-                .collect()
+                .collect();
+            (pieces, *change.address() == fuel_address)
         };
         // An `End` releases the whole channel: 50 ADA, plenty for three pieces.
         let settled = Channel::new(constants(1), Variables::new(50_000_000, Stage::Settled));
@@ -1920,15 +1963,24 @@ mod tests {
             .collect();
         assert_eq!(
             topped_up(settled.clone(), Want::End, &short),
-            vec![piece; 3]
+            (vec![piece; 3], false)
         );
 
         // Already four: nothing for the fuel wallet.
         let enough: Utxos = (0..4).map(|n| fuel_utxo(n, 20_000_000)).collect();
-        assert!(topped_up(settled, Want::End, &enough).is_empty());
+        assert_eq!(topped_up(settled, Want::End, &enough), (vec![], false));
 
-        // An `Add` releases nothing, so it never pays for fuel.
-        assert!(topped_up(opened_channel(1), Want::Add { amount: 1_000_000 }, &short).is_empty());
+        // An `Add` releases nothing, so it never pays for fuel; the fuel it spends returns.
+        assert_eq!(
+            topped_up(opened_channel(1), Want::Add { amount: 1_000_000 }, &short),
+            (vec![], true)
+        );
+
+        // Exactly four pieces, and an `End` releasing 3 ADA: too little for a top-up, so
+        // it spends a piece. Its change replaces that piece.
+        let pieces: Utxos = (0..4).map(|n| fuel_utxo(n, piece)).collect();
+        let small = Channel::new(constants(1), Variables::new(1_000_000, Stage::Settled));
+        assert_eq!(topped_up(small, Want::End, &pieces), (vec![], true));
     }
 
     /// Fuel covers `fee_buffer` and the change output's min-UTxO.

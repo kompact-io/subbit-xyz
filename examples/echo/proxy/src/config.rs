@@ -24,8 +24,16 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    #[error("serializing config: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("writing config: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 impl Config {
-    pub fn write_default(path: &std::path::Path) -> anyhow::Result<()> {
+    pub fn write_default(path: &std::path::Path) -> Result<(), WriteError> {
         let toml = toml::to_string_pretty(&Self::default())?;
         std::fs::write(path, toml)?;
         Ok(())

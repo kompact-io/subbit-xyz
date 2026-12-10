@@ -3,13 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CLAIM_WALLET, GATE_MAC, PROVIDER, Secret};
+use super::{CLAIM_WALLET, Error, GATE_MAC, PROVIDER, Secret};
 
 /// A secret's file as `setup` found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     Missing,
-    Key([u8; 32]),
+    Key(subbit_core::Secret<[u8; 32]>),
     /// There, but not usable as a key: why.
     Unusable(String),
 }
@@ -20,7 +20,7 @@ impl Found {
             return Found::Missing;
         }
         match subbit_config::key::read(path) {
-            Ok(key) => Found::Key(key),
+            Ok(key) => Found::Key(subbit_core::Secret::new(key)),
             Err(e) => Found::Unusable(e.to_string()),
         }
     }
@@ -31,7 +31,7 @@ impl Found {
 pub enum KeyPlan {
     Keep,
     Generate,
-    Import([u8; 32]),
+    Import(subbit_core::Secret<[u8; 32]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +57,7 @@ pub enum Action {
 pub struct Planned {
     pub secret: Secret,
     pub path: PathBuf,
-    pub key: [u8; 32],
+    pub key: subbit_core::Secret<[u8; 32]>,
     pub action: Action,
     /// Whether the action discards a usable key: the one a skin warns about.
     pub replaces_key: bool,
@@ -66,7 +66,7 @@ pub struct Planned {
 impl Planned {
     /// Generates a [`KeyPlan::Generate`]'s key, in memory. Fails on keeping a file that
     /// holds no key.
-    pub fn new(dir: &Path, secret: Secret, found: &Found, plan: KeyPlan) -> anyhow::Result<Self> {
+    pub fn new(dir: &Path, secret: Secret, found: &Found, plan: KeyPlan) -> Result<Self, Error> {
         let path = dir.join(secret.file);
         let (key, source) = match plan {
             KeyPlan::Keep => match found {
@@ -79,10 +79,13 @@ impl Planned {
                         replaces_key: false,
                     });
                 }
-                Found::Missing => anyhow::bail!("{}: no key to keep", path.display()),
-                Found::Unusable(why) => anyhow::bail!("cannot keep {why}"),
+                Found::Missing => return Err(Error::NoKeyToKeep { path }),
+                Found::Unusable(why) => return Err(Error::UnusableKey(why.clone())),
             },
-            KeyPlan::Generate => (subbit_config::key::generate(), Source::Generated),
+            KeyPlan::Generate => (
+                subbit_core::Secret::new(subbit_config::key::generate()),
+                Source::Generated,
+            ),
             KeyPlan::Import(key) => (key, Source::Imported),
         };
         let action = match found {
@@ -106,9 +109,9 @@ impl Planned {
     fn apply(&self) -> Result<(), subbit_config::key::Error> {
         match &self.action {
             Action::Keep => Ok(()),
-            Action::Write(_) => subbit_config::key::write(&self.path, &self.key),
+            Action::Write(_) => subbit_config::key::write(&self.path, self.key.expose()),
             Action::Replace { backup, .. } => {
-                subbit_config::key::replace(&self.path, &self.key, backup)
+                subbit_config::key::replace(&self.path, self.key.expose(), backup)
             }
         }
     }
@@ -138,7 +141,7 @@ impl KeyPlans {
 
     /// Keeps each key there is, generates each missing one; fails on a file that holds no
     /// key.
-    pub fn keep_or_generate(dir: &Path) -> anyhow::Result<Self> {
+    pub fn keep_or_generate(dir: &Path) -> Result<Self, Error> {
         let plan = |secret: Secret| {
             let found = Found::read(&dir.join(secret.file));
             let plan = match found {
@@ -159,7 +162,7 @@ impl KeyPlans {
     }
 
     /// Writes each key file the plans change, moving any it replaces to its backup.
-    pub(super) fn apply(&self) -> anyhow::Result<()> {
+    pub(super) fn apply(&self) -> Result<(), Error> {
         for planned in self.iter() {
             planned.apply()?;
         }

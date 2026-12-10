@@ -12,7 +12,7 @@ pub fn tx(
     receivers: Vec<(Address<address::kind::Any>, Value<u64>)>,
     // Anything left over is sent to the change address
     change_address: Address<address::kind::Any>,
-) -> anyhow::Result<Transaction<ReadyForSigning>> {
+) -> Result<Transaction<ReadyForSigning>, super::BuildFailed> {
     let outputs = receivers
         .into_iter()
         .map(|(a, v)| Output::new(a, v))
@@ -24,4 +24,5 @@ pub fn tx(
             .with_change_strategy(ChangeStrategy::as_last_output(change_address.to_owned()))
             .ok()
     })
+    .map_err(|e| super::BuildFailed(format!("{e:#}")))
 }

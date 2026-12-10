@@ -1,6 +1,15 @@
 <script setup>
 import { computed } from "vue";
-import { nav, host, prefs, update, view, goSettings, J } from "./engine.js";
+import {
+  nav,
+  host,
+  prefs,
+  update,
+  view,
+  goSettings,
+  J,
+  echoDevnet,
+} from "./engine.js";
 import Channels from "./views/Channels.vue";
 import Queue from "./views/Queue.vue";
 import Log from "./views/Log.vue";
@@ -153,6 +162,10 @@ const cap = (n) => n[0].toUpperCase() + n.slice(1);
     class="page"
     :data-mode="nav.tab === 'settings' ? 'settings' : 'use'"
   >
+    <p v-if="echoDevnet" class="banner warn" role="status">
+      Local Echo devnet (magic 42). The seeded wallet is disposable; do not use
+      it for real funds.
+    </p>
     <p v-if="update.ready" class="banner update" role="status">
       A new version is available.
       <button class="small primary" @click="update.apply()">

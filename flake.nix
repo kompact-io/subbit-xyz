@@ -47,7 +47,6 @@
         ...
       }: let
         clang-unwrapped = pkgs.llvmPackages_latest.clang-unwrapped;
-        ports = import ./nix/ports.nix;
 
         gitHash = self.shortRev or self.dirtyShortRev or "unknown";
         devShell = {
@@ -116,10 +115,11 @@
           consoleWasm = consoleWasmNix.consoleWasm;
           wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_130;
         };
-        canaryStack = import ./nix/canary-stack.nix {
+        echoStack = import ./nix/echo-stack.nix {
           inherit lib pkgs;
           packages = config.packages;
         };
+        stack = import ./nix/stack.nix {inherit lib pkgs;};
       in {
         checks = {
           aiken-lock-is-nix-compatible = aikenNix.lockIsNixCompatible;
@@ -128,6 +128,12 @@
         };
         packages.echo-www = echoWwwNix;
         packages.subbit-app = appWww;
+        # The e2e build: offers a served dev-store.json (packages/app/src/dev.js). The stack's
+        # Echo console only.
+        packages.subbit-app-dev = appWww.overrideAttrs {
+          pname = "subbit-app-dev";
+          npmBuildScript = "build:e2e";
+        };
         packages.subbit-console-wasm = consoleWasmNix.consoleWasm;
         packages.canary-stats = import ./nix/canary-stats.nix {
           inherit pkgs;
@@ -144,51 +150,51 @@
             };
           }
         ];
-        process-compose."echo-stack" = let
-          addr = port: "127.0.0.1:${toString port}";
-          run = ".echo-stack-run";
-        in {
-          # A fresh base each run, of which only the gate runs, without an index.
-          settings.processes = {
-            setup.command = ''
-              rm -rf ${run}
-              ${config.packages.subbit-gate}/bin/subbit-gate-setup setup ${run} --defaults --network preprod
-            '';
-            subbit-gate = {
-              command = "${config.packages.subbit-gate}/bin/subbit-gate --config ${run}/gate.toml serve";
-              environment = {
-                SUBBIT_GATE_LISTEN = addr ports.gate;
-                SUBBIT_GATE_DB__DB_PATH = "${run}/gate.redb";
-              };
-              depends_on.setup.condition = "process_completed_successfully";
-            };
-            echo-server = {
-              command = "${config.packages.subbit-examples-echo-server}/bin/echo-server --addr 127.0.0.1 --port ${toString ports.echo-server}";
-              depends_on.setup.condition = "process_completed_successfully";
-            };
-            echo-proxy = {
-              command = "${config.packages.subbit-examples-echo-proxy}/bin/echo-proxy --config /dev/null run";
-              environment = {
-                ECHO_PROXY_LISTEN = addr ports.echo-proxy;
-                ECHO_PROXY_UPSTREAM = addr ports.echo-server;
-                ECHO_PROXY_SUBBIT__GATE = addr ports.gate;
-              };
-              depends_on = {
-                setup.condition = "process_completed_successfully";
-                subbit-gate.condition = "process_started";
-                echo-server.condition = "process_started";
-              };
-            };
+        process-compose."echo-stack" = {
+          cli.preHook = echoStack.preHook;
+          cli.options = {
+            no-server = true;
+            ordered-shutdown = true;
           };
+          cli.environment.PC_DISABLE_DOTENV = true;
+          settings.processes = echoStack.processes false;
         };
-        # The providers, canary, and the observation around them (nix/canary-stack.nix).
-        process-compose."canary-stack" = {
-          cli.preHook = canaryStack.preHook;
-          settings.processes = canaryStack.processes false;
+        packages.echo-stack-config = echoStack.portable;
+        # The stack (docs/design/stack.md): the checkout's stack/bin/run.sh with the nix-built
+        # binaries. Its fragments are stack/compose/, kept in sync with `stack-compose` by the
+        # nix-sync hook.
+        packages.stack-compose = stack.compose;
+        packages.stack = pkgs.writeShellApplication {
+          name = "stack";
+          runtimeInputs = [
+            pkgs.git
+            pkgs.process-compose
+            pkgs.curl
+            pkgs.jq
+            pkgs.coreutils
+            pkgs.util-linux
+            pkgs.victoriametrics
+            pkgs.darkhttpd
+          ];
+          text = ''
+            export STACK_BIN=${pkgs.symlinkJoin {
+              name = "stack-bin";
+              paths = with config.packages; [
+                subbit-index
+                subbit-gate
+                subbit-claim
+                subbit-canary
+                subbit-console
+                subbit-examples-echo-server
+                subbit-examples-echo-proxy
+                subbit-examples-echo-client
+              ];
+            }}/bin
+            export STACK_CANARY_STATS=${config.packages.canary-stats}
+            export STACK_APP_DEV=${config.packages.subbit-app-dev}
+            exec "$(git rev-parse --show-toplevel)/stack/bin/run.sh" "$@"
+          '';
         };
-        # The same stack for non-nix users: written to stack/process-compose.yaml by the
-        # nix-sync hook, and run with stack/bin/run.sh.
-        packages.canary-stack-config = canaryStack.portable;
         rust-project = {
           src = lib.fileset.toSource {
             root = ./.;
@@ -225,8 +231,8 @@
           settings.excludes = [
             "treefmt.toml"
             ".pre-commit-config.yaml"
-            "stack/victoriametrics.yml"
-            "stack/process-compose.yaml"
+            "examples/echo/process-compose.yaml"
+            "stack/compose/*"
           ];
           programs = {
             prettier.enable = true;
@@ -254,7 +260,7 @@
               nix-sync = {
                 enable = true;
                 name = "nix-sync";
-                description = "Copy nix-generated configs to committed files (${precommitConfig}, ${treefmtConfig}, the canary stack's process-compose and scrape configs), without nix store paths";
+                description = "Copy nix-generated configs to committed files (${precommitConfig}, ${treefmtConfig}, the stack configs), without nix store paths";
                 entry = ''
                   sh -c '
                     if [ -f ${nixPrekConfig} ]; then
@@ -262,10 +268,15 @@
                       grep -v "^#" ${nixPrekConfig} | jq ".repos[].hooks[].entry |= gsub(\"/nix/store/[^/]+/bin/\"; \"\")" > ${precommitConfig}
                       git add ${precommitConfig}
                       git add ${treefmtConfig}
-                      # CANARY STACK, for stack/bin/run.sh (nix/canary-stack.nix)
-                      { echo "# Generated from nix/canary-stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" ${canaryStack.portable}; } > stack/process-compose.yaml
-                      { echo "# Generated from nix/canary-stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" ${canaryStack.scrapeConfig}; } > stack/victoriametrics.yml
-                      git add stack/process-compose.yaml stack/victoriametrics.yml
+                      # STACK, for stack/bin/run.sh (nix/stack.nix)
+                      rm -rf stack/compose && mkdir stack/compose
+                      for f in ${stack.compose}/*; do
+                        { echo "# Generated from nix/stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" "$f"; } > "stack/compose/$(basename "$f")"
+                      done
+                      git add -A stack/compose
+                       # ECHO STACK, for examples/echo/run.sh (nix/echo-stack.nix)
+                       { echo "# Generated from nix/echo-stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" ${echoStack.portable}; } > examples/echo/process-compose.yaml
+                       git add examples/echo/process-compose.yaml
                     fi
                   '
                 '';

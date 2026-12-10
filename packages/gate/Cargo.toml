@@ -15,7 +15,6 @@ main = [
   "dep:axum",
   "dep:clap",
   "dep:tokio",
-  "dep:anyhow",
   "dep:subbit-config",
   "subbit-l2-dto/serde",
   "subbit-telemetry/http",
@@ -25,7 +24,6 @@ main = [
 # service's own config type (docs/design/deploy.md).
 setup = [
   "dep:clap",
-  "dep:anyhow",
   "dep:toml",
   "dep:subbit-config",
   "dep:figment",
@@ -50,7 +48,6 @@ console = ["main", "dep:console-subscriber"]
 
 [dependencies]
 subbit-build-info.workspace = true
-anyhow = { workspace = true, optional = true }
 axum = { workspace = true, optional = true, features = ["macros"] }
 base64.workspace = true
 clap = { workspace = true, optional = true }

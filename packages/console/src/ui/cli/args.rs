@@ -35,10 +35,13 @@ pub(super) enum Cmd {
     #[command(subcommand)]
     Config(ConfigCmd),
     /// Fetch from Floe and show every channel with its state and available actions.
+    #[command(args_conflicts_with_subcommands = true)]
     Channels {
         /// Confirmation depth when no provider's terms say.
         #[arg(long, default_value_t = 10)]
         depth: u32,
+        #[command(subcommand)]
+        cmd: Option<ChannelsCmd>,
     },
     /// What's staged, and what to do with it.
     #[command(subcommand)]
@@ -99,6 +102,18 @@ pub(super) enum ConfigCmd {
     ProviderMode {
         mode: Toggle,
     },
+    /// A local devnet: Floe and index URLs, and the seed's `profile.json`.
+    Devnet {
+        floe: String,
+        index: String,
+        profile: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChannelsCmd {
+    /// Print the `StampSetup` line a client's stamp needs for this channel (a secret).
+    StampSetup { keytag: String },
 }
 
 #[derive(Subcommand)]

@@ -11,6 +11,10 @@ pub enum Network {
     Preprod,
     #[n(2)]
     Preview,
+    /// Local private devnet using Cardano network magic 42. Not a public network.
+    #[n(3)]
+    #[cfg_attr(feature = "serde", serde(rename = "devnet"))]
+    Devnet,
 }
 
 impl Network {
@@ -21,6 +25,7 @@ impl Network {
             Network::Mainnet => "cip34:1-764824073",
             Network::Preprod => "cip34:0-1",
             Network::Preview => "cip34:0-2",
+            Network::Devnet => "cip34:0-42",
         }
         .to_string()
     }
@@ -32,6 +37,7 @@ impl Network {
             Network::Mainnet => "cardano:mainnet",
             Network::Preprod => "cardano:preprod",
             Network::Preview => "cardano:preview",
+            Network::Devnet => "cardano:devnet-42",
         }
         .to_string()
     }
@@ -43,6 +49,7 @@ impl std::fmt::Display for Network {
             Network::Mainnet => "mainnet",
             Network::Preprod => "preprod",
             Network::Preview => "preview",
+            Network::Devnet => "devnet",
         })
     }
 }

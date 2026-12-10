@@ -7,12 +7,20 @@
 ## About
 
 Subbit.xyz provides a tiny wrapper around services to make them _trustless
-subscriptions_.
+subscriptions_. Fund a channel on Cardano, then pay with signed IOUs instead
+of a transaction per request.
 
 For more about Subbit.xyz, check out the [site](https://subbit.xyz) for an
 overview.
 
-Status: alpha, under active development.
+Status: alpha, under active development. Test funds only.
+
+## Try it
+
+Follow the [Echo setup](examples/echo/README.md) to prepare the local Amaru/Floe
+devnet, then run `nix run .#echo-stack` (or `./examples/echo/run.sh` without Nix).
+Open [localhost:6432](http://127.0.0.1:6432/) to try Echo on the private chain.
+The stack starts Index, Gate, and Claim and funds the local test wallets.
 
 ## Repo
 
@@ -53,13 +61,15 @@ $ tree -L 1
 
 ## Running `canary`
 
-`canary` runs against the provider stack `canary-stack`; see `stack/README.md`.
+`canary` runs as an app of the process-compose stack, on Cardano preprod by default.
+See the [stack guide](stack/README.md).
 
 ## Deployment
 
 `subbit-gate-setup` writes and checks a provider's configs. The flake provides NixOS
 modules for the provider and the Echo demo, and `just push/up/down` runs their units on a
 test host. See [`deploy/README.md`](deploy/README.md).
+[Production deployment](docs/design/deploy.md#production) isn't built out yet.
 
 ## Using Subbit.xyz
 
@@ -68,12 +78,12 @@ a github issue, or otherwise.
 
 While we're still cooking is a great time to share potential applications.
 
-Once we're ready, there will be docs and examples for self on-boarding.
+For opening and managing channels, see the [console guide](packages/console/README.md).
 
 ## Catalyst & partners
 
 Subbit.xyz was built with the support of a
-[Project Catalyst](https://projectcatalyst.io) F13 proposal -- now concluded.
+[Project Catalyst](https://projectcatalyst.io) F13 proposal, now concluded.
 We're very grateful for that support, and for our partners and the wider
 community who backed it along the way.
 
