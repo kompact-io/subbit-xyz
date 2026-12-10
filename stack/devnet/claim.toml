@@ -1,0 +1,11 @@
+# Written by `subbit-gate-setup setup`: a re-run keeps values, not comments. Wiring
+# (listeners, URLs, the db path) is the deployer's, as env.
+
+network = "42"
+wallet_key_file = "secrets/claim-wallet.key"
+
+[floe]
+endpoint = "http://127.0.0.1:18422"
+
+[keyring.keys]
+provider_file = "secrets/provider.key"

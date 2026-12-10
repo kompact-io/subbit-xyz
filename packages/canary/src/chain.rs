@@ -321,6 +321,7 @@ impl Chain {
             &mut self.discovery,
             &clock,
             &mut self.ctx,
+            0,
             &mut |_| {},
         )
         .await

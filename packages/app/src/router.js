@@ -2,12 +2,14 @@
 // address bar, so a refresh keeps your place, the browser Back button walks
 // back through tabs, and a place can be linked.
 //
-//   #/channels[?state=..&finality=..&mine=1&unknown=1&sort=..&rev=1&n=..]
+//   #/channels[?scope=known|all&q=..&sort=..&rev=1&done=1&n=..]
 //   #/channel/<keytag>[?id=<row id>]   one channel (id picks among channels
 //                                      sharing a keytag)
-//   #/queue   #/log   #/settings   #/settings/<section>
+//   #/tx   #/tx/<id>                   the Tx tab; one tx by id. Link to a tx with
+//                                      nav.tab = "tx"; nav.tx = <id> (null: the tab).
+//   #/log   #/settings   #/settings/<section>
 //
-// The channels list keeps its filters, order and page size in the query, so
+// The channels list keeps its scope, search, order and page size in the query, so
 // leaving it (to a channel, say) and coming back returns to the same view.
 // Every change to the list's view is a new history entry, so Back undoes it.
 //
@@ -27,7 +29,7 @@ export const SECTIONS = [
   "validators",
   "data",
 ];
-const TABS = ["channels", "channel", "queue", "log", "settings"];
+const TABS = ["channels", "channel", "tx", "log", "settings"];
 
 const active = () => !host.firstRun && !host.problem;
 
@@ -41,6 +43,7 @@ export function parse(hash) {
   if (tab === "channel")
     return rest ? { tab, channel: decodeURIComponent(rest), query } : null;
   if (tab === "channels") return { tab, query };
+  if (tab === "tx") return { tab, tx: rest ? decodeURIComponent(rest) : null };
   return { tab };
 }
 
@@ -59,6 +62,8 @@ export const format = (n) => {
       return `#/channels${qs(n.list)}`;
     case "channel":
       return `#/channel/${encodeURIComponent(n.channel ?? "")}${qs(n.pick ? { id: n.pick } : {})}`;
+    case "tx":
+      return n.tx ? `#/tx/${encodeURIComponent(n.tx)}` : "#/tx";
     default:
       return `#/${n.tab}`;
   }
@@ -70,6 +75,7 @@ function fromHash() {
   nav.tab = r.tab;
   if (r.section) nav.section = r.section;
   if (r.tab === "channels") nav.list = r.query;
+  if (r.tab === "tx") nav.tx = r.tx;
   if (r.tab === "channel") {
     nav.channel = r.channel;
     nav.pick = r.query.id ?? null;
@@ -106,11 +112,12 @@ export function startRouter() {
       nav.section,
       nav.channel,
       nav.pick,
+      nav.tx,
       JSON.stringify(nav.list),
       active(),
     ],
     (now, before) => {
-      if (!now[5]) return;
+      if (!now[6]) return;
       const next = format(nav);
       if (location.hash === next) return;
       history.pushState(null, "", next);

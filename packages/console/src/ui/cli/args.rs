@@ -40,6 +40,12 @@ pub(super) enum Cmd {
         /// Confirmation depth when no provider's terms say.
         #[arg(long, default_value_t = 10)]
         depth: u32,
+        /// mine (default), known (labelled parties too) or all on chain.
+        #[arg(long, value_enum, default_value_t = ScopeArg::Mine)]
+        scope: ScopeArg,
+        /// Tag, provider or keytag contains this (case-insensitive).
+        #[arg(long, default_value = "")]
+        search: String,
         #[command(subcommand)]
         cmd: Option<ChannelsCmd>,
     },
@@ -108,6 +114,23 @@ pub(super) enum ConfigCmd {
         index: String,
         profile: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum ScopeArg {
+    Mine,
+    Known,
+    All,
+}
+
+impl From<ScopeArg> for crate::Scope {
+    fn from(s: ScopeArg) -> Self {
+        match s {
+            ScopeArg::Mine => Self::Mine,
+            ScopeArg::Known => Self::Known,
+            ScopeArg::All => Self::All,
+        }
+    }
 }
 
 #[derive(Subcommand)]

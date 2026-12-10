@@ -198,7 +198,7 @@ impl Claimer {
                     warn!(error = %e, "sign_failed");
                 }
             },
-            |note| report_note(metrics, note),
+            |note, _| report_note(metrics, note),
         )
         .await
         {

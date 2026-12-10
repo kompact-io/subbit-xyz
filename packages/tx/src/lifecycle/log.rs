@@ -84,7 +84,7 @@ impl Event {
                 "tx_in_block"
             ),
             Event::RolledBack { id } => warn!(tx_id = %id, "tx_rolled_back"),
-            Event::Final { id } => info!(tx_id = %id, "tx_final"),
+            Event::Final { id, .. } => info!(tx_id = %id, "tx_final"),
             Event::Dead {
                 id,
                 inputs: spent,

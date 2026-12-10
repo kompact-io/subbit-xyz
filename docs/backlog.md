@@ -77,12 +77,24 @@ Blocks production.
   left at the wallet, which is `margin`; CLI `--margin` defaults to `0`. Try a default sweep.
 - **Real provider on preprod.** Open, use, top up, close, settle against a real provider, with the
   embedded wallet and then a CIP-30 extension (Eternl/Lace); then a guarded `E2E_PROVIDER` e2e.
+- **Connected wallet's channels are not "mine".** `mine` counts only keyring consumers/IOU keys
+  (`channels/brief.rs` `Known::brief`); the connected wallet only sets `can_sign`, so its
+  channels sit behind the "unknown" filter. Count the active signer's vkh as mine.
+- **Inline IOU key in New channel.** `NewChannel.vue` only selects an existing IOU key, so a
+  first channel detours through Settings → Keys; offer to create one in the dialog.
+- **Client-side channel state (Echo / stamp users).** Show committed, spent, left (`balance()`
+  plus the gate's `Spent` report) and a "running low" link to the console's top-up; on close,
+  show when funds return (Elapse) and drop the setup. Start: `examples/echo/www`.
+- **Channels by provider.** The list groups by action state only; a subscription view groups by
+  provider with what each has spent. Start: `channels/list.rs`.
+- **Provider-side visibility (optional):** IOUs taken and claims landing, with explorer links.
+- **Stamp setup in the e2e.** "Copy stamp setup" needs a final channel whose IOU key the store
+  holds; the browser e2e never presses it, and it has not been tried live.
 - **Wallet extras:** token balances, reference-script availability, a "not the consumer of this
   channel" warning.
 - **Sync:**
   - filter to our channels (client-side, or an index filter by consumer/provider keys);
   - resolve keyring channels first in Floe mode (needs keys or a predicate in the worker);
-  - auto-refresh timer message;
   - live keyring: merge new entries from a re-read store without dropping the follower;
   - cache computed rows per view version if the ~35 ms per re-read starts to show;
   - re-measure both wasm heaps (page + worker);
@@ -97,6 +109,18 @@ Blocks production.
   shims (`sleep.rs`, `time.rs`) and no host transport.
 - **Decide:** rename `actions`/`intents` to `steps` in the engine; make "Cancelled: nothing was
   sent." a silent return.
+- **Help text:** rewrite the help messages and prose in `packages/app/src/text/en.js` (the user
+  edits the words; `console.md` § Text).
+- **Provider-mode needs action, live:** "settle before <time>" on a provider-mine Closed channel
+  is unit-tested (`channels/list.rs`) but not yet seen in a browser on devnet.
+- **Echo browser nits (2026-12-10, recheck):** a binary tag renders as garbled text on the
+  channel page; a loaded test store's embedded wallet isn't connected; FUNDS lacks ₳.
+- **Leftovers from the 2026-12-10 app iteration:**
+  - `submit` builds a `TxView` on every note even when nobody watches (canary pays for it);
+  - `queueForgetInFlight` is no longer used by the app: delete or give it a place in the Tx tab;
+  - a history entry's time is when the console saw it final, not the block time;
+  - the index health probe GETs `/query/search-channels` (POST only), so browsers log a 405;
+  - "Opened" renders in the warn colour while final: check the state tone.
 
 ## Canary
 
@@ -107,9 +131,8 @@ Blocks production.
 - `max_rounds` caps spawns at about `r × max_rounds`, so a larger `total` is never reached.
 - Delete leftovers: the per-consumer terms re-fetch in `any_stamp`, `drain_landed`/`take_landed`,
   `require_claim_win`, possibly `StoreMirror`.
-- **Full rerun on the persona API.** Smoke passed on preprod and devnet (2026-12-09); the
-  firehose 1-1 and 8-8 scenarios (threshold `Add`s, budget 40 ADA) have never run, and
-  `results.md`'s canary numbers predate the rewrite.
+- **Endurance on the persona API.** `results.md`'s pilots and 8 h/24 h runs predate the
+  rewrite; the 2026-12-10 campaign covered smoke, firehose and saturation only.
 - **A backing from an earlier run?** Preprod smokes reuse keytags (same seed), and one
   consumer showed `backing: Some` and an IOU off the 2,500 grid, while its siblings had
   none. An old channel still on chain may back it, which could also mislead Gate's
@@ -129,6 +152,25 @@ Blocks production.
   (2020-07-28); it should be `1_655_769_600_000` (2022-06-21, slot 86400). Every preprod slot
   came out ~59.8M too high. `NetworkParameters::for_public` re-anchors it (FIXME); not reported
   upstream yet.
+
+## Documentation
+
+For newcomers, without claiming production readiness (alpha; `deploy.md` has the status).
+
+- **README as a landing page:** who it's for, the channel flow in brief, alpha status, links
+  (demo, console, provider, stack, contributing), a current repo map.
+- **"Try Subbit" quickstart:** the Echo demo on devnet from a fresh checkout. Write it only
+  once each step has been tried.
+- **Provider integration path:** in-app (`gate-client`) vs proxy (Echo); gate, index and claim
+  roles; terms and cost model (`gate.md`); what to configure. No deploy recipe.
+- **Status and safety note:** funds lock on chain; providers must settle within the close
+  period; a provider can claim a valid IOU for service it didn't give, so keep increments
+  small. Explain "trustless" or drop it.
+- **Glossary audit:** fix wording, check terms against code, point to the overview.
+- **L1 spec currentness:** label its status, check it against `aiken/lib/subbit/` and
+  `docs/adrs/`, fix FIXMEs and broken examples.
+- **Links and entry points:** no dead links (`deploy/README.md` vs `docs/design/deploy.md`); a
+  small index by audience.
 
 ## Repo hygiene
 

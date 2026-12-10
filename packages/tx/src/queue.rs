@@ -942,8 +942,9 @@ impl Queue {
         self.in_flight.keys().copied()
     }
 
-    pub fn finalize(&mut self, id: Hash<32>) -> bool {
-        self.in_flight.remove(&id).is_some()
+    /// Done: its work leaves the queue and is handed back to report.
+    pub fn finalize(&mut self, id: Hash<32>) -> Option<Batch> {
+        self.in_flight.remove(&id)
     }
 
     /// Back to staged. Anything staged since for the same `Ref` or keytag is newer and wins.
@@ -1452,7 +1453,7 @@ mod tests {
         let built = queue
             .pick_and_build(Bounds::default(), &fuel())
             .expect("a single Open should build");
-        assert!(queue.finalize(built.id()));
+        assert!(queue.finalize(built.id()).is_some());
         assert!(queue.pending_keytags().is_empty());
     }
 

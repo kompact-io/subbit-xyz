@@ -334,7 +334,7 @@ pub(crate) mod tests {
             ctx.queue_wills().len() < 2,
             "wills() can't resolve the Close"
         );
-        let actions = ctx.queue_view().actions;
+        let actions = ctx.tx_view(0).queue.actions;
         assert_eq!(actions.len(), 2);
         let close = actions.iter().find(|a| a.action == "Close").unwrap();
         assert_eq!(
@@ -360,7 +360,7 @@ pub(crate) mod tests {
             ctx.queue_want(&keytag(1), Want::Close).unwrap(),
             Some("Add")
         );
-        let actions = ctx.queue_view().actions;
+        let actions = ctx.tx_view(0).queue.actions;
         assert_eq!((actions.len(), actions[0].action), (1, "Close"));
     }
 
@@ -372,7 +372,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(ctx.queue_drop_action(&keytag(1)), 1);
         assert_eq!(ctx.queue_drop_action(&keytag(1)), 0);
-        let left = ctx.queue_view().actions;
+        let left = ctx.tx_view(0).queue.actions;
         assert_eq!((left.len(), left[0].action), (1, "Add"));
     }
 

@@ -35,9 +35,12 @@ pub use settings::{
 };
 
 mod channels;
+pub use channels::list::{
+    Column, Group, GroupKind, Hidden, InFlight, ListCtx, ListRow, Need, Scope,
+};
 pub use channels::{
-    Brief, ChannelDetail, ChannelRow, ConstantsLines, Divergence, LineRow, LineView, LineageView,
-    Match, ProviderMatch, RowSort, RowsPage, RowsQuery, Status, Step, StepView, Timeline,
+    Brief, ChannelDetail, ChannelList, ChannelQuery, ChannelRow, ConstantsLines, Divergence,
+    LineRow, LineView, LineageView, Match, ProviderMatch, Status, Step, StepView, Timeline,
     TimelineEntry, is_final,
     meta::{ChannelMeta, Extras},
     reconcile, statuses,
@@ -61,10 +64,12 @@ mod time;
 
 mod ctx;
 mod refresh;
-pub use ctx::{
-    ActionRow, Ctx, Landing, LineageSource, OpenRequest, OpenRow, ProviderRow, QueueView,
-};
+pub use ctx::{ActionRow, Ctx, Landing, LineageSource, OpenRequest, OpenRow, ProviderRow};
 pub use refresh::{BATCH_CHANNELS, Batch, Progress, RefreshJob, SyncConfig, Syncer};
+pub use tx::{
+    ChannelTxs, HISTORY_CAP, Outcome, QueueSection, SubmitProgress, TxRecord, TxRow, TxStep,
+    TxStepRow, TxView,
+};
 
 mod admin;
 

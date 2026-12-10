@@ -1,0 +1,7 @@
+# Written by `subbit-gate-setup setup`: a re-run keeps values, not comments. Wiring
+# (listeners, URLs, the db path) is the deployer's, as env.
+
+[cardano]
+endpoint = "http://127.0.0.1:18422"
+min_ada_buffer = 2000000
+validator_hash = "6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae1159094"

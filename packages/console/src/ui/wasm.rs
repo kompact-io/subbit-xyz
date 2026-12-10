@@ -34,13 +34,6 @@ fn js_err<E: std::fmt::Display>(e: E) -> JsError {
 
 const STORAGE_KEY: &str = "subbit-console.store";
 
-fn storage_key(scope: Option<String>) -> String {
-    match scope {
-        Some(scope) => format!("{STORAGE_KEY}.{scope}"),
-        None => STORAGE_KEY.to_owned(),
-    }
-}
-
 fn local_storage() -> Result<web_sys::Storage, JsError> {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
@@ -151,6 +144,11 @@ pub fn fmt_short(s: &str) -> String {
 #[wasm_bindgen(js_name = fmtDuration)]
 pub fn fmt_duration(ms: u64) -> String {
     crate::fmt_duration(ms)
+}
+
+#[wasm_bindgen(js_name = fmtDatetime)]
+pub fn fmt_datetime(ms: f64, tz_offset_min: i32) -> String {
+    crate::fmt::datetime(ms as u64, tz_offset_min)
 }
 
 fn js_bytes(batches: Vec<crate::Batch>) -> js_sys::Array {
@@ -275,10 +273,10 @@ impl JsConsole {
 
     /// Routine startup from `localStorage`; a missing key is a fresh default.
     #[wasm_bindgen(js_name = load)]
-    pub fn load(scope: Option<String>) -> Result<JsConsole, JsError> {
+    pub fn load() -> Result<JsConsole, JsError> {
         let storage = local_storage()?;
         let ctx = match storage
-            .get_item(&storage_key(scope))
+            .get_item(STORAGE_KEY)
             .map_err(|_| js_err("localStorage.getItem failed"))?
         {
             Some(text) => serde_json::from_str(&text).map_err(js_err)?,
@@ -293,37 +291,37 @@ impl JsConsole {
 
     /// Tells a first run from a returning user. Creates nothing.
     #[wasm_bindgen(js_name = exists)]
-    pub fn exists(scope: Option<String>) -> bool {
+    pub fn exists() -> bool {
         local_storage()
             .ok()
-            .and_then(|s| s.get_item(&storage_key(scope)).ok().flatten())
+            .and_then(|s| s.get_item(STORAGE_KEY).ok().flatten())
             .is_some()
     }
 
     /// Exactly as stored, for when `load` can't parse it: offered as a download.
     #[wasm_bindgen(js_name = rawStored)]
-    pub fn raw_stored(scope: Option<String>) -> Option<String> {
+    pub fn raw_stored() -> Option<String> {
         local_storage()
             .ok()
-            .and_then(|s| s.get_item(&storage_key(scope)).ok().flatten())
+            .and_then(|s| s.get_item(STORAGE_KEY).ok().flatten())
     }
 
     /// Afterwards `exists` is false. The in-memory console is untouched; the
     /// host must not `save` it back until setup is done.
     #[wasm_bindgen(js_name = erase)]
-    pub fn erase(scope: Option<String>) -> Result<(), JsError> {
+    pub fn erase() -> Result<(), JsError> {
         local_storage()?
-            .remove_item(&storage_key(scope))
+            .remove_item(STORAGE_KEY)
             .map_err(|_| js_err("localStorage.removeItem failed"))
     }
 
     /// Call after every mutation.
     #[wasm_bindgen(js_name = save)]
-    pub fn save(&self, scope: Option<String>) -> Result<(), JsError> {
+    pub fn save(&self) -> Result<(), JsError> {
         let storage = local_storage()?;
         let text = serde_json::to_string(&self.ctx).map_err(js_err)?;
         storage
-            .set_item(&storage_key(scope), &text)
+            .set_item(STORAGE_KEY, &text)
             .map_err(|_| js_err("localStorage.setItem failed"))
     }
 
@@ -743,28 +741,25 @@ impl JsConsole {
         self.ctx.sync_has_view()
     }
 
-    /// `query_json` is a `RowsQuery`.
-    #[wasm_bindgen(js_name = channelRowsPageJson)]
-    pub fn channel_rows_page_json(
+    /// `query_json` is a `ChannelQuery`; `tz_offset_min` as `fmtDatetime`.
+    #[wasm_bindgen(js_name = channelListJson)]
+    pub fn channel_list_json(
         &self,
         default_confirmation_depth: u32,
         query_json: &str,
+        tz_offset_min: i32,
     ) -> Result<String, JsError> {
-        let query: crate::RowsQuery = serde_json::from_str(query_json).map_err(js_err)?;
-        let view = self
+        let query: crate::ChannelQuery = serde_json::from_str(query_json).map_err(js_err)?;
+        let list = self
             .ctx
-            .lineage(default_confirmation_depth, self.active_signer_vkh())
+            .channel_list(
+                &query,
+                default_confirmation_depth,
+                self.active_signer_vkh(),
+                tz_offset_min,
+            )
             .map_err(js_err)?;
-        serde_json::to_string(&view.page(&query)).map_err(js_err)
-    }
-
-    #[wasm_bindgen(js_name = channelRowsJson)]
-    pub fn channel_rows_json(&self, default_confirmation_depth: u32) -> Result<String, JsError> {
-        let view = self
-            .ctx
-            .lineage(default_confirmation_depth, self.active_signer_vkh())
-            .map_err(js_err)?;
-        serde_json::to_string(&view.rows()).map_err(js_err)
+        serde_json::to_string(&list).map_err(js_err)
     }
 
     /// `id` is a row's `id`.
@@ -978,10 +973,36 @@ impl JsConsole {
         self.ctx.channel_set_tag_unicode(keytag, on);
     }
 
-    #[wasm_bindgen(js_name = queueJson)]
-    pub fn queue_json(&self) -> String {
-        serde_json::to_string(&self.ctx.queue_view())
-            .expect("QueueView serialization is infallible")
+    /// Queue, in flight, history. `tz_offset_min`: minutes east of UTC.
+    #[wasm_bindgen(js_name = txViewJson)]
+    pub fn tx_view_json(&self, tz_offset_min: i32) -> String {
+        serde_json::to_string(&self.ctx.tx_view(tz_offset_min))
+            .expect("TxView serialization is infallible")
+    }
+
+    /// A tx in flight or in history; throws for an unknown id.
+    #[wasm_bindgen(js_name = txDetailJson)]
+    pub fn tx_detail_json(&self, id: &str, tz_offset_min: i32) -> Result<String, JsError> {
+        let row = self.ctx.tx_detail(id, tz_offset_min).map_err(js_err)?;
+        Ok(serde_json::to_string(&row).expect("TxRow serialization is infallible"))
+    }
+
+    /// `ChannelTxs`.
+    #[wasm_bindgen(js_name = channelTxsJson)]
+    pub fn channel_txs_json(&self, keytag: &str, tz_offset_min: i32) -> String {
+        serde_json::to_string(&self.ctx.channel_txs(keytag, tz_offset_min))
+            .expect("ChannelTxs serialization is infallible")
+    }
+
+    #[wasm_bindgen(js_name = txCount)]
+    pub fn tx_count(&self) -> u32 {
+        self.ctx.tx_count() as u32
+    }
+
+    /// The poll intervals (seconds, 0 is off) a view offers for `Display.poll_secs`.
+    #[wasm_bindgen(js_name = pollChoices)]
+    pub fn poll_choices(&self) -> Vec<u32> {
+        crate::Display::POLL_CHOICES.to_vec()
     }
 
     // --- Provider mode (Settings toggle) -----------------------------------------------
@@ -1247,16 +1268,21 @@ impl JsWallet {
     }
 
     /// Refresh, reference script, build, sign, submit, wait for landing, on the
-    /// job's copy. Never throws: `JsConsole.submitFinish` reports. `on_progress`
-    /// gets a line per step (`progress_line`).
+    /// job's copy. Never throws: `JsConsole.submitFinish` reports. `on_progress(line, txViewJson)`
+    /// on every step: `line` (`progress_line`) is undefined for what only a trace wants; the
+    /// view is `txViewJson(tz)` as the job has it.
     pub async fn submit(
         &mut self,
         mut job: JsSubmit,
+        tz_offset_min: i32,
         on_progress: Option<js_sys::Function>,
     ) -> JsSubmit {
-        let mut progress = |line: String| {
+        let mut progress = |p: crate::SubmitProgress| {
             if let Some(f) = &on_progress {
-                let _ = f.call1(&JsValue::NULL, &JsValue::from_str(&line));
+                let line = p.line.map_or(JsValue::UNDEFINED, |l| JsValue::from_str(&l));
+                let txs =
+                    serde_json::to_string(&p.txs).expect("TxView serialization is infallible");
+                let _ = f.call2(&JsValue::NULL, &line, &JsValue::from_str(&txs));
             }
         };
         let result =
@@ -1268,6 +1294,7 @@ impl JsWallet {
                         &mut client,
                         &clock,
                         &mut job.work,
+                        tz_offset_min,
                         &mut progress,
                     )
                     .await

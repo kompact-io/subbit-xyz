@@ -44,6 +44,59 @@ impl Render {
         Ok(())
     }
 
+    /// Rows by group, then what hides channels when there are none. JSON is
+    /// the whole `ChannelList`.
+    pub fn channel_list(&self, list: &crate::ChannelList) -> Result<(), Error> {
+        if self.json {
+            return self.document(list);
+        }
+        let mut out = String::new();
+        for g in list.groups.iter().filter(|g| g.count > 0) {
+            let name = format!("{} ({})", g.kind.label(), g.count);
+            out.push_str(&self.paint("1", &name));
+            out.push('\n');
+            let rows: Vec<Value> = g
+                .rows
+                .iter()
+                .map(|r| {
+                    let note = match (&r.need, &r.in_flight, &r.elapse_from) {
+                        (Some(n), _, _) => match &n.by {
+                            Some(by) => format!("{} before {by}", n.action),
+                            None => n.action.to_string(),
+                        },
+                        (_, Some(f), _) => match &f.tx {
+                            Some(tx) => format!("tx {tx}"),
+                            None => "queued".to_string(),
+                        },
+                        (_, _, Some(at)) => format!("elapse {at}"),
+                        _ => String::new(),
+                    };
+                    serde_json::json!({
+                        "consumer": r.row.consumer, "provider": r.row.provider,
+                        "tag": r.row.tag_text, "state": r.row.state,
+                        "finality": r.row.finality, "note": note,
+                    })
+                })
+                .collect();
+            out.push_str(&self.text(&Value::Array(rows)));
+        }
+        if out.is_empty() {
+            out.push_str(&self.none());
+            let h = &list.hidden;
+            for (n, what) in [
+                (h.by_search, "excluded by the search"),
+                (h.in_known, "more with --scope known"),
+                (h.in_all, "more with --scope all"),
+            ] {
+                if n > 0 {
+                    out.push_str(&format!("{n} {what}\n"));
+                }
+            }
+        }
+        print!("{out}");
+        Ok(())
+    }
+
     /// Always JSON: for commands whose output is a document (`export`).
     pub fn document(&self, value: &impl Serialize) -> Result<(), Error> {
         println!("{}", serde_json::to_string_pretty(value)?);

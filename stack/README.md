@@ -2,12 +2,14 @@
 
 ## About
 
-A process-compose stack for running tests: a **base** (the network), the providers, and
-a set of **apps** on top (only `canary` so far). It is comprised of:
+A process-compose stack for running tests and demos: a **base** (the network: `preprod`, or a
+private `devnet`), the providers, and a set of **apps** on top (`canary`, `echo`). It is
+comprised of:
 
-- `chain-ready` (the base's: on preprod, a probe of Floe);
+- `chain-ready` (the base's: on preprod, a probe of Floe; on devnet, see [Devnet](#devnet));
 - provider services: `subbit-index`, `subbit-gate`, `subbit-claim`;
 - the consumer load generator: `canary`;
+- the Echo demo: `echo-server`, `echo-proxy`, `console`, `smoke` (see [Echo](#echo));
 - auxiliary: `config-check` (`subbit-gate-setup check`, before the providers start),
   `canary-init` (fuels claim), `canary-tidy` (on demand), VictoriaMetrics, `canary-stats`,
   `vm-snapshot`.
@@ -189,14 +191,21 @@ itself.
 
 Everything listens on `127.0.0.1`:
 
-| Process           | Service | Health / metrics                  |
-| ----------------- | ------- | --------------------------------- |
-| `subbit-index`    | 7823    | 9823                              |
-| `subbit-gate`     | 7822    | 9822 (`/metrics`; health on 7822) |
-| `subbit-claim`    | none    | 9824                              |
-| `canary`          | none    | 9825 (`/metrics` only)            |
-| `victoriametrics` | 8428    | 8428 (`/health`)                  |
-| `canary-stats`    | 7826    | none                              |
+| Process           | Service                      | Health / metrics                  |
+| ----------------- | ---------------------------- | --------------------------------- |
+| `subbit-index`    | 7823                         | 9823                              |
+| `subbit-gate`     | 7822                         | 9822 (`/metrics`; health on 7822) |
+| `subbit-claim`    | none                         | 9824                              |
+| `canary`          | none                         | 9825 (`/metrics` only)            |
+| `victoriametrics` | 8428                         | 8428 (`/health`)                  |
+| `canary-stats`    | 7826                         | none                              |
+| `echo-proxy`      | 6432                         | none                              |
+| `echo-server`     | 3246                         | none                              |
+| `console`         | 6433                         | none                              |
+| `amaru` (devnet)  | 18420 (peer), 18421 (submit) | none                              |
+| `floe` (devnet)   | 18422 (gRPC), 18423 (HTTP)   | 18424 (`/health`)                 |
+
+Ports are defined once, in `nix/ports.nix`.
 
 The gate's db is per run (`<run>/gate.redb`): canary derives its keytags from its seed, so
 a db kept across runs would count an old channel's spent against a new one with the same
@@ -229,6 +238,33 @@ at the version and hash nix pins.
 
 `stack/compose/` is generated from `nix/stack.nix`: don't edit it. The `nix-sync` pre-commit hook rewrites them on
 every commit, so a change to the stack's definition reaches both ways of running it.
+
+## Devnet
+
+`STACK_NETWORK=devnet`: a private Amaru + Floe chain (magic 42, ~2 s blocks), funded at
+genesis, so no faucet.
+
+- Each launch seeds a fresh chain and wallets into `<run>/devnet/` (`devnet.sh seed`) and
+  writes the [run layer](#configuration). Provider keys in `stack/devnet/secrets/` persist.
+- `amaru` → `floe` → `devnet-ref` (publishes the reference script) → `chain-ready`.
+- `amaru`, `floe` and `subbit-devnet-seed` come from `PATH` or `stack/.state/bin`. Until
+  they are pinned, `bash stack/devnet/prepare.sh` builds amaru and the seed into `tmp/bin/`;
+  `floe` is the `kompact-io/floe` `v0.1.2` release.
+
+## Echo
+
+```sh
+STACK_NETWORK=devnet STACK_APPS=echo stack/bin/run.sh
+```
+
+The [Echo demo](../examples/echo/README.md) behind the gate, plus subbit-app at
+`http://127.0.0.1:6433/`. It needs an e2e build (`cd packages/app && npm run wasm && npm run
+build:e2e`, or `STACK_APP_DEV`).
+
+- **Browser:** Settings → Data → **Load test store**, open a channel to `echo`, **Copy stamp
+  setup**, paste it into the Echo page (`http://127.0.0.1:6432/`).
+- **`smoke`** (`F7`): one paid request from the CLI, then waits for claim's `Sub`. It shares
+  the browser's wallet: don't run both at once.
 
 ## Canary
 

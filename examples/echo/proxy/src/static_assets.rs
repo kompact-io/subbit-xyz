@@ -11,6 +11,8 @@ fn content_type(path: &str) -> &'static str {
         "text/html"
     } else if path.ends_with(".js") {
         "application/javascript"
+    } else if path.ends_with(".png") {
+        "image/png"
     } else if path.ends_with(".wasm") {
         "application/wasm"
     } else {
@@ -23,6 +25,9 @@ fn content_type(path: &str) -> &'static str {
 pub async fn serve(session: &mut Session, path: &str) -> Option<Result<bool>> {
     let lookup = if path == "/" {
         "index.html"
+    } else if path == "/favicon.ico" {
+        // Browsers probe this unprompted; same icon as the png.
+        "favicon.png"
     } else {
         path.trim_start_matches('/')
     };

@@ -115,10 +115,6 @@
           consoleWasm = consoleWasmNix.consoleWasm;
           wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_130;
         };
-        echoStack = import ./nix/echo-stack.nix {
-          inherit lib pkgs;
-          packages = config.packages;
-        };
         stack = import ./nix/stack.nix {inherit lib pkgs;};
       in {
         checks = {
@@ -150,16 +146,6 @@
             };
           }
         ];
-        process-compose."echo-stack" = {
-          cli.preHook = echoStack.preHook;
-          cli.options = {
-            no-server = true;
-            ordered-shutdown = true;
-          };
-          cli.environment.PC_DISABLE_DOTENV = true;
-          settings.processes = echoStack.processes false;
-        };
-        packages.echo-stack-config = echoStack.portable;
         # The stack (docs/design/stack.md): the checkout's stack/bin/run.sh with the nix-built
         # binaries. Its fragments are stack/compose/, kept in sync with `stack-compose` by the
         # nix-sync hook.
@@ -231,7 +217,6 @@
           settings.excludes = [
             "treefmt.toml"
             ".pre-commit-config.yaml"
-            "examples/echo/process-compose.yaml"
             "stack/compose/*"
           ];
           programs = {
@@ -274,9 +259,6 @@
                         { echo "# Generated from nix/stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" "$f"; } > "stack/compose/$(basename "$f")"
                       done
                       git add -A stack/compose
-                       # ECHO STACK, for examples/echo/run.sh (nix/echo-stack.nix)
-                       { echo "# Generated from nix/echo-stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" ${echoStack.portable}; } > examples/echo/process-compose.yaml
-                       git add examples/echo/process-compose.yaml
                     fi
                   '
                 '';

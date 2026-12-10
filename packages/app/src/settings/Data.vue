@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import Help from "../components/Help.vue";
 import { computed, ref } from "vue";
 import {
@@ -13,9 +14,9 @@ import {
   fetchProvider,
   J,
   requestPersistence,
+  loadDevStore,
 } from "../engine.js";
 import Wizard from "../components/Wizard.vue";
-import { devStore } from "../dev.js";
 
 const editing = ref(null); // null | "import" | "dev" | "wipe"
 const file = ref(null);
@@ -37,14 +38,7 @@ const finish = async () => {
       if (!p.has_terms && p.base_url)
         run(() => fetchProvider(p.label, p.base_url));
   } else if (editing.value === "dev") {
-    if (devStore) {
-      replaceStore(
-        new JsConsole(
-          await (await fetch("./dev-store.json", { cache: "no-store" })).text(),
-        ),
-      );
-      note("loaded dev-store.json");
-    }
+    await loadDevStore();
   } else {
     startOver(); // no store at all: the setup wizard runs again
   }
@@ -80,7 +74,7 @@ import Info from "../components/Info.vue";
   >
     <template #file>
       <Help>
-        A file made by Export, or by <code>subbit-console export</code>.
+        {{ t("data.fileLead") }} <code>subbit-console export</code>.
       </Help>
       <input
         type="file"
@@ -88,32 +82,27 @@ import Info from "../components/Info.vue";
         @change="file = $event.target.files[0]"
       />
       <p class="err">
-        This replaces everything here, including keys. Export first if you need
-        the current data.
+        {{ t("data.replace") }}
       </p>
     </template>
     <template #confirm>
       <template v-if="editing === 'wipe'">
         <p class="err">
-          This deletes everything in this browser, including keys. It cannot be
-          undone.
+          {{ t("data.wipe") }}
         </p>
         <label
           >Type "delete" to confirm <input v-model="typed" placeholder="delete"
         /></label>
       </template>
       <p v-else>
-        This replaces everything here, including keys. Export first if you need
-        the current data.
+        {{ t("data.replace") }}
       </p>
     </template>
   </Wizard>
   <section v-else>
     <h2>
       Data
-      <Info
-        text="Settings and keys are stored in this browser only. Export to back them up; the file contains your keys. Export essentials keeps only what nothing else can restore (keys, address book, provider URLs, settings): channels come back from the chain and terms from the providers."
-      />
+      <Info :text="t('data.help')" />
     </h2>
     <dl class="kv">
       <dt>Storage</dt>

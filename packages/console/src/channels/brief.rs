@@ -21,6 +21,9 @@ pub struct Brief {
     /// it. This, not `mine`, gates consumer actions: `mine` also counts a vkh
     /// that is only labelled.
     pub can_sign: bool,
+    /// The provider is the vkh of a keyring entry flagged `is_provider`: we
+    /// hold a key to act as it (`Keyring::signing_key_for_provider`).
+    pub provider_mine: bool,
     /// Many-match, as `Providers::by_provider`.
     pub provider_matches: Vec<ProviderMatch>,
 }
@@ -62,6 +65,7 @@ pub(crate) struct Known {
     consumer_labels: BTreeMap<Hash28, String>,
     iou_labels: BTreeMap<VerifyingKey, String>,
     signers: BTreeSet<Hash28>,
+    provider_signers: BTreeSet<Hash28>,
 }
 
 impl Known {
@@ -78,6 +82,7 @@ impl Known {
             consumer_labels,
             iou_labels,
             signers: keyring.consumer_signers().collect(),
+            provider_signers: keyring.provider_signers().collect(),
         }
     }
 
@@ -107,6 +112,7 @@ impl Known {
             iou_key_label,
             mine,
             can_sign,
+            provider_mine: self.provider_signers.contains(constants.provider()),
             provider_matches,
         }
     }

@@ -2,8 +2,16 @@
 //! is everything that is not a channel step (ref-script upload/teardown,
 //! payment, sweep). Observing the chain is `channels`.
 
+mod history;
+pub(crate) use history::steps_of;
+pub use history::{HISTORY_CAP, Outcome, TxRecord, TxStep};
+
 mod submit;
-pub use submit::{submit, sync_and_submit};
+pub use submit::{SubmitProgress, submit, sync_and_submit};
+
+mod view;
+pub(crate) use view::Rows;
+pub use view::{ChannelTxs, QueueSection, TxRow, TxStepRow, TxView};
 
 pub(crate) mod plain;
 pub use plain::{

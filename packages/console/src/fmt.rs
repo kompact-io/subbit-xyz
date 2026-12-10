@@ -299,7 +299,7 @@ pub fn when(then_ms: u64, now_ms: u64, style: TimeStyle, tz_offset_min: i32) -> 
     }
 }
 
-/// `2026-11-25 21:03` at `tz_offset_min` minutes east of UTC.
+/// `2026-11-25 21:03:07` (24 h, seconds) at `tz_offset_min` minutes east of UTC.
 pub fn datetime(ms: u64, tz_offset_min: i32) -> String {
     let secs = ms as i64 / 1000 + tz_offset_min as i64 * 60;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -314,9 +314,10 @@ pub fn datetime(ms: u64, tz_offset_min: i32) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
         rem / 3600,
-        rem % 3600 / 60
+        rem % 3600 / 60,
+        rem % 60
     )
 }
 
@@ -391,17 +392,17 @@ mod tests {
         assert_eq!(when(now + 240_000, now, TimeStyle::Auto, 0), "in 4m");
         assert_eq!(
             when(now - 3 * 86_400_000, now, TimeStyle::Auto, 0),
-            "2025-11-22 19:46"
+            "2025-11-22 19:46:40"
         );
         assert_eq!(
             when(now - 180_000, now, TimeStyle::Absolute, 60),
-            "2025-11-25 20:43"
+            "2025-11-25 20:43:40"
         );
         assert_eq!(
             when(now - 3 * 86_400_000, now, TimeStyle::Relative, 0),
             "3d ago"
         );
-        assert_eq!(datetime(0, 0), "1970-01-01 00:00");
+        assert_eq!(datetime(0, 0), "1970-01-01 00:00:00");
     }
 
     #[test]

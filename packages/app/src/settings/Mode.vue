@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import { computed, ref } from "vue";
 import { store, view, J } from "../engine.js";
 import Icon from "../components/Icon.vue";
@@ -22,13 +23,12 @@ const options = [
   {
     value: "consumer",
     title: "Consumer",
-    blurb: "Open, top up and close channels with providers.",
+    blurb: t("mode.consumer"),
   },
   {
     value: "provider",
     title: "Provider",
-    blurb:
-      "Also adds a claim form to the Queue tab, to claim what consumers owe you.",
+    blurb: t("mode.provider"),
   },
 ];
 const finish = () => {
@@ -53,9 +53,7 @@ const finish = () => {
   <section v-else>
     <h2>
       Mode
-      <Info
-        text="Your role: consumer, or also provider. How things are shown is under Display."
-      />
+      <Info :text="t('mode.help')" />
     </h2>
     <dl class="kv">
       <dt>Role</dt>

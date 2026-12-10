@@ -34,7 +34,6 @@ packages/app/node_modules/
 canary-*.toml
 canary-*-metrics.jsonl
 echo-proxy-config.toml
-.echo-stack-run/
 .canary-stack/
 subbit-console.json
 
@@ -49,3 +48,6 @@ _runs/
 # Downloaded third-party assets (uPlot for canary's dashboard)
 .cache/
 stack/canary-stats/vendor/
+
+# Internal working notes (docs/ holds what lasts)
+notes/

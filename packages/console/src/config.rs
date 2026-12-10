@@ -78,6 +78,14 @@ pub struct Display {
     /// Fallback when the provider's terms don't say.
     pub confirmation_depth: u32,
     pub explorer: Explorer,
+    /// Seconds between polls (a Refresh plus the wallet funds); 0 is off. One of
+    /// [`Display::POLL_CHOICES`] from the view, any value loads.
+    pub poll_secs: u32,
+}
+
+impl Display {
+    /// What the view offers for `poll_secs`.
+    pub const POLL_CHOICES: [u32; 5] = [0, 15, 30, 60, 300];
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -171,6 +179,7 @@ impl Default for Display {
             page_size: 50,
             confirmation_depth: 10,
             explorer: Explorer::default(),
+            poll_secs: 30,
         }
     }
 }

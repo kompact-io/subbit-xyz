@@ -1,12 +1,14 @@
 <script setup>
+import { t } from "../text.js";
 // How things are shown. Every choice applies at once (nothing here can break
 // anything), and the engine does the rendering: these only pick its settings
 // (`config::Display`), plus the app's own two (logs tab, icons only).
 import Help from "../components/Help.vue";
-import { store, view, prefs, run, J } from "../engine.js";
+import { store, view, prefs, run, J, duration } from "../engine.js";
 import Info from "../components/Info.vue";
 
 const cfg = view((s) => J(s.configJson()));
+const choices = view((s) => s.pollChoices());
 const set = (patch) =>
   run(() =>
     store.value.configSetDisplayJson(
@@ -23,9 +25,7 @@ const num = (e, lo, hi) =>
   <section>
     <h2>
       Display
-      <Info
-        text="How numbers, times, tags and histories are shown, everywhere in the app."
-      />
+      <Info :text="t('display.help')" />
     </h2>
 
     <h3>Numbers</h3>
@@ -41,8 +41,7 @@ const num = (e, lo, hi) =>
             @change="set({ precision: num($event, 0, 18) })" /></label
       ></template>
 
-      At most this many decimals for any amount, in any asset (rounded, trailing
-      zeros dropped). An amount too small to show is written as &lt;0.001.
+      {{ t("display.precision") }}
     </Help>
     <label
       >Notation
@@ -72,9 +71,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      A step's details link its transaction there, on this network ({{
-        cfg.network
-      }}).
+      {{ t("display.explorer", { network: cfg.network }) }}
     </Help>
 
     <h3>Times</h3>
@@ -90,9 +87,28 @@ const num = (e, lo, hi) =>
       </select></label
     >
 
+    <h3>Polling</h3>
+    <Help>
+      <template #title
+        ><label
+          >Poll channels every
+          <select
+            :value="cfg.display.poll_secs"
+            @change="set({ poll_secs: Number($event.target.value) })"
+          >
+            <option v-for="s in choices" :key="s" :value="s">
+              {{ s ? duration(s * 1000) : "off" }}
+            </option>
+          </select></label
+        ></template
+      >
+
+      {{ t("display.poll") }}
+    </Help>
+
     <Help>
       <template #title><h3>Channels</h3></template>
-      What a channel's state says in the table; a * marks one not yet final.
+      {{ t("display.channels") }}
     </Help>
     <label class="check"
       ><input
@@ -145,7 +161,7 @@ const num = (e, lo, hi) =>
             :value="cfg.display.page_size"
             @change="set({ page_size: num($event, 0, 10000) })" /></label
       ></template>
-      Channels listed at a time (0 for all).</Help
+      {{ t("display.pageSize") }}</Help
     >
     <Help>
       <template #title
@@ -161,8 +177,7 @@ const num = (e, lo, hi) =>
             " /></label
       ></template>
 
-      Confirmations before a step counts as final, for channels whose provider's
-      terms don't say.
+      {{ t("display.depth") }}
     </Help>
 
     <h3>Tags</h3>
@@ -178,9 +193,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      Shows channel tags as text rather than hex. Best effort: bytes that are
-      not UTF-8 show as �, and control characters are escaped. Hex is exact.
-      Each channel can still be switched on its own, in its Tag cell.
+      {{ t("display.tags") }}
     </Help>
 
     <h3>Histories</h3>
@@ -196,8 +209,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      In a channel's details, a run of the same step (many subs in a row) is one
-      row you can expand. Each details view can also switch this for itself.
+      {{ t("display.groupRepeats") }}
     </Help>
 
     <h3>App</h3>
@@ -209,8 +221,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      Shows these explanations under every (?). Turn it off once you know your
-      way around; each (?) still opens its own.
+      {{ t("display.expandHelp") }}
     </Help>
     <Help>
       <template #title
@@ -219,8 +230,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      Adds a Log tab with a record of recent events. Messages still appear
-      briefly as notifications.
+      {{ t("display.showLogs") }}
     </Help>
     <Help>
       <template #title
@@ -229,8 +239,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      Hides the text next to every icon, in the navbar, Settings and buttons.
-      The names stay available as tooltips and to screen readers.
+      {{ t("display.iconsOnly") }}
     </Help>
     <Help>
       <template #title
@@ -244,8 +253,7 @@ const num = (e, lo, hi) =>
         ></template
       >
 
-      The checklist on Channels until a Floe, a provider and a wallet are set.
-      Its × hides it.
+      {{ t("display.showStart") }}
     </Help>
   </section>
 </template>

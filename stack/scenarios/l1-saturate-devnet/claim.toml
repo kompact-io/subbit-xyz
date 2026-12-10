@@ -1,0 +1,12 @@
+# subbit-claim, l1-saturate on devnet: the scenario's canary and gate (symlinked from
+# ../l1-saturate), with claim demand scaled to devnet's ~10x block rate: a tenth of
+# `min_total` asks for ~10x the claim txs (~75/min), with up to ~11 in flight.
+# Layered over the network's base (`stack/devnet/claim.toml`).
+
+poll_interval_secs = 2
+wait_interval_secs = 4
+# Lovelace.
+min_total = 6_000_000
+min_single = 120_000
+panic_settle_ms = 3_600_000
+max_in_flight = 11

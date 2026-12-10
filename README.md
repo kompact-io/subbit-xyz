@@ -17,10 +17,8 @@ Status: alpha, under active development. Test funds only.
 
 ## Try it
 
-Follow the [Echo setup](examples/echo/README.md) to prepare the local Amaru/Floe
-devnet, then run `nix run .#echo-stack` (or `./examples/echo/run.sh` without Nix).
-Open [localhost:6432](http://127.0.0.1:6432/) to try Echo on the private chain.
-The stack starts Index, Gate, and Claim and funds the local test wallets.
+The [Echo demo](examples/echo/README.md) runs on a private devnet, no faucet needed:
+`STACK_NETWORK=devnet STACK_APPS=echo stack/bin/run.sh`.
 
 ## Repo
 

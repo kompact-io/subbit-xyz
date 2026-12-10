@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import { computed, ref } from "vue";
 import { host, store, view, run, note, J, entropy, secret } from "../engine.js";
 import Items from "../components/Items.vue";
@@ -30,12 +31,12 @@ const sources = [
   {
     value: "generate",
     title: "Generate",
-    blurb: "A new random key, shown once for you to back up.",
+    blurb: t("keys.generate"),
   },
   {
     value: "import",
     title: "Import",
-    blurb: "A key you already have, as hex.",
+    blurb: t("keys.import"),
   },
 ];
 const saveKey = () => {
@@ -69,12 +70,12 @@ const kinds = [
   {
     value: "consumer",
     title: "Consumer",
-    blurb: "A key hash you open channels for.",
+    blurb: t("keys.known.consumer"),
   },
   {
     value: "iou",
     title: "IOU key",
-    blurb: "A verifying key whose IOUs you accept.",
+    blurb: t("keys.known.iou"),
   },
 ];
 const saveKnown = () => {
@@ -156,14 +157,12 @@ import Info from "../components/Info.vue";
     <section>
       <h2>
         Keys
-        <Info
-          text="Signing keys held in this browser. Roles decide what each key can be used as."
-        />
+        <Info :text="t('keys.help')" />
       </h2>
       <Items
         :list="labels"
         :text="(l) => l"
-        warn="The signing key is deleted from this browser. Without a backup it cannot be recovered, and channels it owns can no longer be acted on."
+        :warn="t('keys.removeWarn')"
         @remove="(l) => run(() => remove(l))"
         v-slot="{ item }"
       >
@@ -180,14 +179,12 @@ import Info from "../components/Info.vue";
     <section>
       <h2>
         Known without a key
-        <Info
-          text="Consumers and IOU keys you know only by hash or verifying key: no signing key is held here."
-        />
+        <Info :text="t('keys.known.help')" />
       </h2>
       <h3>Consumers</h3>
       <Items
         :list="consumers"
-        warn="Channels of this consumer are no longer marked as known. Nothing on chain changes."
+        :warn="t('keys.known.consumerWarn')"
         :text="([l, v]) => `${l}: ${v}`"
         :copy="([, v]) => v"
         @remove="([l]) => run(() => store.consumersRemove(l) || fromKey(l))"
@@ -195,7 +192,7 @@ import Info from "../components/Info.vue";
       <h3>IOU keys</h3>
       <Items
         :list="ious"
-        warn="Channels using this IOU key are no longer marked as known. Nothing on chain changes."
+        :warn="t('keys.known.iouWarn')"
         :text="([l, k]) => `${l}: ${k}`"
         :copy="([, k]) => k"
         @remove="([l]) => run(() => store.iouRemove(l) || fromKey(l))"

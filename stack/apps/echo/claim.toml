@@ -1,0 +1,8 @@
+# subbit-claim, Echo app: claim each paid request promptly, so a demo sees its `Sub` within
+# seconds. Layered over the network's base (`stack/<network>/claim.toml`).
+
+poll_interval_secs = 1
+# Lovelace: one 1 ADA request is enough for a Sub.
+min_total = 1_000_000
+min_single = 1
+panic_settle_ms = 3_600_000

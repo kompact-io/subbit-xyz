@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 // First run, no store at all: this is the whole app until it is done. It
 // starts by asking whether to import an existing store or start new, and
 // any setup may be left incomplete -- every field after the Floe is optional
@@ -18,6 +19,7 @@ import {
   goSettings,
   ensurePersistence,
   fetchProvider,
+  loadDevStore,
 } from "../engine.js";
 import Wizard from "../components/Wizard.vue";
 import Tiles from "../components/Tiles.vue";
@@ -34,6 +36,8 @@ const wallet = ref("later");
 const walletHex = ref("");
 
 const steps = computed(() => {
+  if (start.value === "dev")
+    return [{ key: "start", title: "Welcome", ok: true }];
   if (start.value === "import")
     return [
       { key: "start", title: "Welcome", ok: true },
@@ -51,51 +55,65 @@ const steps = computed(() => {
   ];
 });
 
-const starts = [
+const starts = computed(() => [
   {
     value: "new",
     title: "Start new",
-    blurb: "Set up a fresh console. You can skip anything and finish later.",
+    blurb: t("wizard.start.new"),
   },
   {
     value: "import",
     title: "Import existing",
-    blurb: "Restore a file made by Export in Settings → Data.",
+    blurb: t("wizard.start.import"),
   },
-];
+  ...(host.devStore
+    ? [
+        {
+          value: "dev",
+          title: "Load test store",
+          blurb: t("wizard.start.dev"),
+        },
+      ]
+    : []),
+]);
 const roles = [
   {
     value: "consumer",
     title: "Consumer",
-    blurb: "Open, top up and close channels with providers.",
+    blurb: t("wizard.role.consumer"),
   },
   {
     value: "provider",
     title: "Provider",
-    blurb: "Also claim what consumers owe you.",
+    blurb: t("wizard.role.provider"),
   },
 ];
 const wallets = [
   {
     value: "later",
     title: "Decide later",
-    blurb: "Connect a browser wallet or make a key in Settings → Wallet.",
+    blurb: t("wizard.wallet.later"),
   },
   {
     value: "generate",
     title: "Generate a key",
-    blurb:
-      "An embedded key kept in this browser. Shown once for you to back up.",
+    blurb: t("wizard.wallet.generate"),
   },
   {
     value: "import",
     title: "Import a key",
-    blurb: "A key you already have, as hex.",
+    blurb: t("wizard.wallet.import"),
   },
 ];
 
 const finish = async () => {
-  if (start.value === "import") {
+  if (start.value === "dev") {
+    // Out of first run first: the wallet choice it connects is only kept then.
+    await ensurePersistence();
+    host.firstRun = false;
+    await loadDevStore();
+    return;
+  } else if (start.value === "import") {
     replaceStore(new JsConsole(await file.value.text()));
     note("imported");
   } else {
@@ -140,8 +158,8 @@ const finish = async () => {
     <template #start><Tiles v-model="start" :options="starts" /></template>
     <template #file>
       <p class="dim">
-        A file made by Export, or by <code>subbit-console export</code>. It
-        replaces nothing: there is nothing here yet.
+        {{ t("wizard.file.lead") }} <code>subbit-console export</code>.
+        {{ t("wizard.file.tail") }}
       </p>
       <input
         type="file"
@@ -151,7 +169,7 @@ const finish = async () => {
     </template>
     <template #setup>
       <h3>Floe</h3>
-      <p class="dim">The Floe server this console reads chain state from.</p>
+      <p class="dim">{{ t("wizard.floe") }}</p>
       <label
         >Floe URL <input v-model="url" placeholder="https://floe.example.com"
       /></label>
@@ -171,8 +189,7 @@ const finish = async () => {
       <Tiles v-model="role" :options="roles" />
       <h3>A provider</h3>
       <p class="dim">
-        Optional. A provider to open channels with; its terms are fetched when
-        you finish.
+        {{ t("wizard.provider") }}
       </p>
       <label>Label <input v-model="pLabel" placeholder="label" /></label>
       <label

@@ -46,7 +46,7 @@ pub async fn drive<W: Wallet, B: Backend>(
     until: Until,
     bounds: impl Fn() -> Bounds,
     mut sign: impl FnMut(&mut Transaction<ReadyForSigning>),
-    mut note: impl FnMut(Note),
+    mut note: impl FnMut(Note, &Lifecycle),
 ) -> Result<(), Error> {
     loop {
         let at = clock.now();
@@ -55,10 +55,11 @@ pub async fn drive<W: Wallet, B: Backend>(
             .await
             .map_err(|e| Error::Wallet(e.to_string()))?
             .unwrap_or_default();
-        emit(&mut note, lifecycle.set_fuel(fuel));
+        let events = lifecycle.set_fuel(fuel);
+        emit(&mut note, events, lifecycle);
 
         let (due, events) = lifecycle.next_due(&bounds, at)?;
-        emit(&mut note, events);
+        emit(&mut note, events, lifecycle);
         if let Some(id) = due {
             if let Some(tx) = lifecycle.next_unsigned() {
                 sign(tx);
@@ -74,11 +75,13 @@ pub async fn drive<W: Wallet, B: Backend>(
                 }
             }
             let answer = submit(wallet, lifecycle, id).await;
-            emit(&mut note, lifecycle.answered(id, answer, at));
+            let events = lifecycle.answered(id, answer, at);
+            emit(&mut note, events, lifecycle);
         }
         for id in lifecycle.due_rechecks(at) {
             let answer = submit(wallet, lifecycle, id).await;
-            emit(&mut note, lifecycle.answered(id, answer, at));
+            let events = lifecycle.answered(id, answer, at);
+            emit(&mut note, events, lifecycle);
         }
         if lifecycle.observe_due(at) {
             match floe_client::sight(
@@ -87,10 +90,13 @@ pub async fn drive<W: Wallet, B: Backend>(
             )
             .await
             {
-                Ok(sighting) => emit(&mut note, lifecycle.observed(&sighting, at)),
+                Ok(sighting) => {
+                    let events = lifecycle.observed(&sighting, at);
+                    emit(&mut note, events, lifecycle);
+                }
                 Err(e) => {
                     lifecycle.observe_failed(at);
-                    note(Note::ObserveFailed(e.to_string()));
+                    note(Note::ObserveFailed(e.to_string()), lifecycle);
                 }
             }
         }
@@ -136,8 +142,8 @@ async fn submit<W: Wallet>(
     })
 }
 
-fn emit(note: &mut impl FnMut(Note), events: Vec<Event>) {
+fn emit(note: &mut impl FnMut(Note, &Lifecycle), events: Vec<Event>, lifecycle: &Lifecycle) {
     for event in events {
-        note(Note::Event(event));
+        note(Note::Event(event), lifecycle);
     }
 }

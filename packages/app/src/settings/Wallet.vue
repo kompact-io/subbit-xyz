@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import { computed, ref } from "vue";
 import {
   host,
@@ -67,19 +68,19 @@ const keyHows = computed(() => [
         {
           value: "use",
           title: "Use the stored key",
-          blurb: "A key is already stored in this browser.",
+          blurb: t("wallet.use"),
         },
       ]
     : []),
   {
     value: "generate",
     title: wv.value.has_key ? "Replace with a new key" : "Generate a key",
-    blurb: "Shown once for you to back up.",
+    blurb: t("wallet.generate"),
   },
   {
     value: "import",
     title: "Import a key",
-    blurb: "A key you already have, as hex.",
+    blurb: t("wallet.import"),
   },
 ]);
 const connect = async () => {
@@ -118,7 +119,7 @@ const send = async () => {
   const sure = await ask({
     title: "Send?",
     what: `${sendAll.value ? "everything" : sendAmount.value} to ${sendTo.value.trim()}`,
-    warn: "A payment on chain cannot be undone.",
+    warn: t("wallet.sendWarn"),
     label: "Send",
     icon: "send",
     danger: false,
@@ -193,13 +194,12 @@ const refActions = [
   {
     value: "upload",
     title: "Upload",
-    blurb:
-      "Providers usually publish one. Upload your own only for independence.",
+    blurb: t("wallet.refUpload"),
   },
   {
     value: "teardown",
     title: "Tear down",
-    blurb: "Reclaim the ADA locked in this wallet's reference script.",
+    blurb: t("wallet.refTeardown"),
   },
 ];
 const manageRef = async () => {
@@ -231,8 +231,7 @@ import Info from "../components/Info.vue";
   >
     <template #key>
       <p class="dim">
-        A key kept in this browser's storage. For testing; not for real funds on
-        a shared computer.
+        {{ t("wallet.embedded") }}
       </p>
       <Tiles v-model="keyHow" :options="keyHows" />
       <label v-if="keyHow === 'import'"
@@ -290,9 +289,7 @@ import Info from "../components/Info.vue";
     <template #confirm>
       <p class="err">
         {{
-          keyAction === "scrub"
-            ? "This deletes the embedded key and delegation. It cannot be undone."
-            : "This replaces the stored key. Back it up first."
+          keyAction === "scrub" ? t("wallet.keyScrub") : t("wallet.keyReplace")
         }}
       </p>
     </template>
@@ -320,11 +317,7 @@ import Info from "../components/Info.vue";
     </template>
   </Wizard>
 
-  <Card
-    v-else
-    title="Wallet"
-    info="The wallet that signs and submits your queue: the key kept in this browser, or a browser extension. Switching keeps both."
-  >
+  <Card v-else title="Wallet" :info="t('wallet.help')">
     <div class="row" role="group" aria-label="Wallet to use" id="wallet-pick">
       <button
         :class="{ on: active === 'embedded' }"
@@ -355,11 +348,11 @@ import Info from "../components/Info.vue";
       </button>
     </div>
     <p v-if="!cip30.length" class="dim">
-      No browser wallet extension detected.
+      {{ t("wallet.noExtension") }}
     </p>
 
     <template v-if="!host.session">
-      <p class="dim">Not connected. Pick a wallet above.</p>
+      <p class="dim">{{ t("wallet.notConnected") }}</p>
     </template>
     <template v-else>
       <dl class="kv" id="wallet-info">

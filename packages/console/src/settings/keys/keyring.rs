@@ -145,6 +145,14 @@ impl Keyring {
             .map(|e| e.consumer_hash())
     }
 
+    /// The provider vkhs this keyring can sign for (`signing_key_for_provider`).
+    pub fn provider_signers(&self) -> impl Iterator<Item = Hash28> + '_ {
+        self.entries
+            .values()
+            .filter(|e| e.is_provider)
+            .map(|e| e.consumer_hash())
+    }
+
     /// The keyring half of `IouKeys::effective`.
     pub fn iou_keys(&self) -> impl Iterator<Item = (&String, VerifyingKey)> {
         self.entries

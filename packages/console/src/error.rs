@@ -27,6 +27,8 @@ pub enum Error {
     UnknownChannel(String),
     #[error("display settings: {0}")]
     Display(String),
+    #[error("unknown tx {0}")]
+    UnknownTx(String),
     #[error("nothing fetched yet -- refresh from Floe first")]
     NotFetched,
     #[error("provider mode is off (Settings)")]

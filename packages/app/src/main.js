@@ -1,4 +1,4 @@
-import { createApp } from "vue";
+import { createApp, watch } from "vue";
 import "./style.css";
 import { startIcons } from "./icons.js";
 import { vCopy } from "./copy.js";
@@ -14,27 +14,26 @@ try {
     import("./App.vue"),
     import("./engine.js"),
   ]);
-  if (!engine.echoDevnet) {
-    const updateSW = registerSW({
-      onNeedRefresh() {
-        engine.update.apply = () => updateSW(true);
-        engine.update.ready = true;
-      },
-      // Look for a new version hourly while the app stays open.
-      onRegisteredSW(_url, reg) {
-        if (reg)
-          setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
-      },
-    });
-  }
+  const updateSW = registerSW({
+    onNeedRefresh() {
+      engine.update.apply = () => updateSW(true);
+      engine.update.ready = true;
+    },
+    // Look for a new version hourly while the app stays open.
+    onRegisteredSW(_url, reg) {
+      if (reg) setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+    },
+  });
   createApp(App).directive("copy", vCopy).mount(app);
   startIcons(engine.prefs);
   (await import("./router.js")).startRouter();
-  if (!engine.host.firstRun && !engine.host.problem) {
+  const active = () => !engine.host.firstRun && !engine.host.problem;
+  if (active()) {
     engine.restoreSession();
-    engine.startEchoDevnet();
-    (await import("./health.js")).startHealth();
   }
+  // However the app gets going: at load, or out of the wizard or a storage problem.
+  const { startHealth } = await import("./health.js");
+  watch(active, (on) => on && startHealth(), { immediate: true });
 } catch (e) {
   app.innerHTML = "";
   const p = document.createElement("p");

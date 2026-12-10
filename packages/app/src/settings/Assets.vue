@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import Help from "../components/Help.vue";
 import { computed, ref } from "vue";
 import { store, view, run, J, short } from "../engine.js";
@@ -25,11 +26,11 @@ const steps = computed(() => [
     : []),
 ]);
 const kinds = [
-  { value: "lovelace", title: "Lovelace", blurb: "Override how ₳ is shown." },
+  { value: "lovelace", title: "Lovelace", blurb: t("assets.lovelace") },
   {
     value: "token",
     title: "Native token",
-    blurb: "Identified by policy hash and asset name.",
+    blurb: t("assets.token"),
   },
 ];
 const assetText = (a) =>
@@ -63,7 +64,7 @@ import Info from "../components/Info.vue";
     @cancel="editing = false"
   >
     <template #asset>
-      <Help>How an asset is shown: a symbol and decimal places.</Help>
+      <Help>{{ t("assets.wizard") }}</Help>
       <label
         >Symbol <input v-model="symbol" placeholder="symbol (usd, ada…)"
       /></label>
@@ -84,13 +85,11 @@ import Info from "../components/Info.vue";
   <section v-else>
     <h2>
       Asset classes
-      <Info
-        text="How an asset is displayed: its symbol and decimal places. Amounts can be typed with the symbol, e.g. 5 ₳. Lovelace is ₳ with 6 decimals by default."
-      />
+      <Info :text="t('assets.help')" />
     </h2>
     <Items
       :list="classes"
-      warn="Amounts of this asset are shown in base units again."
+      :warn="t('assets.removeWarn')"
       :text="text"
       @remove="(c) => run(() => store.assetsRemove(JSON.stringify(c.asset)))"
     />

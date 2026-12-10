@@ -1,0 +1,6 @@
+# The local devnet's Floe. Canary's wallet is the seed's funded `canary` wallet, new every
+# launch, so `wallet_skey_file` and `devnet_profile` come from the run layer that
+# `stack/bin/devnet.sh seed` writes.
+floe_endpoint = "http://127.0.0.1:18422"
+l2_seed_hex_file = "secrets/canary-seed.key"
+network = "devnet"

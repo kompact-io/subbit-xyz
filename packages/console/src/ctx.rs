@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 
 use cardano_sdk::{Address, Credential, Hash, Input, NetworkId, Output, address::kind};
 use floe_dto_http::query::Utxo;
@@ -79,26 +80,6 @@ pub struct ActionRow {
     pub live: bool,
 }
 
-/// A submitted tx not yet seen on chain.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct InFlightRow {
-    pub id: String,
-    pub tx_url: Option<String>,
-}
-
-/// Everything staged and in flight, in one view.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct QueueView {
-    pub opens: BTreeMap<String, Open>,
-    pub open_rows: Vec<OpenRow>,
-    /// Add, Close, Elapse, End, Sub, Settle.
-    pub actions: Vec<ActionRow>,
-    /// Built and submitted, not yet confirmed.
-    pub in_flight: Vec<Hash<32>>,
-    pub in_flight_rows: Vec<InFlightRow>,
-    pub ready: bool,
-}
-
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Ctx {
     keyring: Keyring,
@@ -118,6 +99,9 @@ pub struct Ctx {
     assets: crate::Assets,
     #[serde(default)]
     metas: crate::channels::meta::ChannelMetas,
+    /// Final and refused txs, newest first, at most `HISTORY_CAP`.
+    #[serde(default)]
+    history: VecDeque<crate::TxRecord>,
     /// Last Floe fetch. Session-only.
     #[serde(skip)]
     live: Option<Vec<Utxo>>,
@@ -345,6 +329,10 @@ impl Ctx {
     /// 0 before the first sighting.
     pub fn lifecycle_tip(&self) -> u64 {
         self.lifecycle.tip()
+    }
+
+    pub(crate) fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
     }
 
     pub(crate) fn lifecycle_mut(&mut self) -> &mut Lifecycle {
@@ -1098,9 +1086,21 @@ impl Ctx {
             .sent_ids()
             .filter(|h| seen.contains(&h.to_string()))
             .collect();
-        for id in &ids {
+        let steps: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let batch = self.lifecycle.queue().in_flight_batch(id);
+                batch.map(|b| crate::tx::steps_of(b, self.lifecycle.queue()))
+            })
+            .collect();
+        for (id, steps) in ids.iter().zip(steps) {
             if let Some(e) = self.lifecycle.finalize_seen(*id) {
                 e.emit();
+                self.record_history([crate::TxRecord::new(
+                    *id,
+                    steps.unwrap_or_default(),
+                    crate::Outcome::Final,
+                )]);
             }
         }
         ids.len()
@@ -1133,6 +1133,7 @@ impl Ctx {
             config: self.config.clone(),
             assets: self.assets.clone(),
             metas: self.metas.clone(),
+            history: self.history.clone(),
             live: self.live.clone(),
             references: self.references.clone(),
             follower: subbit_index_client::Follower::new(),
@@ -1148,6 +1149,7 @@ impl Ctx {
     pub fn submit_finish(&mut self, work: Ctx) {
         self.submitting = false;
         self.lifecycle = work.lifecycle;
+        self.history = work.history;
         self.live = work.live;
         self.landed.extend(work.landed);
     }
@@ -1427,10 +1429,10 @@ impl Ctx {
             .count()
     }
 
-    fn action_rows(&self) -> Vec<ActionRow> {
+    fn action_rows(&self, lifecycle: &Lifecycle) -> Vec<ActionRow> {
         use subbit_tx::queue::Ref;
-        let channels = self.lifecycle.queue().channels();
-        self.lifecycle
+        let channels = lifecycle.queue().channels();
+        lifecycle
             .queue()
             .wants()
             .iter()
@@ -1456,9 +1458,8 @@ impl Ctx {
             .collect()
     }
 
-    pub fn queue_view(&self) -> QueueView {
-        let open_rows = self
-            .lifecycle
+    fn queue_section(&self, lifecycle: &Lifecycle) -> crate::QueueSection {
+        let open_rows = lifecycle
             .queue()
             .opens()
             .iter()
@@ -1476,25 +1477,108 @@ impl Ctx {
                 }
             })
             .collect();
-        QueueView {
-            opens: self.lifecycle.queue().opens().clone(),
+        crate::QueueSection {
             open_rows,
-            actions: self.action_rows(),
-            in_flight: self.lifecycle.sent_ids().collect(),
-            in_flight_rows: self
-                .lifecycle
-                .sent_ids()
-                .map(|h| InFlightRow {
-                    id: h.to_string(),
-                    tx_url: self
-                        .config
-                        .display
-                        .explorer
-                        .tx_url(&self.config.network, &h.to_string()),
-                })
-                .collect(),
-            ready: self.lifecycle.queue().has_staged(),
+            actions: self.action_rows(lifecycle),
+            ready: lifecycle.queue().has_staged(),
         }
+    }
+
+    // --- Tx tab -----------------------------------------------------------
+
+    /// Queue, in flight, history. `tz_offset_min`: viewer's minutes east of UTC.
+    pub fn tx_view(&self, tz_offset_min: i32) -> crate::TxView {
+        self.tx_view_of(&self.lifecycle, &[], tz_offset_min)
+    }
+
+    /// For a `lifecycle` lent out of `self` (a running submit): `recent` are the records it has
+    /// made since (oldest first), not yet in `history`.
+    pub(crate) fn tx_view_of(
+        &self,
+        lifecycle: &Lifecycle,
+        recent: &[crate::TxRecord],
+        tz_offset_min: i32,
+    ) -> crate::TxView {
+        let history = recent
+            .iter()
+            .rev()
+            .chain(&self.history)
+            .take(crate::HISTORY_CAP);
+        self.tx_rows(lifecycle, tz_offset_min).view(
+            self.queue_section(lifecycle),
+            lifecycle.queue(),
+            &lifecycle.txs(),
+            history,
+        )
+    }
+
+    fn tx_rows(&self, lifecycle: &Lifecycle, tz_offset_min: i32) -> crate::tx::Rows<'_> {
+        crate::tx::Rows {
+            assets: &self.assets,
+            display: &self.config.display,
+            network: &self.config.network,
+            finality_depth: self.config.finality_depth,
+            tip: lifecycle
+                .tip()
+                .max(self.follower.ledger_tip().map_or(0, |t| t.height)),
+            tz_offset_min,
+        }
+    }
+
+    /// An in-flight or history tx by id.
+    pub fn tx_detail(&self, id: &str, tz_offset_min: i32) -> Result<crate::TxRow, Error> {
+        let rows = self.tx_rows(&self.lifecycle, tz_offset_min);
+        let queue = self.lifecycle.queue();
+        if let Some(tx) = self.lifecycle.txs().iter().find(|t| t.id.to_string() == id) {
+            return Ok(rows.in_flight(tx, &crate::tx::steps_of(&tx.batch, queue)));
+        }
+        self.history
+            .iter()
+            .find(|r| r.id.to_string() == id)
+            .map(|r| rows.record(r))
+            .ok_or_else(|| Error::UnknownTx(id.to_string()))
+    }
+
+    /// Staged plus in flight: the Tx tab's count, without building rows.
+    pub fn tx_count(&self) -> usize {
+        let queue = self.lifecycle.queue();
+        queue.opens().len() + queue.wants().len() + queue.in_flight_ids().count()
+    }
+
+    pub fn channel_txs(&self, keytag: &str, tz_offset_min: i32) -> crate::ChannelTxs {
+        crate::ChannelTxs {
+            queued: self
+                .in_flight_by_keytag()
+                .get(keytag)
+                .is_some_and(|f| f.queued),
+            txs: self.channel_tx_rows(keytag, tz_offset_min),
+        }
+    }
+
+    fn channel_tx_rows(&self, keytag: &str, tz_offset_min: i32) -> Vec<crate::TxRow> {
+        let rows = self.tx_rows(&self.lifecycle, tz_offset_min);
+        let queue = self.lifecycle.queue();
+        let flying = self.lifecycle.txs().into_iter().filter_map(|tx| {
+            let steps = crate::tx::steps_of(&tx.batch, queue);
+            steps
+                .iter()
+                .any(|s| s.keytag == keytag)
+                .then(|| rows.in_flight(&tx, &steps))
+        });
+        let done = self
+            .history
+            .iter()
+            .filter(|r| r.steps.iter().any(|s| s.keytag == keytag))
+            .map(|r| rows.record(r));
+        flying.chain(done).collect()
+    }
+
+    /// Oldest first; the newest end up first, `HISTORY_CAP` kept.
+    pub(crate) fn record_history(&mut self, records: impl IntoIterator<Item = crate::TxRecord>) {
+        for r in records {
+            self.history.push_front(r);
+        }
+        self.history.truncate(crate::HISTORY_CAP);
     }
 
     // --- Embedded wallet --------------------------------------------------
@@ -1663,9 +1747,9 @@ mod tests {
                 is_tag_unicode: false,
             })
             .unwrap();
-        let view = ctx.queue_view();
-        assert_eq!(view.opens.len(), 1);
-        assert!(view.opens.contains_key(&keytag));
+        let view = ctx.tx_view(0).queue;
+        assert_eq!(view.open_rows.len(), 1);
+        assert_eq!(view.open_rows[0].keytag, keytag);
         assert!(view.ready);
     }
 
@@ -1708,7 +1792,7 @@ mod tests {
             is_tag_unicode: false,
         })
         .unwrap();
-        let row = &ctx.queue_view().open_rows[0];
+        let row = &ctx.tx_view(0).queue.open_rows[0];
         assert_eq!(
             (row.amount_text.as_str(), row.close_period_text.as_str()),
             ("2 ada", "15m")
@@ -1731,11 +1815,11 @@ mod tests {
                 is_tag_unicode,
             })
             .unwrap();
-        assert_eq!(ctx.queue_view().open_rows[0].tag_text, "my-service");
+        assert_eq!(ctx.tx_view(0).queue.open_rows[0].tag_text, "my-service");
 
         ctx.channel_set_tag_unicode(&keytag, false);
         assert_eq!(
-            ctx.queue_view().open_rows[0].tag_text,
+            ctx.tx_view(0).queue.open_rows[0].tag_text,
             hex::encode("my-service")
         );
         ctx.channel_set_tag_unicode(&keytag, true);
@@ -1777,7 +1861,8 @@ mod tests {
         assert!(!ctx.tag_overridden(&a) && !ctx.tag_overridden(&b));
         let texts = |ctx: &Ctx| {
             let mut v: Vec<String> = ctx
-                .queue_view()
+                .tx_view(0)
+                .queue
                 .open_rows
                 .into_iter()
                 .map(|r| r.tag_text)

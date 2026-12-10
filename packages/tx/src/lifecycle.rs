@@ -148,8 +148,10 @@ pub enum Event {
     RolledBack {
         id: Hash<32>,
     },
+    /// `done` is what it carried, handed back to report.
     Final {
         id: Hash<32>,
+        done: Batch,
     },
     /// Another tx spent `inputs`: work back to staged, spent utxos leave the view.
     Dead {
@@ -157,6 +159,23 @@ pub enum Event {
         inputs: BTreeSet<Input>,
         forgotten: Forgotten,
     },
+}
+
+/// Where a held tx stands. A `Block` tx is final once `tip - height >= finality_depth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxStage {
+    NextInLine { signed: bool },
+    Mempool,
+    Block { height: u64 },
+    Orphan,
+}
+
+/// Read view of one tx we hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TxState {
+    pub id: Hash<32>,
+    pub stage: TxStage,
+    pub batch: Batch,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +313,29 @@ impl Lifecycle {
     /// Something may still be staged.
     pub fn is_settled(&self) -> bool {
         self.next.is_none() && self.sent.is_empty()
+    }
+
+    /// Every tx we hold: next in line, then sent, with what each carries.
+    pub fn txs(&self) -> Vec<TxState> {
+        let batch = |id: &Hash<32>| self.queue.in_flight_batch(id).cloned().unwrap_or_default();
+        let next = self.next.iter().map(|n| {
+            let id = n.tx.id();
+            TxState {
+                id,
+                stage: TxStage::NextInLine { signed: n.signed },
+                batch: batch(&id),
+            }
+        });
+        let sent = self.sent.iter().map(|(id, s)| TxState {
+            id: *id,
+            stage: match s.stage {
+                Stage::Mempool { .. } => TxStage::Mempool,
+                Stage::Block { height } => TxStage::Block { height },
+                Stage::Orphan { .. } => TxStage::Orphan,
+            },
+            batch: batch(id),
+        });
+        next.chain(sent).collect()
     }
 
     /// Next in line or a sent tx.
@@ -687,13 +729,14 @@ impl Lifecycle {
     }
 
     fn finalize(&mut self, id: Hash<32>) -> Event {
+        let mut done = Batch::default();
         if let Some(sent) = self.sent.remove(&id) {
-            self.queue.finalize(id);
+            done = self.queue.finalize(id).unwrap_or_default();
             // Spent by us: gone from the chain, so gone from the view. Their successors come
             // with the next refresh.
             self.queue.forget_spent(&sent.inputs);
         }
-        Event::Final { id }
+        Event::Final { id, done }
     }
 
     fn dead(&mut self, id: Hash<32>, inputs: BTreeSet<Input>) -> Event {

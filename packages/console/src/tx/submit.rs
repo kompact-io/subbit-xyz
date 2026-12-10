@@ -2,12 +2,24 @@
 //! `Lifecycle`'s; this supplies the console's keys, validity window and logging.
 //! See docs/design/submit-lifecycle.md.
 
+use std::collections::BTreeMap;
+
 use cardano_sdk::{Hash, Transaction, transaction::state::ReadyForSigning};
 use subbit_tx::lifecycle::Event;
 use subbit_tx::queue::BuildError;
 use subbit_wallet::{Clock, Note, Until, Wallet};
 
+use super::history::{Outcome, TxRecord, TxStep, steps_of};
+use super::view::{TxView, final_after};
 use crate::{Ctx, Error, Landing};
+
+/// One step of a running submit, for the host to show: what just happened (if a person wants
+/// to know) and every tx as it stands.
+/// `txs` is formatted for the viewer's `tz_offset_min`.
+pub struct SubmitProgress {
+    pub line: Option<String>,
+    pub txs: TxView,
+}
 
 /// `Empty` includes "everything staged is not yet legal": to a caller, an empty queue.
 fn queue_error(e: BuildError) -> Error {
@@ -25,7 +37,7 @@ fn drive_error(e: subbit_wallet::drive::Error) -> Error {
 }
 
 /// One line for a person watching a submit (the app's Queue and Log, the CLI);
-/// `None` for what only a trace wants. `final_at`: confirmations to final.
+/// `None` for what only a trace wants. `final_at`: the finality depth.
 pub fn progress_line(event: &Event, final_at: u64) -> Option<String> {
     let s = |id: &Hash<32>| crate::fmt_short(&id.to_string());
     Some(match event {
@@ -39,9 +51,9 @@ pub fn progress_line(event: &Event, final_at: u64) -> Option<String> {
             crate::fmt::duration(wait.as_millis() as u64)
         ),
         Event::InBlock { id, depth, .. } => {
-            format!("{}: in a block, {depth}/{final_at} confirmations", s(id))
+            format!("{}: in a block, {}", s(id), final_after(*depth, final_at))
         }
-        Event::Final { id } => format!("{}: final", s(id)),
+        Event::Final { id, .. } => format!("{}: final", s(id)),
         Event::RolledBack { id } => format!("{}: its block was rolled back, waiting again", s(id)),
         Event::Refused { id, message, .. } => format!("{}: refused: {message}", s(id)),
         Event::Oversize { id, .. } => format!("{}: too big, splitting it", s(id)),
@@ -60,11 +72,15 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
     backend: &mut B,
     clock: &Clock,
     ctx: &mut Ctx,
-    progress: &mut impl FnMut(String),
+    tz_offset_min: i32,
+    progress: &mut impl FnMut(SubmitProgress),
 ) -> Result<Hash<32>, Error> {
     // Fail before doing I/O if a private-network store lacks its profile.
     ctx.config().network_id()?;
-    progress("syncing with Floe".to_string());
+    progress(SubmitProgress {
+        line: Some("syncing with Floe".to_string()),
+        txs: ctx.tx_view(tz_offset_min),
+    });
     ctx.refresh(backend).await?;
     if let Err(not_found) = ctx.resolve_reference() {
         // A self-hosted reference script sits at the wallet's address, which
@@ -76,7 +92,7 @@ pub async fn sync_and_submit<W: Wallet, B: floe_client::Backend>(
             .unwrap_or_default();
         ctx.resolve_reference_among(&utxos).map_err(|_| not_found)?;
     }
-    submit(wallet, backend, clock, ctx, progress).await
+    submit(wallet, backend, clock, ctx, tz_offset_min, progress).await
 }
 
 /// Sends everything staged, as many txs as it takes, and follows each until
@@ -91,7 +107,8 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     backend: &mut B,
     clock: &Clock,
     ctx: &mut Ctx,
-    progress: &mut impl FnMut(String),
+    tz_offset_min: i32,
+    progress: &mut impl FnMut(SubmitProgress),
 ) -> Result<Hash<32>, Error> {
     let change_address = wallet
         .change_address()
@@ -109,6 +126,9 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     let mut refused: Option<String> = None;
     let mut landed = Vec::new();
     let mut observe_failing = false;
+    // This submit's, oldest first, until it ends.
+    let mut records: Vec<TxRecord> = Vec::new();
+    let mut steps: BTreeMap<Hash<32>, Vec<TxStep>> = BTreeMap::new();
 
     let horizon = ctx
         .lifecycle_mut()
@@ -126,12 +146,44 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
         Until::Idle,
         || crate::time::pick_bounds(horizon),
         |tx| sign(ctx, tx),
-        |n| {
-            if let Note::Event(event) = &n
-                && let Some(line) = progress_line(event, final_at)
-            {
-                progress(line);
+        |n, lc| {
+            // Resolved while the channels are still known: final forgets them.
+            for tx in lc.txs() {
+                steps
+                    .entry(tx.id)
+                    .or_insert_with(|| steps_of(&tx.batch, lc.queue()));
             }
+            let mut line = None;
+            if let Note::Event(event) = &n {
+                line = progress_line(event, final_at);
+                match event {
+                    Event::Final { id, done } => records.push(TxRecord::new(
+                        *id,
+                        steps
+                            .remove(id)
+                            .unwrap_or_else(|| steps_of(done, lc.queue())),
+                        Outcome::Final,
+                    )),
+                    Event::Refused {
+                        id,
+                        message,
+                        dropped,
+                    } => records.push(TxRecord::new(
+                        *id,
+                        steps
+                            .remove(id)
+                            .unwrap_or_else(|| steps_of(dropped, lc.queue())),
+                        Outcome::Refused {
+                            message: message.clone(),
+                        },
+                    )),
+                    _ => {}
+                }
+            }
+            progress(SubmitProgress {
+                line,
+                txs: ctx.tx_view_of(lc, &records, tz_offset_min),
+            });
             log(
                 n,
                 &mut last_final,
@@ -144,6 +196,7 @@ pub async fn submit<W: Wallet, B: floe_client::Backend>(
     .await;
     *ctx.lifecycle_mut() = lifecycle;
     ctx.record_landed(landed);
+    ctx.record_history(records);
 
     result.map_err(drive_error)?;
     if let Some(message) = refused {
@@ -187,7 +240,7 @@ fn log(
                 tracing::info!("observe_recovered");
             }
             match &event {
-                Event::Final { id } => *last_final = Some(*id),
+                Event::Final { id, .. } => *last_final = Some(*id),
                 Event::Refused { message, .. } => {
                     refused.get_or_insert_with(|| message.clone());
                 }
@@ -422,11 +475,32 @@ mod tests {
                     &mut self.ledger,
                     &self.clock,
                     &mut self.ctx,
+                    0,
                     &mut |_| {},
                 ),
             )
             .await
             .expect("submit ends")
+        }
+
+        /// As `submit`, with every progress callback kept.
+        async fn submit_watching(&mut self) -> Vec<super::SubmitProgress> {
+            let mut seen = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                submit(
+                    &mut self.wallet,
+                    &mut self.ledger,
+                    &self.clock,
+                    &mut self.ctx,
+                    0,
+                    &mut |p| seen.push(p),
+                ),
+            )
+            .await
+            .expect("submit ends")
+            .expect("submit");
+            seen
         }
 
         fn accepted(&self) -> usize {
@@ -591,5 +665,124 @@ mod tests {
         assert!(!f.ctx.queue_in_flight(), "and landed");
         assert!(f.node.borrow().waiting.is_empty());
         let _ = &f.ledger;
+    }
+    /// Every tx that went final is one history record, newest first, with its steps.
+    #[tokio::test]
+    async fn a_submit_records_each_final_tx_newest_first() {
+        let mut f = fixture(100, BuildConfig::default());
+        let last = f.submit().await.expect("submit");
+        let history = f.ctx.tx_view(0).history;
+        assert_eq!(history.len(), f.accepted());
+        assert!(history.iter().all(|r| r.stage == "final"));
+        assert_eq!(history[0].id, last.to_string(), "newest first");
+        let steps: Vec<_> = history.iter().flat_map(|r| &r.steps).collect();
+        assert_eq!(steps.len(), 100, "every Add is on exactly one tx");
+        assert!(steps.iter().all(|s| s.step == "Add"));
+        assert!(steps.iter().all(|s| s.amount_text.is_some()));
+        let keytags: BTreeSet<_> = steps.iter().map(|s| s.keytag.clone()).collect();
+        let expected: BTreeSet<_> = (0..100).map(|i| channel(i).1.keytag()).collect();
+        assert_eq!(keytags, expected);
+        assert!(history.iter().all(|r| r.at_text.is_some()));
+        // Reachable by id and by channel.
+        let detail = f.ctx.tx_detail(&history[0].id, 0).expect("in history");
+        assert_eq!(detail.id, history[0].id);
+        assert!(matches!(
+            f.ctx.tx_detail("nope", 0),
+            Err(Error::UnknownTx(_))
+        ));
+        let keytag = history[0].steps[0].keytag.clone();
+        assert_eq!(f.ctx.channel_txs(&keytag, 0).txs[0].id, history[0].id);
+    }
+
+    /// A refused want is recorded with the node's words; it is not on chain.
+    #[tokio::test]
+    async fn a_refused_tx_is_recorded_with_its_reason() {
+        let mut f = fixture(100, BuildConfig::default());
+        f.answers([Ok(()), Err("rejected by amaru: no reason given".into())]);
+        f.submit().await.expect_err("one tx was refused");
+        let history = f.ctx.tx_view(0).history;
+        let refused: Vec<_> = history.iter().filter(|r| r.stage == "refused").collect();
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused[0]
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("no reason given"))
+        );
+        assert!(refused[0].tx_url.is_none());
+        assert!(!refused[0].steps.is_empty());
+        assert!(history.iter().any(|r| r.stage == "final"));
+    }
+
+    #[test]
+    fn history_keeps_the_newest_hundred() {
+        use crate::{HISTORY_CAP, Outcome, TxRecord};
+        let mut f = fixture(1, BuildConfig::default());
+        let record = |n: u8| TxRecord::new(Hash::<32>::from([n; 32]), Vec::new(), Outcome::Final);
+        f.ctx.record_history((0..105u8).map(record));
+        let history = f.ctx.tx_view(0).history;
+        assert_eq!(history.len(), HISTORY_CAP);
+        assert_eq!(history[0].id, Hash::<32>::from([104; 32]).to_string());
+        assert_eq!(
+            history[HISTORY_CAP - 1].id,
+            Hash::<32>::from([5; 32]).to_string(),
+            "the oldest five are gone"
+        );
+    }
+
+    /// A host sees the tx in flight before it is final, and never "N/M".
+    #[tokio::test]
+    async fn progress_shows_txs_in_flight_before_final() {
+        let mut f = fixture(1, BuildConfig::default());
+        f.node.borrow_mut().land_after = 3;
+        let seen = f.submit_watching().await;
+        let flying: Vec<_> = seen
+            .iter()
+            .flat_map(|p| &p.txs.in_flight)
+            .map(|t| (t.stage, t.progress_text.clone()))
+            .collect();
+        assert!(
+            flying
+                .iter()
+                .any(|(s, p)| *s == "mempool" && p.as_deref() == Some("waiting for a block")),
+            "{flying:?}"
+        );
+        assert!(
+            flying
+                .iter()
+                .any(|(s, p)| *s == "block" && p.as_deref() == Some("final after 1 more block")),
+            "{flying:?}"
+        );
+        // The last view has it final, nothing in flight.
+        let last = &seen.last().expect("some progress").txs;
+        assert!(last.in_flight.is_empty());
+        assert_eq!(last.history[0].stage, "final");
+        for line in seen.iter().filter_map(|p| p.line.as_deref()) {
+            assert!(!line.contains('/'), "{line}");
+        }
+        assert!(
+            seen.iter()
+                .filter_map(|p| p.line.as_deref())
+                .any(|l| l.contains("final after 1 more block")),
+            "in-block line"
+        );
+    }
+
+    /// Stores from before history and polling still load, with defaults.
+    #[test]
+    fn an_old_store_loads() {
+        let mut store = serde_json::to_value(Ctx::default()).unwrap();
+        store.as_object_mut().unwrap().remove("history").unwrap();
+        store["config"]["display"]
+            .as_object_mut()
+            .unwrap()
+            .remove("poll_secs")
+            .unwrap();
+        let ctx: Ctx = serde_json::from_value(store).unwrap();
+        assert_eq!(ctx.config().display.poll_secs, 30);
+        assert!(ctx.tx_view(0).history.is_empty());
+        let display: crate::Display = serde_json::from_str("{}").unwrap();
+        assert_eq!(display.poll_secs, 30);
+        assert!(crate::Display::POLL_CHOICES.contains(&display.poll_secs));
     }
 }

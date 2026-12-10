@@ -1,5 +1,5 @@
 // The single seam between the UI and the wasm engine (`JsConsole`).
-// All logic lives in the engine; this module only owns the handles, the few
+// Allchannels | channel | tx | logic lives in the engine; this module only owns the handles, the few
 // bits of host state (wallet session, sync progress, event log) and `run`,
 // which every action goes through: it catches errors into a toast,
 // drains the engine's logs, saves the store, and bumps `tick` so every
@@ -19,6 +19,8 @@ import init, {
   JsWallet,
   decodeAddressVkh,
   fetchProviderTerms,
+  fmtDatetime,
+  fmtDuration,
   fmtShort,
 } from "../pkg/subbit_console.js";
 
@@ -26,46 +28,13 @@ await init();
 
 export { JsConsole, decodeAddressVkh };
 export const short = fmtShort;
+export const duration = (ms) => fmtDuration(BigInt(Math.round(ms))); // u64: a BigInt
+// The one time format: local 24 h with date and seconds.
+export const stamp = (ms = Date.now()) =>
+  fmtDatetime(ms, -new Date(ms).getTimezoneOffset());
 export const J = JSON.parse;
 // Randomness is the host's job; the engine's constructors take it as bytes.
 export const entropy = (n) => crypto.getRandomValues(new Uint8Array(n));
-
-// Only the Echo runner injects this marker into its packaged index.html.
-// Production/Vite deployments make no bootstrap request.
-export const echoDevnet =
-  location.hostname === "127.0.0.1" &&
-  document.querySelector('meta[name="subbit-echo-devnet"]')?.content === "1";
-async function readEchoBootstrap() {
-  const r = await fetch("./echo-console-bootstrap.json", {
-    headers: { "X-Subbit-Echo-Console": "1" },
-    cache: "no-store",
-  });
-  if (!r.ok) throw new Error(`Echo devnet bootstrap: HTTP ${r.status}`);
-  const seed = await r.json();
-  if (!/^[0-9a-f]{64}$/.test(seed.scope))
-    throw new Error("Invalid Echo devnet scope");
-  return seed;
-}
-const echo = echoDevnet ? await readEchoBootstrap() : null;
-const scope = echo?.scope;
-const scoped = (key) => (scope ? `${key}.${scope}` : key);
-function seedEchoConsole() {
-  const s = new JsConsole(undefined);
-  s.configSetDevnet(
-    echo.floe,
-    echo.index,
-    scope,
-    JSON.stringify(echo.parameters),
-  );
-  s.walletImport(echo.consumerKey);
-  if (s.walletAddress("testnet_42") !== echo.consumerAddress)
-    throw new Error(
-      "Echo consumer key does not match its seeded wallet address",
-    );
-  s.keyringGenerate("echo-iou", false, true, false, entropy(32));
-  s.providersSetUrl("echo", echo.provider);
-  return s;
-}
 
 // What can this browser keep? Private windows and some embedded browsers
 // refuse localStorage outright; ask before relying on it.
@@ -93,26 +62,22 @@ if (!usable) {
   initial = new JsConsole(undefined);
 } else {
   try {
-    initial = JsConsole.load(scope);
+    initial = JsConsole.load();
   } catch (e) {
     problem = "corrupt";
     loadError = e?.message ?? String(e);
-    rawStored = JsConsole.rawStored(scope) ?? null;
+    rawStored = JsConsole.rawStored() ?? null;
     initial = new JsConsole(undefined);
   }
 }
-if (echo && !problem && !JsConsole.exists(scope)) {
-  initial = seedEchoConsole();
-  initial.save(scope);
-}
 // A first run: no persisted store at all (or none can exist: blocked).
-const firstRun = !usable || (!problem && !JsConsole.exists(scope));
+const firstRun = !usable || (!problem && !JsConsole.exists());
 export const store = shallowRef(initial);
 const tick = ref(0);
 
 // When the last sync finished, kept across reloads so a restored view can say
 // how old it is. Cleared with the store or a change of source.
-const LAST_KEY = scoped("subbit-console.lastRefresh");
+const LAST_KEY = "subbit-console.lastRefresh";
 function readLastRefresh() {
   try {
     const v = JSON.parse(localStorage.getItem(LAST_KEY) ?? "null");
@@ -148,9 +113,10 @@ export const host = reactive({
 export const nav = reactive({
   tab: "channels", // channels | channel | queue | log | settings
   section: "connections", // within settings
-  list: {}, // the channels list's filters, order and page size (the route's query)
+  list: {}, // the channels list: scope, q, sort, rev, done, n (the route's query)
   channel: null, // the keytag on the channel page
   pick: null, // which channel, when several share that keytag (a row id)
+  tx: null, // the tx id on the tx page (tab "tx"); null: the Tx tab
   dialog: null, // { kind: "open" | "topup", row? }
 });
 
@@ -165,7 +131,7 @@ export const sync = reactive({ syncing: false, progress: null, error: "" });
 
 // App-level preferences ("app meta"): how the app presents itself, not
 // engine data. Kept in this browser only, as one JSON object.
-const PREFS_KEY = scoped("subbit-console.prefs");
+const PREFS_KEY = "subbit-console.prefs";
 const read = () => {
   try {
     return JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}");
@@ -205,7 +171,7 @@ export const view = (fn) =>
 // a toast. Errors are toasts of kind "error".
 // The Log tab only (progress, say); `note` also toasts.
 export function log(msg, bad = false) {
-  logs.value.unshift({ at: new Date().toLocaleTimeString(), msg, bad });
+  logs.value.unshift({ at: stamp(), msg, bad });
 }
 export function note(msg, bad = false) {
   log(msg, bad);
@@ -242,7 +208,7 @@ function drainLogs() {
 function persist() {
   if (!host.firstRun && !host.sessionOnly && !host.problem)
     try {
-      store.value.save(scope);
+      store.value.save();
     } catch (e) {
       note(`could not save: ${e}`, true);
     }
@@ -263,11 +229,10 @@ function tickSoon() {
 // browser extension last used. Never a key. Switching backends keeps the other
 // choice, so going back to it is one click; only the embedded key itself lives
 // in the store.
-const SESSION_KEY = scoped("subbit-console.session");
+const SESSION_KEY = "subbit-console.session";
 const readChoice = () => {
   try {
     const saved = localStorage.getItem(SESSION_KEY);
-    if (!saved && echoDevnet) return { active: "embedded", cip30: null };
     const c = JSON.parse(saved ?? "null") ?? {};
     // from before the choice held both: { backend: "cip30", key }
     if (c.backend === "cip30") return { active: "cip30", cip30: c.key ?? null };
@@ -304,7 +269,7 @@ async function readWalletInfo() {
   if (!host.session || !wallet) return (host.walletInfo = null);
   try {
     host.walletInfo = J(await wallet.infoJson());
-    host.walletInfoAt = new Date().toLocaleTimeString();
+    host.walletInfoAt = stamp();
     report("wallet", true);
   } catch (e) {
     host.walletInfo = null;
@@ -370,30 +335,29 @@ export const withWallet = (fn) =>
 // Submits the queue: a working copy goes to the wallet, which builds, signs,
 // submits and waits until final; the result is folded back. Queue edits are
 // refused meanwhile (the engine says so); everything else stays usable.
-// `submitting` follows it, whatever view is showing: each step the engine
-// reports, also logged; the outcome is a note (toast and log).
-export const submitting = reactive({ busy: false, steps: [] });
+// `submitting.txs` is the engine's live Tx view while it runs (the Tx tab
+// shows it); progress lines go to the log, the outcome is a note.
+export const submitting = reactive({ busy: false, txs: null });
+export const tzMin = () => -new Date().getTimezoneOffset();
 export const submitQueue = () =>
   withWallet(async (w) => {
     const s = store.value;
-    const step = (line, bad = false) => {
-      submitting.steps.push({ line, bad });
-      log(line, bad);
-    };
     submitting.busy = true;
-    submitting.steps = [];
+    submitting.txs = null;
     try {
-      const job = await w.submit(s.submitBegin(), (line) => step(line));
+      const job = await w.submit(s.submitBegin(), tzMin(), (line, txs) => {
+        if (line) log(line);
+        submitting.txs = J(txs);
+      });
       const hash = s.submitFinish(job);
-      submitting.steps.push({ line: `done: ${fmtShort(hash)} is final` });
       note(`submitted ${hash}: final`);
       return hash;
-    } catch (e) {
-      submitting.steps.push({ line: `failed: ${e?.message ?? e}`, bad: true });
-      throw e;
     } finally {
       submitting.busy = false;
+      submitting.txs = null;
       tick.value++;
+      // What it landed shows in the channel list.
+      refreshChannels();
     }
   });
 
@@ -448,7 +412,7 @@ export async function restoreSession() {
 // back to the first-run setup, as if the app had never been opened.
 export function startOver() {
   try {
-    JsConsole.erase(scope);
+    JsConsole.erase();
   } catch {} // nothing to erase if storage is unusable
   try {
     localStorage.removeItem(PREFS_KEY);
@@ -458,11 +422,6 @@ export function startOver() {
   try {
     localStorage.removeItem(SESSION_KEY);
   } catch {}
-  if (echoDevnet) {
-    setLastRefresh(null);
-    location.reload();
-    return;
-  }
   replaceStore(new JsConsole(undefined));
   prefs.showLogs = true;
   prefs.iconsOnly = false;
@@ -482,33 +441,16 @@ export function startOver() {
 export function continueSessionOnly() {
   host.problem = null;
   host.sessionOnly = true;
-  if (echoDevnet) {
-    host.firstRun = false;
-    replaceStore(seedEchoConsole());
-    choice.active = "embedded";
-    startEchoDevnet();
-    restoreSession();
-  }
 }
 
 // Replace an unreadable store with a backup the user supplies, and keep it.
 export function recoverFrom(text) {
   replaceStore(new JsConsole(text));
-  store.value.save(scope);
+  store.value.save();
   host.problem = null;
   host.loadError = "";
   host.rawStored = null;
   note("restored from backup");
-}
-
-export function startEchoDevnet() {
-  if (!echoDevnet || host.problem || host.firstRun) return;
-  // Refresh terms on launch (publishing a reference script can change them).
-  const entry = J(store.value.providersJson()).find(
-    ([label]) => label === "echo",
-  );
-  if (entry) run(() => fetchProvider("echo", entry[1].base_url));
-  refreshChannels();
 }
 
 // Ask the browser not to evict this origin's data under storage pressure or
@@ -643,8 +585,48 @@ export function attachSync() {
 // Starts a sync, or joins the one running (the worker folds them). Returns at
 // once: progress and rows arrive as they come.
 export function refreshChannels() {
+  pollDue = 0; // a manual refresh restarts the countdown
   postSync(true);
 }
+
+// --- Polling -----------------------------------------------------------------
+//
+// One timer, ticking each second, owns the whole schedule (`pollDue`, a
+// timestamp; 0 means "schedule at the next tick"). A poll is what Refresh does
+// plus the wallet's funds. Never while the page is hidden (on return it is
+// simply overdue, so it runs at once), never during a sync or a submit
+// (skipped; the next try is a full interval away), never over the first-run
+// and problem screens.
+export const pollStatus = reactive({ text: "" });
+let pollDue = 0;
+let pollEvery = 0; // the poll_secs `pollDue` was scheduled with
+function pollTick() {
+  if (host.firstRun || host.problem) return (pollStatus.text = "");
+  if (document.hidden) return;
+  const { display, floe_url } = J(store.value.configJson());
+  const secs = display.poll_secs;
+  if (!secs) {
+    pollDue = pollEvery = 0;
+    return (pollStatus.text = "polling off");
+  }
+  const now = Date.now();
+  if (pollDue && secs === pollEvery && now >= pollDue) {
+    if (floe_url && !sync.syncing && !submitting.busy) {
+      refreshChannels();
+      if (host.session) refreshWalletInfo();
+    }
+    pollDue = 0;
+  }
+  if (!pollDue || secs !== pollEvery) {
+    pollEvery = secs;
+    pollDue = now + secs * 1000;
+  }
+  pollStatus.text = `next poll in ${duration(Math.max(1000, pollDue - now))}`;
+}
+setInterval(pollTick, 1000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) pollTick();
+});
 
 export const goSettings = (section) => {
   nav.tab = "settings";
@@ -670,6 +652,17 @@ if (devStore)
         r.ok && (r.headers.get("content-type") ?? "").includes("json");
     })
     .catch(() => {});
+
+// Replace the store with the served dev-store.json, and connect its embedded
+// key when it has one (Settings → Data and the setup wizard).
+export async function loadDevStore() {
+  if (!devStore) return;
+  const r = await fetch("./dev-store.json", { cache: "no-store" });
+  if (!r.ok) throw new Error(`dev-store.json: HTTP ${r.status}`);
+  replaceStore(new JsConsole(await r.text()));
+  note("loaded dev-store.json");
+  if (J(store.value.walletViewJson()).has_key) await connectEmbedded();
+}
 
 if (!J(initial.configJson()).floe_url) {
   nav.tab = "settings";
@@ -699,7 +692,7 @@ defineCheck("index", {
     reachable(cfgNow().index_url.replace(/\/$/, "") + "/query/search-channels"),
 });
 defineCheck("providers", {
-  configured: () => J(store.value.providersJson()).length > 0,
+  configured: () => J(store.value.providersJson()).some(([, e]) => e.terms),
   probe: async () => {
     for (const [label, e] of J(store.value.providersJson()))
       await reachable(e.base_url).catch((err) => {

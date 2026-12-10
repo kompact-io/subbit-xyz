@@ -7,7 +7,7 @@ use subbit_core::{Hash28, Tag, VerifyingKey};
 use subbit_floe::to_txo_ref;
 use subbit_l1_dto::{Asset, Constants, Stage};
 
-use super::{Config, Event, Lifecycle, Rejected, Scrap};
+use super::{Config, Event, Lifecycle, Rejected, Scrap, TxStage};
 use crate::queue::{BuildConfig, Queue, Ref};
 use crate::step::Want;
 use crate::{Bounds, Channel, NetworkParameters, Utxos, Variables, to_plutus_data, validator};
@@ -344,7 +344,11 @@ fn a_landed_tx_goes_final_at_depth() {
     );
 
     let seen = sighting(&lc, 101, &landed(&lc, a, 100));
-    assert_eq!(lc.observed(&seen, s(10)), vec![Event::Final { id: a }]);
+    let events = lc.observed(&seen, s(10));
+    assert!(
+        matches!(&events[..], [Event::Final { id, done }] if *id == a && done.wants().len() == 1),
+        "{events:?}"
+    );
     assert!(lc.is_settled());
     assert!(lc.queue().pending_keytags().is_empty());
     assert!(
@@ -513,7 +517,7 @@ fn an_orphan_that_landed_after_all_goes_final() {
     lc.observed(&sighting(&lc, 100, &[]), s(25));
     let events = lc.observed(&sighting(&lc, 103, &landed(&lc, a, 102)), s(30));
     assert!(
-        matches!(events[..], [Event::InBlock { id, height: 102, .. }, Event::Final { id: f }] if id == a && f == a),
+        matches!(events[..], [Event::InBlock { id, height: 102, .. }, Event::Final { id: f, .. }] if id == a && f == a),
         "{events:?}"
     );
 }
@@ -531,7 +535,7 @@ fn a_slow_tx_is_never_timed_out_or_stranded() {
     assert_eq!(lc.queue().pending_keytags(), [channel(1).keytag()].into());
     let events = lc.observed(&sighting(&lc, 101, &landed(&lc, a, 100)), hour + s(5));
     assert!(
-        matches!(events[..], [Event::InBlock { id, .. }, Event::Final { id: f }] if id == a && f == a),
+        matches!(events[..], [Event::InBlock { id, .. }, Event::Final { id: f, .. }] if id == a && f == a),
         "{events:?}"
     );
 }
@@ -554,7 +558,11 @@ fn one_sighting_settles_every_tx_it_shows() {
     overrides.extend(landed(&lc, b, 98));
     let events = lc.observed(&sighting(&lc, 100, &overrides), s(5));
     assert_eq!(events.len(), 3, "dead a, landed and final b: {events:?}");
-    assert!(events.contains(&Event::Final { id: b }));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Final { id, .. } if *id == b))
+    );
     assert!(lc.is_settled());
 }
 
@@ -743,4 +751,46 @@ fn the_next_build_is_due_as_soon_as_the_last_is_accepted() {
         Some(Duration::ZERO),
         "and no spinning on it"
     );
+}
+
+/// `txs()` names each held tx's stage and what it carries.
+#[test]
+fn txs_report_each_stage() {
+    let mut lc = lifecycle(1, Config::default());
+    assert!(lc.txs().is_empty());
+    let a = next(&mut lc, s(0)).unwrap();
+    let held = lc.txs();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, a);
+    assert_eq!(held[0].stage, TxStage::NextInLine { signed: false });
+    assert_eq!(held[0].batch.wants().len(), 1);
+    lc.signed();
+    assert_eq!(lc.txs()[0].stage, TxStage::NextInLine { signed: true });
+
+    lc.answered(a, ok(), s(0));
+    assert_eq!(lc.txs()[0].stage, TxStage::Mempool);
+    assert_eq!(lc.txs()[0].batch.wants().len(), 1);
+
+    lc.observed(&sighting(&lc, 100, &landed(&lc, a, 100)), s(5));
+    // Depth 0 of 1: still in a block.
+    assert_eq!(lc.txs()[0].stage, TxStage::Block { height: 100 });
+}
+
+#[test]
+fn txs_report_an_orphan() {
+    let mut lc = lifecycle(1, Config::default());
+    let a = next(&mut lc, s(0)).unwrap();
+    lc.answered(a, ok(), s(0));
+    lc.answered(a, rejected(Rejection::Refused), s(20));
+    assert_eq!(lc.txs()[0].stage, TxStage::Orphan);
+}
+
+#[test]
+fn finalize_seen_carries_the_batch() {
+    let mut lc = lifecycle(1, Config::default());
+    let a = next(&mut lc, s(0)).unwrap();
+    lc.answered(a, ok(), s(0));
+    let event = lc.finalize_seen(a).unwrap();
+    assert!(matches!(&event, Event::Final { id, done } if *id == a && done.wants().len() == 1));
+    assert!(lc.txs().is_empty());
 }
