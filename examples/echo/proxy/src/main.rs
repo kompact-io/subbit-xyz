@@ -1,3 +1,5 @@
+use std::process::ExitCode;
+
 use clap::Parser;
 
 mod cli;
@@ -10,7 +12,13 @@ mod subbit;
 
 use cli::Cli;
 
-fn main() {
+fn main() -> ExitCode {
     subbit_telemetry::init_tracing("info");
-    Cli::parse().run();
+    match Cli::parse().run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "startup_failed");
+            ExitCode::FAILURE
+        }
+    }
 }

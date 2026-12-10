@@ -29,7 +29,7 @@ impl Open {
     /// As `Channel::size_estimate`, but counting `delegation` (base address).
     pub fn size_estimate(&self) -> usize {
         let address = crate::validator::address(
-            cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+            cardano_sdk::NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
             self.delegation(),
         );
         let output = Output::new(address.into(), self.channel.buffered_value())

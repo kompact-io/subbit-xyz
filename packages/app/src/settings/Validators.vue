@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import { computed, ref } from "vue";
 import { store, view, run, J } from "../engine.js";
 import Items from "../components/Items.vue";
@@ -38,11 +39,11 @@ import Info from "../components/Info.vue";
   <section v-else>
     <h2>
       Whitelisted validators
-      <Info text="Validator script hashes this console recognises." />
+      <Info :text="t('validators.help')" />
     </h2>
     <Items
       :list="list"
-      warn="Channels at this validator stop being fetched and listed. Nothing on chain changes."
+      :warn="t('validators.removeWarn')"
       :text="(x) => x"
       :copy="(x) => x"
       @remove="(x) => run(() => store.whitelistRemove(x))"

@@ -4,16 +4,16 @@
 use std::collections::BTreeMap;
 
 use cardano_sdk::{Hash, SigningKey, Transaction, transaction::state::ReadyForSigning};
+use subbit_core::Secret;
 
-/// FIXME: derives `Debug`/`Serialize`, so the key can leak.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
-pub struct KeyHex(#[serde(with = "hex::serde")] [u8; 32]);
+pub struct KeyHex(#[serde(with = "hex::serde")] Secret<[u8; 32]>);
 
 impl KeyHex {
     pub fn vkh(&self) -> Hash<28> {
-        Hash::<28>::new(SigningKey::from(self.0).to_verification_key())
+        Hash::<28>::new(SigningKey::from(*self.0.expose()).to_verification_key())
     }
 }
 
@@ -22,13 +22,13 @@ pub const PROVIDER: &str = "provider";
 
 impl From<KeyHex> for SigningKey {
     fn from(value: KeyHex) -> Self {
-        SigningKey::from(value.0)
+        SigningKey::from(value.0.into_inner())
     }
 }
 
 impl From<[u8; 32]> for KeyHex {
     fn from(value: [u8; 32]) -> Self {
-        KeyHex(value)
+        KeyHex(Secret::new(value))
     }
 }
 
@@ -75,5 +75,24 @@ impl Keyring {
             tx.sign(self.signing_key(&vkh)?);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_keys_but_serde_keeps_hex() {
+        let key_hex = hex::encode([0xABu8; 32]);
+        let config: Config =
+            serde_json::from_str(&format!(r#"{{"keys":{{"provider":"{key_hex}"}}}}"#)).unwrap();
+
+        let shown = format!("{config:?}");
+        assert!(shown.contains("KeyHex(<redacted>)"));
+        assert!(!shown.contains(&key_hex) && !shown.contains("171"));
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(&key_hex));
     }
 }

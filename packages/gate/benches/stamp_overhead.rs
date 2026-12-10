@@ -31,7 +31,14 @@ fn main() {
 
 async fn run() {
     let mut config = Config::default();
-    config.terms.catalog.resources[0].1.cost = Cost::Flat(1);
+    config
+        .terms
+        .catalog
+        .resources
+        .values_mut()
+        .next()
+        .expect("one resource")
+        .cost = Cost::Flat(1);
     let server = Server::spawn(config).await;
     let client = reqwest::Client::new();
 

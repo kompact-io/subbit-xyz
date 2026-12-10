@@ -1,6 +1,7 @@
-//! Decides who turns up and when. A persona is drawn per consumer from a dealt deck (so
-//! the mix is exact over every block, not just on average), and the arrival rate holds
-//! the number of unfinished consumers near a target.
+//! Decides who turns up and when. A (persona, dialect) pair is drawn per consumer from a
+//! dealt deck of their cross product, so both mixes, and every persona-dialect pairing, are
+//! exact over every block rather than on average. The arrival rate holds the number of
+//! unfinished consumers near a target.
 
 use std::collections::BTreeMap;
 
@@ -9,15 +10,19 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use crate::consumer::{AgentTuning, Consumer, Persona, Terms};
+use crate::consumer::{AddPolicy, AgentTuning, Consumer, Dialect, Persona, Terms};
 use crate::identity;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Persona name to weight. Each block of `sum(weights)` consumers has exactly that
     /// ratio, shuffled.
     pub mix: BTreeMap<String, u32>,
+    /// Dialect to weight, crossed with `mix`: behaviour and dialect are independent axes.
+    /// Each block of `sum(mix) * sum(dialects)` consumers holds every pairing in weight
+    /// ratio.
+    pub dialects: BTreeMap<Dialect, u32>,
     /// Mean number of unfinished consumers to hold.
     pub target_live: usize,
     /// Guessed consumer lifetime in rounds; seeds the arrival rate (see `Spawner::due`).
@@ -32,6 +37,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mix: BTreeMap::new(),
+            dialects: Dialect::ALL.into_iter().map(|d| (d, 1)).collect(),
             target_live: 10,
             expected_lifetime_rounds: 40,
             max_per_round: 50,
@@ -43,7 +49,7 @@ impl Default for Config {
 pub struct Spawner {
     cfg: Config,
     personas: BTreeMap<String, Persona>,
-    deck: Vec<String>,
+    deck: Vec<(String, Dialect)>,
     deck_rng: StdRng,
     plan_rng: StdRng,
     rate: f64,
@@ -73,6 +79,10 @@ impl Spawner {
         anyhow::ensure!(
             cfg.mix.values().sum::<u32>() > 0,
             "[spawn] mix is empty: name at least one persona with a non-zero weight"
+        );
+        anyhow::ensure!(
+            cfg.dialects.values().sum::<u32>() > 0,
+            "[spawn] dialects is empty: give at least one dialect a non-zero weight"
         );
         for (name, persona) in &personas {
             persona.validate(name)?;
@@ -127,35 +137,46 @@ impl Spawner {
         k
     }
 
-    fn next_persona(&mut self) -> String {
+    fn next_pair(&mut self) -> (String, Dialect) {
         if self.deck.is_empty() {
             for (name, weight) in &self.cfg.mix {
-                self.deck
-                    .extend(std::iter::repeat_n(name.clone(), *weight as usize));
+                for (dialect, dialect_weight) in &self.cfg.dialects {
+                    self.deck.extend(std::iter::repeat_n(
+                        (name.clone(), *dialect),
+                        (*weight * *dialect_weight) as usize,
+                    ));
+                }
             }
             self.deck.shuffle(&mut self.deck_rng);
         }
-        self.deck.pop().expect("mix has a positive weight")
+        self.deck
+            .pop()
+            .expect("mix and dialects have a positive weight")
     }
 
     /// The caller registers the returned seed's signing key with the chain.
     pub async fn build(&mut self) -> anyhow::Result<(Consumer, [u8; 32])> {
         let i = self.spawned;
-        let name = self.next_persona();
+        let (name, dialect) = self.next_pair();
         let persona = &self.personas[&name];
         let seed = identity::consumer_seed(&self.l2_seed, i);
         let tag = identity::tag_for(&self.l2_seed, i);
         let behaviour_rng = rng_from_seed(&self.l2_seed, &format!("behaviour-{i}"));
-        let plan = persona.sample(&mut self.plan_rng, behaviour_rng);
-        tracing::info!(
+        let plan = persona.sample(dialect, &mut self.plan_rng, behaviour_rng);
+        let (add_count, add_budget_lovelace) = match &plan.adds {
+            None => (Some(0), 0),
+            Some(AddPolicy::Simple { amounts }) => (Some(amounts.len()), amounts.iter().sum()),
+            Some(AddPolicy::Threshold { budget, .. }) => (None, *budget),
+        };
+        tracing::debug!(
             index = i,
             transition = "spawned",
             persona = name.as_str(),
             dialect = plan.dialect.name(),
-            deposit = plan.deposit,
-            adds = plan.add_amounts.len(),
-            add_lovelace = plan.add_amounts.iter().sum::<u64>(),
-            cutoff = plan.amount_cutoff,
+            deposit_lovelace = plan.deposit,
+            adds = plan.adds.as_ref().map_or("none", AddPolicy::kind),
+            add_count,
+            add_budget_lovelace,
             "consumer"
         );
         let consumer = Consumer::spawn(
@@ -178,9 +199,11 @@ mod tests {
     use super::*;
 
     fn spawner(cfg: Config) -> Spawner {
-        let persona = || Persona {
-            add_below: crate::consumer::Span(1, 1),
-            ..Persona::default()
+        let persona = || -> Persona {
+            toml::from_str(
+                "deposit = 1\nlevels = { i = 1 }\nbehaviour = { paced = { every_ms = 0 } }",
+            )
+            .unwrap()
         };
         let personas = BTreeMap::from([("a".to_string(), persona()), ("b".to_string(), persona())]);
         Spawner::new(
@@ -209,12 +232,54 @@ mod tests {
         }
     }
 
+    /// Each `stack/scenarios/*/canary.toml` parses (unknown keys are errors) and spawns.
     #[test]
-    fn the_deck_deals_the_exact_ratio_in_every_block() {
+    fn every_checked_in_scenario_loads() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stack/scenarios");
+        let mut loaded = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path().join("canary.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let scenario: crate::config::Scenario =
+                toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if let Err(e) = Spawner::new(
+                &[1u8; 32],
+                scenario.spawn,
+                scenario.personas,
+                String::new(),
+                AgentTuning {
+                    reject_backoff: std::time::Duration::ZERO,
+                    failure_cap: 1,
+                },
+                Terms {
+                    provider: subbit_core::Hash28::from([0u8; 28]),
+                    close_period: subbit_core::Duration::from_secs(60),
+                },
+            ) {
+                panic!("{}: {e}", path.display());
+            }
+            loaded += 1;
+        }
+        assert!(loaded >= 3, "found {loaded} scenarios in {}", dir.display());
+    }
+
+    /// Mix 9:1 crossed with dialects 1:1: every block of 20 has each pairing in weight
+    /// ratio, so the rare persona still gets both dialects.
+    #[test]
+    fn the_deck_deals_every_persona_dialect_pairing_in_every_block() {
         let mut s = spawner(cfg(10, 40));
         for _ in 0..5 {
-            let block: Vec<_> = (0..10).map(|_| s.next_persona()).collect();
-            assert_eq!(block.iter().filter(|n| *n == "b").count(), 1);
+            let block: Vec<_> = (0..20).map(|_| s.next_pair()).collect();
+            let count = |name: &str, dialect| {
+                block
+                    .iter()
+                    .filter(|(n, d)| n == name && *d == dialect)
+                    .count()
+            };
+            for dialect in Dialect::ALL {
+                assert_eq!(count("a", dialect), 9);
+                assert_eq!(count("b", dialect), 1);
+            }
         }
     }
 

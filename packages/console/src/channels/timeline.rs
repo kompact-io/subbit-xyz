@@ -486,6 +486,7 @@ mod tests {
             iou_key_label: None,
             mine: true,
             can_sign: false,
+            provider_mine: false,
             provider_matches: Vec::new(),
         };
         let view = group(

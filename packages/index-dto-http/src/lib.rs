@@ -13,4 +13,4 @@ mod channels;
 pub use channels::Channels;
 
 mod query;
-pub use query::{SEARCH_CHANNELS_PATH, SearchChannelsRequest, SearchChannelsResponse};
+pub use query::{PING_PATH, SEARCH_CHANNELS_PATH, SearchChannelsRequest, SearchChannelsResponse};

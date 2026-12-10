@@ -1,6 +1,7 @@
 <script setup>
+import { t } from "../text.js";
 import Help from "../components/Help.vue";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import {
   host,
   store,
@@ -12,6 +13,7 @@ import {
   goSettings,
   submitQueue,
   submitting,
+  tzMin,
 } from "../engine.js";
 import Mono from "../components/Mono.vue";
 import { ask } from "../confirm.js";
@@ -29,8 +31,11 @@ const drop = async (what, fn, label = "Drop") => {
 };
 
 const cfg = view((s) => J(s.configJson()));
-const q = view((s) => J(s.queueJson()));
-const submit = submitQueue; // its steps and outcome: `submitting`, the log, a toast
+// While a submit runs, the engine's live view replaces the stored one.
+const stored = view((s) => J(s.txViewJson(tzMin())));
+const tv = computed(() => (submitting.busy && submitting.txs) || stored.value);
+const q = computed(() => tv.value.queue);
+const submit = submitQueue; // its outcome: the log and a toast
 
 // Provider mode: claims
 const kind = ref("claim");
@@ -58,18 +63,17 @@ const queueClaim = () => {
 };
 import Icon from "../components/Icon.vue";
 import Info from "../components/Info.vue";
+import TxList from "../components/TxList.vue";
 </script>
 
 <template>
   <section>
     <h2>
       Queue
-      <Info
-        text="Queued opens and steps. Submit sends them with the connected wallet."
-      />
+      <Info :text="t('tx.queue.help')" />
     </h2>
     <p v-if="!q.open_rows.length && !q.actions.length" class="dim">
-      Nothing queued. Open or change channels from the Channels tab.
+      {{ t("tx.queue.empty") }}
     </p>
     <template v-if="q.open_rows.length">
       <table>
@@ -139,7 +143,7 @@ import Info from "../components/Info.vue";
             </td>
             <td class="act">
               <small v-if="!r.live" class="dim"
-                >channel no longer in the last refresh
+                >{{ t("tx.queue.stale") }}
               </small>
               <button
                 class="small"
@@ -155,37 +159,6 @@ import Info from "../components/Info.vue";
           </tr>
         </tbody>
       </table>
-    </template>
-    <template v-if="q.in_flight_rows.length">
-      <Help>
-        <template #title
-          ><h3>Sent, not yet seen ({{ q.in_flight_rows.length }})</h3></template
-        >
-        Transactions this console submitted that have not yet been seen on
-        chain. Each refresh clears any that made a channel txo. A tx that ends a
-        channel leaves no txo to see: check it in the explorer, then forget it.
-      </Help>
-      <ul class="in-flight">
-        <li v-for="t in q.in_flight_rows" :key="t.id">
-          <Mono :v="t.id" /><a
-            v-if="t.tx_url"
-            class="ext"
-            :href="t.tx_url"
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Open in explorer"
-            aria-label="Open in explorer"
-            ><Icon name="external"
-          /></a>
-          <button
-            class="small link"
-            title="Stop tracking it (nothing happens on chain)"
-            @click="run(() => store.queueForgetInFlight(t.id))"
-          >
-            forget
-          </button>
-        </li>
-      </ul>
     </template>
     <!-- Only what applies: nothing queued, nothing to submit or clear. -->
     <div v-if="q.open_rows.length || q.actions.length" class="row">
@@ -234,25 +207,15 @@ import Info from "../components/Info.vue";
         to submit.
       </small>
     </div>
-    <div v-if="submitting.steps.length" class="progress" role="status">
-      <ol>
-        <li v-for="(p, i) in submitting.steps" :key="i" :class="{ err: p.bad }">
-          {{ p.line }}
-        </li>
-      </ol>
-      <p v-if="submitting.busy" class="dim">
-        Working until it is final: this can take a few minutes. Keep this page
-        open.
-      </p>
-    </div>
+    <p v-if="submitting.busy" class="dim" role="status">
+      {{ t("tx.queue.working") }}
+    </p>
   </section>
 
   <section v-if="cfg.provider_mode">
     <h2>
       Provider: claim
-      <Info
-        text="Claim queues whichever of Sub or Settle is legal; Sub and Settle force one. Amounts here are the IOU's base units."
-      />
+      <Info :text="t('tx.claim.help')" />
     </h2>
     <div class="row">
       <select v-model="kind">
@@ -270,13 +233,30 @@ import Info from "../components/Info.vue";
     <details>
       <summary>Claim many</summary>
       <Help>
-        One per line: keytag,tx_oref,amount,signature (leave tx_oref empty to
-        look it up).
+        {{ t("tx.claim.many") }}
       </Help>
       <textarea v-model="many" rows="5"></textarea>
       <button @click="run(() => reportClaims(J(store.claimMany(many))))">
         Queue all
       </button>
     </details>
+  </section>
+
+  <section>
+    <h2>
+      In flight
+      <Info :text="t('tx.inFlight.help')" />
+    </h2>
+    <p v-if="!tv.in_flight.length" class="dim">{{ t("tx.inFlight.empty") }}</p>
+    <TxList v-else :rows="tv.in_flight" />
+  </section>
+
+  <section>
+    <h2>
+      History
+      <Info :text="t('tx.history.help')" />
+    </h2>
+    <p v-if="!tv.history.length" class="dim">{{ t("tx.history.empty") }}</p>
+    <TxList v-else :rows="tv.history" />
   </section>
 </template>

@@ -27,7 +27,7 @@ fn main() {
     );
 
     let address = subbit_tx::validator::address(
-        cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+        cardano_sdk::NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
         None,
     );
     let datum = minicbor::to_vec(channel.datum()).expect("encode datum");

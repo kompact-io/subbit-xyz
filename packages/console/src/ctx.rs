@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 
 use cardano_sdk::{Address, Credential, Hash, Input, NetworkId, Output, address::kind};
 use floe_dto_http::query::Utxo;
@@ -79,26 +80,6 @@ pub struct ActionRow {
     pub live: bool,
 }
 
-/// A submitted tx not yet seen on chain.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct InFlightRow {
-    pub id: String,
-    pub tx_url: Option<String>,
-}
-
-/// Everything staged and in flight, in one view.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct QueueView {
-    pub opens: BTreeMap<String, Open>,
-    pub open_rows: Vec<OpenRow>,
-    /// Add, Close, Elapse, End, Sub, Settle.
-    pub actions: Vec<ActionRow>,
-    /// Built and submitted, not yet confirmed.
-    pub in_flight: Vec<Hash<32>>,
-    pub in_flight_rows: Vec<InFlightRow>,
-    pub ready: bool,
-}
-
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Ctx {
     keyring: Keyring,
@@ -118,9 +99,15 @@ pub struct Ctx {
     assets: crate::Assets,
     #[serde(default)]
     metas: crate::channels::meta::ChannelMetas,
+    /// Final and refused txs, newest first, at most `HISTORY_CAP`.
+    #[serde(default)]
+    history: VecDeque<crate::TxRecord>,
     /// Last Floe fetch. Session-only.
     #[serde(skip)]
     live: Option<Vec<Utxo>>,
+    /// Known providers' published reference scripts, unspent, from the same fetch as `live`.
+    #[serde(skip)]
+    references: Vec<Utxo>,
     /// What `lineage()` reads, in either mode. Not stored: hosts carry it via
     /// `sync_state_export`/`sync_state_import`.
     #[serde(skip)]
@@ -325,7 +312,7 @@ impl Ctx {
     fn edit<R>(&mut self, f: impl FnOnce(&mut Queue) -> R) -> R {
         let (r, events) = self.lifecycle.edit(f);
         for event in events {
-            tracing::debug!(event = %event.log(), "lifecycle");
+            event.emit();
         }
         r
     }
@@ -342,6 +329,10 @@ impl Ctx {
     /// 0 before the first sighting.
     pub fn lifecycle_tip(&self) -> u64 {
         self.lifecycle.tip()
+    }
+
+    pub(crate) fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
     }
 
     pub(crate) fn lifecycle_mut(&mut self) -> &mut Lifecycle {
@@ -367,10 +358,17 @@ impl Ctx {
 
     /// The queue is long-lived and owns replacing them (`Queue::replace_utxos`).
     pub fn queue_refresh_txos(&mut self, network: &str, utxos: impl IntoIterator<Item = Utxo>) {
-        let network_parameters =
+        let network_parameters = if network == crate::config::DEVNET_NETWORK {
+            // Never build private-network transactions with public parameters.
+            let Some(profile) = self.config.devnet.as_ref() else {
+                return;
+            };
+            profile.parameters.clone()
+        } else {
             subbit_tx::NetworkParameters::for_network(network).unwrap_or_else(|_| {
                 subbit_tx::NetworkParameters::for_network("preprod").expect("preprod always parses")
-            });
+            })
+        };
         let map: BTreeMap<_, _> = utxos
             .into_iter()
             .filter_map(|utxo| crate::floe::to_input_output(&utxo).ok())
@@ -609,6 +607,23 @@ impl Ctx {
         Ok(())
     }
 
+    pub fn config_set_devnet(
+        &mut self,
+        floe: String,
+        index: String,
+        profile: crate::config::Devnet,
+    ) {
+        self.edit(|q| {
+            q.settings_mut()
+                .set_network_parameters(profile.parameters.clone());
+        });
+        self.config.devnet = Some(profile);
+        self.config.network = crate::config::DEVNET_NETWORK.to_string();
+        self.config.floe_url = floe;
+        self.config.index_url = index;
+        self.sync_reset();
+    }
+
     /// The held view is dropped: it belongs to the old index.
     pub fn config_set_index(&mut self, url: String) {
         self.config.index_url = url.trim().to_string();
@@ -817,6 +832,17 @@ impl Ctx {
         Ok(subbit_stamp::StampSetup::new(key.to_bytes(), tag))
     }
 
+    /// `stamp_setup` from a keytag: the IOU key's 64 hex chars, then the tag's hex.
+    pub fn stamp_setup_for_keytag(&self, keytag: &str) -> Result<subbit_stamp::StampSetup, Error> {
+        let bad = |why: String| Error::Key(format!("keytag {keytag:?}: {why}"));
+        let (key, tag) = keytag
+            .split_at_checked(64)
+            .ok_or_else(|| bad("shorter than an IOU key".into()))?;
+        let key: VerifyingKey = key.parse().map_err(|e| bad(format!("{e}")))?;
+        let tag = Tag::from(hex::decode(tag).map_err(|e| bad(e.to_string()))?);
+        self.stamp_setup(&key, tag)
+    }
+
     /// Usually one; a keytag can recur under another consumer, provider or close period.
     pub fn channels_with_keytag(
         &self,
@@ -848,21 +874,16 @@ impl Ctx {
         serde_json::from_value(base).map_err(bad)
     }
 
-    /// Unix ms. Channel txos are post-Shelley (1s slots), so `slot + offset`,
-    /// the offset from the network's `posix_to_slot`.
+    /// Unix ms, using the network's own slot length and time origin.
     fn slot_clock(&self) -> Result<impl Fn(u64) -> u64, Error> {
-        let network = cardano_sdk::Network::try_from(self.config.network.as_str())
-            .map_err(|e| Error::Network(e.to_string()))?;
-        let params = cardano_sdk::ProtocolParameters::from(network);
-        let t0 = 1_700_000_000u64; // any post-Shelley moment
-        let offset = t0 as i64 - params.posix_to_slot(std::time::Duration::from_secs(t0)) as i64;
-        Ok(move |slot: u64| ((slot as i64 + offset) as u64) * 1000)
+        let params = self.config.network_parameters()?.protocol_parameters;
+        Ok(move |slot: u64| u64::from(params.slot_to_posix(slot.into())))
     }
 
     // --- Floe + index snapshots ----------------------------------------
 
-    /// The live txos at every whitelisted validator, loaded into the queue.
-    /// Returns the count. Lineage is `refresh_lineage`.
+    /// The live txos at every whitelisted validator, loaded into the queue, and the known
+    /// providers' reference scripts. Returns the live count. Lineage is `refresh_lineage`.
     pub async fn refresh(
         &mut self,
         backend: &mut impl floe_client::Backend,
@@ -871,14 +892,32 @@ impl Ctx {
         if validators.is_empty() {
             validators.insert(subbit_tx::VALIDATOR.hash);
         }
+        let floe = |e: floe_client::Error| Error::Floe(e.to_string());
         let live = crate::discover_live(backend, &validators)
             .await
-            .map_err(|e| Error::Floe(e.to_string()))?;
+            .map_err(floe)?;
+        self.references = crate::read_unspent(backend, self.reference_keys())
+            .await
+            .map_err(floe)?;
         let n = live.len();
         let network = self.config.network.clone();
         self.queue_refresh_txos(&network, live.clone());
         self.live = Some(live);
         Ok(n)
+    }
+
+    /// Where each known provider says its reference script is (`Terms::reference_script`).
+    fn reference_keys(&self) -> Vec<floe_dto_http::query::TxoRef> {
+        self.providers
+            .iter()
+            .filter_map(|(_, e)| e.terms.as_ref()?.reference_script)
+            .filter_map(|r| {
+                Some(floe_dto_http::query::TxoRef {
+                    hash: r.tx_hash.to_bytes(),
+                    index: u16::try_from(r.index).ok()?,
+                })
+            })
+            .collect()
     }
 
     /// Copies out what the fetch needs so the `Ctx` isn't borrowed while it
@@ -904,8 +943,10 @@ impl Ctx {
             floe_url: self.config.floe_url.clone(),
             validators: self.whitelist.hashes().clone(),
             want_live: live,
+            reference_keys: self.reference_keys(),
             lineage,
             live: None,
+            references: Vec::new(),
             error: None,
         })
     }
@@ -924,6 +965,7 @@ impl Ctx {
             let network = self.config.network.clone();
             self.queue_refresh_txos(&network, live.clone());
             self.live = Some(live);
+            self.references = job.references;
         }
         self.follower = job.lineage.into_follower();
         match job.error {
@@ -1044,9 +1086,21 @@ impl Ctx {
             .sent_ids()
             .filter(|h| seen.contains(&h.to_string()))
             .collect();
-        for id in &ids {
+        let steps: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let batch = self.lifecycle.queue().in_flight_batch(id);
+                batch.map(|b| crate::tx::steps_of(b, self.lifecycle.queue()))
+            })
+            .collect();
+        for (id, steps) in ids.iter().zip(steps) {
             if let Some(e) = self.lifecycle.finalize_seen(*id) {
-                tracing::debug!(event = %e.log(), "lifecycle");
+                e.emit();
+                self.record_history([crate::TxRecord::new(
+                    *id,
+                    steps.unwrap_or_default(),
+                    crate::Outcome::Final,
+                )]);
             }
         }
         ids.len()
@@ -1057,7 +1111,7 @@ impl Ctx {
         self.editable()?;
         let event = self.lifecycle.finalize_seen(id);
         if let Some(e) = &event {
-            tracing::debug!(event = %e.log(), "lifecycle");
+            e.emit();
         }
         Ok(event.is_some())
     }
@@ -1079,7 +1133,9 @@ impl Ctx {
             config: self.config.clone(),
             assets: self.assets.clone(),
             metas: self.metas.clone(),
+            history: self.history.clone(),
             live: self.live.clone(),
+            references: self.references.clone(),
             follower: subbit_index_client::Follower::new(),
             local: crate::refresh::LocalIndex::default(),
             sync_epoch: self.sync_epoch,
@@ -1093,6 +1149,7 @@ impl Ctx {
     pub fn submit_finish(&mut self, work: Ctx) {
         self.submitting = false;
         self.lifecycle = work.lifecycle;
+        self.history = work.history;
         self.live = work.live;
         self.landed.extend(work.landed);
     }
@@ -1118,11 +1175,17 @@ impl Ctx {
 
     /// The index URL, or the Floe URL and network.
     fn sync_key(&self) -> String {
-        match self.lineage_source() {
+        let source = match self.lineage_source() {
             LineageSource::Index => self.config.index_url.trim().to_string(),
             LineageSource::Floe => {
                 format!("{} {}", self.config.floe_url.trim(), self.config.network)
             }
+        };
+        match &self.config.devnet {
+            Some(profile) if self.config.network == crate::config::DEVNET_NETWORK => {
+                format!("{source} {}", profile.scope)
+            }
+            _ => source,
         }
     }
 
@@ -1202,6 +1265,7 @@ impl Ctx {
     /// From the last snapshot: a known provider's published one first, else our own.
     pub fn resolve_reference(&mut self) -> Result<crate::ReferenceSource, Error> {
         let live: Vec<Utxo> = self.live.clone().ok_or(Error::NotFetched)?;
+        let published: Vec<Utxo> = self.references.iter().chain(&live).cloned().collect();
         let candidates: Vec<(String, subbit_l2_dto::Terms)> = self
             .providers
             .iter()
@@ -1209,7 +1273,7 @@ impl Ctx {
             .collect();
         for (label, terms) in candidates {
             if self
-                .queue_set_reference_utxo_from_terms(&terms, &live)
+                .queue_set_reference_utxo_from_terms(&terms, &published)
                 .is_ok()
             {
                 return Ok(crate::ReferenceSource::Provider(label));
@@ -1365,10 +1429,10 @@ impl Ctx {
             .count()
     }
 
-    fn action_rows(&self) -> Vec<ActionRow> {
+    fn action_rows(&self, lifecycle: &Lifecycle) -> Vec<ActionRow> {
         use subbit_tx::queue::Ref;
-        let channels = self.lifecycle.queue().channels();
-        self.lifecycle
+        let channels = lifecycle.queue().channels();
+        lifecycle
             .queue()
             .wants()
             .iter()
@@ -1394,9 +1458,8 @@ impl Ctx {
             .collect()
     }
 
-    pub fn queue_view(&self) -> QueueView {
-        let open_rows = self
-            .lifecycle
+    fn queue_section(&self, lifecycle: &Lifecycle) -> crate::QueueSection {
+        let open_rows = lifecycle
             .queue()
             .opens()
             .iter()
@@ -1414,25 +1477,108 @@ impl Ctx {
                 }
             })
             .collect();
-        QueueView {
-            opens: self.lifecycle.queue().opens().clone(),
+        crate::QueueSection {
             open_rows,
-            actions: self.action_rows(),
-            in_flight: self.lifecycle.sent_ids().collect(),
-            in_flight_rows: self
-                .lifecycle
-                .sent_ids()
-                .map(|h| InFlightRow {
-                    id: h.to_string(),
-                    tx_url: self
-                        .config
-                        .display
-                        .explorer
-                        .tx_url(&self.config.network, &h.to_string()),
-                })
-                .collect(),
-            ready: self.lifecycle.queue().has_staged(),
+            actions: self.action_rows(lifecycle),
+            ready: lifecycle.queue().has_staged(),
         }
+    }
+
+    // --- Tx tab -----------------------------------------------------------
+
+    /// Queue, in flight, history. `tz_offset_min`: viewer's minutes east of UTC.
+    pub fn tx_view(&self, tz_offset_min: i32) -> crate::TxView {
+        self.tx_view_of(&self.lifecycle, &[], tz_offset_min)
+    }
+
+    /// For a `lifecycle` lent out of `self` (a running submit): `recent` are the records it has
+    /// made since (oldest first), not yet in `history`.
+    pub(crate) fn tx_view_of(
+        &self,
+        lifecycle: &Lifecycle,
+        recent: &[crate::TxRecord],
+        tz_offset_min: i32,
+    ) -> crate::TxView {
+        let history = recent
+            .iter()
+            .rev()
+            .chain(&self.history)
+            .take(crate::HISTORY_CAP);
+        self.tx_rows(lifecycle, tz_offset_min).view(
+            self.queue_section(lifecycle),
+            lifecycle.queue(),
+            &lifecycle.txs(),
+            history,
+        )
+    }
+
+    fn tx_rows(&self, lifecycle: &Lifecycle, tz_offset_min: i32) -> crate::tx::Rows<'_> {
+        crate::tx::Rows {
+            assets: &self.assets,
+            display: &self.config.display,
+            network: &self.config.network,
+            finality_depth: self.config.finality_depth,
+            tip: lifecycle
+                .tip()
+                .max(self.follower.ledger_tip().map_or(0, |t| t.height)),
+            tz_offset_min,
+        }
+    }
+
+    /// An in-flight or history tx by id.
+    pub fn tx_detail(&self, id: &str, tz_offset_min: i32) -> Result<crate::TxRow, Error> {
+        let rows = self.tx_rows(&self.lifecycle, tz_offset_min);
+        let queue = self.lifecycle.queue();
+        if let Some(tx) = self.lifecycle.txs().iter().find(|t| t.id.to_string() == id) {
+            return Ok(rows.in_flight(tx, &crate::tx::steps_of(&tx.batch, queue)));
+        }
+        self.history
+            .iter()
+            .find(|r| r.id.to_string() == id)
+            .map(|r| rows.record(r))
+            .ok_or_else(|| Error::UnknownTx(id.to_string()))
+    }
+
+    /// Staged plus in flight: the Tx tab's count, without building rows.
+    pub fn tx_count(&self) -> usize {
+        let queue = self.lifecycle.queue();
+        queue.opens().len() + queue.wants().len() + queue.in_flight_ids().count()
+    }
+
+    pub fn channel_txs(&self, keytag: &str, tz_offset_min: i32) -> crate::ChannelTxs {
+        crate::ChannelTxs {
+            queued: self
+                .in_flight_by_keytag()
+                .get(keytag)
+                .is_some_and(|f| f.queued),
+            txs: self.channel_tx_rows(keytag, tz_offset_min),
+        }
+    }
+
+    fn channel_tx_rows(&self, keytag: &str, tz_offset_min: i32) -> Vec<crate::TxRow> {
+        let rows = self.tx_rows(&self.lifecycle, tz_offset_min);
+        let queue = self.lifecycle.queue();
+        let flying = self.lifecycle.txs().into_iter().filter_map(|tx| {
+            let steps = crate::tx::steps_of(&tx.batch, queue);
+            steps
+                .iter()
+                .any(|s| s.keytag == keytag)
+                .then(|| rows.in_flight(&tx, &steps))
+        });
+        let done = self
+            .history
+            .iter()
+            .filter(|r| r.steps.iter().any(|s| s.keytag == keytag))
+            .map(|r| rows.record(r));
+        flying.chain(done).collect()
+    }
+
+    /// Oldest first; the newest end up first, `HISTORY_CAP` kept.
+    pub(crate) fn record_history(&mut self, records: impl IntoIterator<Item = crate::TxRecord>) {
+        for r in records {
+            self.history.push_front(r);
+        }
+        self.history.truncate(crate::HISTORY_CAP);
     }
 
     // --- Embedded wallet --------------------------------------------------
@@ -1523,7 +1669,7 @@ mod tests {
     fn own_utxos(with_script: bool) -> BTreeMap<Input, Output> {
         let address: cardano_sdk::Address<cardano_sdk::address::kind::Any> =
             cardano_sdk::Address::new(
-                cardano_sdk::NetworkId::from(cardano_sdk::Network::Preprod),
+                cardano_sdk::NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
                 cardano_sdk::Credential::from_key(Hash::<28>::from([3u8; 28])),
             )
             .into();
@@ -1601,9 +1747,9 @@ mod tests {
                 is_tag_unicode: false,
             })
             .unwrap();
-        let view = ctx.queue_view();
-        assert_eq!(view.opens.len(), 1);
-        assert!(view.opens.contains_key(&keytag));
+        let view = ctx.tx_view(0).queue;
+        assert_eq!(view.open_rows.len(), 1);
+        assert_eq!(view.open_rows[0].keytag, keytag);
         assert!(view.ready);
     }
 
@@ -1646,7 +1792,7 @@ mod tests {
             is_tag_unicode: false,
         })
         .unwrap();
-        let row = &ctx.queue_view().open_rows[0];
+        let row = &ctx.tx_view(0).queue.open_rows[0];
         assert_eq!(
             (row.amount_text.as_str(), row.close_period_text.as_str()),
             ("2 ada", "15m")
@@ -1669,11 +1815,11 @@ mod tests {
                 is_tag_unicode,
             })
             .unwrap();
-        assert_eq!(ctx.queue_view().open_rows[0].tag_text, "my-service");
+        assert_eq!(ctx.tx_view(0).queue.open_rows[0].tag_text, "my-service");
 
         ctx.channel_set_tag_unicode(&keytag, false);
         assert_eq!(
-            ctx.queue_view().open_rows[0].tag_text,
+            ctx.tx_view(0).queue.open_rows[0].tag_text,
             hex::encode("my-service")
         );
         ctx.channel_set_tag_unicode(&keytag, true);
@@ -1715,7 +1861,8 @@ mod tests {
         assert!(!ctx.tag_overridden(&a) && !ctx.tag_overridden(&b));
         let texts = |ctx: &Ctx| {
             let mut v: Vec<String> = ctx
-                .queue_view()
+                .tx_view(0)
+                .queue
                 .open_rows
                 .into_iter()
                 .map(|r| r.tag_text)
@@ -1812,6 +1959,46 @@ mod tests {
         assert!(!ctx.config().display.tags_as_text);
         assert!(ctx.tag_as_text("kt") && ctx.tag_overridden("kt"));
         assert!(!ctx.tag_as_text("other"));
+    }
+
+    #[test]
+    fn devnet_profile_survives_save_and_refresh() {
+        use crate::config::{DEVNET_NETWORK, Devnet};
+
+        let mut ctx = Ctx::default();
+        assert!(
+            ctx.config_set_floe("http://floe".into(), DEVNET_NETWORK.into())
+                .is_err()
+        );
+        let parameters = subbit_tx::NetworkParameters {
+            network_id: NetworkId::TESTNET,
+            protocol_parameters: cardano_sdk::ProtocolParameters::default()
+                .with_start_time(1796752227043u64.into())
+                .with_first_shelley_slot(0.into())
+                .with_slot_length_ms(100u64.into()),
+            forecast_horizon: subbit_core::Duration::from_secs(6),
+        };
+        ctx.config_set_devnet(
+            "http://floe".into(),
+            "http://index".into(),
+            Devnet {
+                scope: "first-run".into(),
+                parameters,
+            },
+        );
+        let mut ctx: Ctx = serde_json::from_slice(&serde_json::to_vec(&ctx).unwrap()).unwrap();
+        assert_eq!(ctx.sync_key(), "http://index first-run");
+        assert_eq!(ctx.config().l2_network(), subbit_l2_dto::Network::Devnet);
+        assert_eq!(ctx.config().network_id().unwrap(), NetworkId::TESTNET);
+        assert_eq!(ctx.slot_clock().unwrap()(2), 1796752227243);
+        ctx.queue_refresh_txos(DEVNET_NETWORK, []);
+        let params = &ctx
+            .lifecycle
+            .queue()
+            .settings()
+            .network_parameters()
+            .protocol_parameters;
+        assert_eq!(u64::from(params.slot_length_ms()), 100);
     }
 
     #[test]
@@ -1934,9 +2121,11 @@ mod tests {
     }
 
     fn validator_utxo(tx_hash: [u8; 32], index: u32) -> Utxo {
-        let address: Address<kind::Any> =
-            subbit_tx::validator::address(NetworkId::from(cardano_sdk::Network::Preprod), None)
-                .into();
+        let address: Address<kind::Any> = subbit_tx::validator::address(
+            NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
+            None,
+        )
+        .into();
         Utxo {
             txo_ref: floe_dto_http::query::TxoRef {
                 hash: tx_hash,
@@ -1973,7 +2162,9 @@ mod tests {
             close_period: Duration::from_secs(900),
             confirmation_depth: 3,
             min_iou_amount: 500,
-            catalog: subbit_l2_dto::Catalog { resources: vec![] },
+            catalog: subbit_l2_dto::Catalog {
+                resources: BTreeMap::new(),
+            },
             reference_script: output_ref,
         }
     }

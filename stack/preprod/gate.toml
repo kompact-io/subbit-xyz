@@ -12,10 +12,8 @@ network = "Preprod"
 provider = "e03467bab3f2463faa738e3f39e799f782831107ac5c261e8ce2b023"
 script = "6d8774631fece31d0c768afb960c9a8a9957f8a85fa31deae1159094"
 
-[terms.catalog]
-resources = [
-  [
-    "/{*rest}",
-    { cost = { Flat = 0 }, description = "Access to a metered resource", max_timeout_seconds = 60, mime_type = "application/octet-stream" },
-  ],
-]
+[terms.catalog.resources."/{*rest}"]
+cost = { Flat = 0 }
+description = "Access to a metered resource"
+max_timeout_seconds = 60
+mime_type = "application/octet-stream"

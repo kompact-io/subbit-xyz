@@ -38,14 +38,14 @@ impl Default for Config {
     /// Placeholder identity, edit before real use.
     fn default() -> Self {
         let account = crate::id::Config {
-            signing_key: [0; 32],
+            signing_key: subbit_core::Secret::new([0; 32]),
             tag: subbit_core::Tag::from(hex::decode("deadbeef").expect("valid hex")),
         };
         Self {
             cache: PathBuf::from("/tmp/subbit-state.cbor"),
             stamp: crate::Config::new(account, subbit_core::Duration::from_secs(3600)),
             catalog: CatalogDto {
-                resources: vec![(
+                resources: std::collections::BTreeMap::from([(
                     "/{*rest}".to_string(),
                     subbit_l2_dto::ResourceInfo {
                         cost: subbit_l2_dto::Cost::Flat(0),
@@ -56,7 +56,7 @@ impl Default for Config {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             auto_write: true,
         }

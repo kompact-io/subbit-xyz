@@ -1,8 +1,19 @@
 <script setup>
+import { t } from "./text.js";
 import { computed } from "vue";
-import { nav, host, prefs, update, view, goSettings, J } from "./engine.js";
+import {
+  nav,
+  host,
+  prefs,
+  update,
+  view,
+  goSettings,
+  J,
+  stamp,
+} from "./engine.js";
 import Channels from "./views/Channels.vue";
-import Queue from "./views/Queue.vue";
+import Tx from "./views/Tx.vue";
+import TxPage from "./views/TxPage.vue";
 import Log from "./views/Log.vue";
 import Floe from "./settings/Floe.vue";
 import { health } from "./health.js";
@@ -25,14 +36,14 @@ import ChannelPage from "./views/ChannelPage.vue";
 
 const tabs = computed(() => [
   "channels",
-  "queue",
+  "tx",
   ...(prefs.showLogs ? ["log"] : []),
   "settings",
 ]);
 const icons = {
   settings: "settings",
   channels: "list",
-  queue: "inbox",
+  tx: "send",
   log: "log",
   connections: "globe",
   mode: "sliders",
@@ -58,15 +69,12 @@ const sections = {
 const useViews = {
   channels: Channels,
   channel: ChannelPage,
-  queue: Queue,
+  tx: Tx,
   log: Log,
 };
 
 const cfg = view((s) => J(s.configJson()));
-const queued = view((s) => {
-  const q = J(s.queueJson());
-  return q.open_rows.length + q.actions.length;
-});
+const queued = view((s) => s.txCount());
 const hostName = computed(() => {
   try {
     return new URL(cfg.value.floe_url).host;
@@ -76,14 +84,15 @@ const hostName = computed(() => {
 });
 const STATE = {
   none: "not configured",
+  off: "off",
   checking: "checking…",
   ok: "ok",
   ko: "failing",
 };
-const since = (at) => (at ? ` (${new Date(at).toLocaleTimeString()})` : "");
+const since = (at) => (at ? ` (${stamp(at)})` : "");
 const conns = computed(() => {
   const c = cfg.value;
-  const t = (name, what) => {
+  const line = (name, what) => {
     const h = health[name];
     return `${what}: ${STATE[h.state]}${since(h.at)}${h.msg ? " — " + h.msg : ""}`;
   };
@@ -92,25 +101,25 @@ const conns = computed(() => {
       name: "floe",
       icon: "globe",
       go: "connections",
-      title: t("floe", `Floe ${hostName.value || ""} (${c.network})`),
+      title: line("floe", `Floe ${hostName.value || ""} (${c.network})`),
     },
     {
       name: "index",
       icon: "database",
       go: "connections",
-      title: t("index", "Index"),
+      title: line("index", "Index"),
     },
     {
       name: "providers",
       icon: "server",
       go: "providers",
-      title: t("providers", "Providers"),
+      title: line("providers", "Providers"),
     },
     {
       name: "wallet",
       icon: "wallet",
       go: "wallet",
-      title: t(
+      title: line(
         "wallet",
         `Wallet${host.session ? " " + (host.session.name ?? host.session.backend) : ""}`,
       ),
@@ -118,7 +127,11 @@ const conns = computed(() => {
   ].filter((x) => x.name !== "index" || c.index_url); // optional: unset, Floe stands in
 });
 const current = computed(() =>
-  nav.tab === "settings" ? sections[nav.section] : useViews[nav.tab],
+  nav.tab === "settings"
+    ? sections[nav.section]
+    : nav.tab === "tx" && nav.tx
+      ? TxPage
+      : useViews[nav.tab],
 );
 const cap = (n) => n[0].toUpperCase() + n.slice(1);
 </script>
@@ -154,14 +167,13 @@ const cap = (n) => n[0].toUpperCase() + n.slice(1);
     :data-mode="nav.tab === 'settings' ? 'settings' : 'use'"
   >
     <p v-if="update.ready" class="banner update" role="status">
-      A new version is available.
+      {{ t("app.update") }}
       <button class="small primary" @click="update.apply()">
         Reload to update
       </button>
     </p>
     <p v-if="host.sessionOnly" class="banner warn" role="status">
-      Session only: nothing is being saved. Export a backup before you close
-      this tab.
+      {{ t("app.sessionOnly") }}
     </p>
     <p
       v-else-if="host.persistWarning && host.persist !== 'granted'"
@@ -170,11 +182,10 @@ const cap = (n) => n[0].toUpperCase() + n.slice(1);
     >
       {{
         host.persist === "unsupported"
-          ? "This browser cannot promise to keep your data."
-          : "This browser did not agree to keep your data permanently."
+          ? t("app.persistUnsupported")
+          : t("app.persistDenied")
       }}
-      It may be cleared when space is low or after a long time unused, keys
-      included.
+      {{ t("app.persistRisk") }}
       <button class="small" @click="goSettings('data')">Back up now</button>
       <button class="small" @click="host.persistWarning = false">
         Dismiss
@@ -212,12 +223,10 @@ const cap = (n) => n[0].toUpperCase() + n.slice(1);
         :aria-current="nav.tab === n ? 'page' : undefined"
         :aria-label="cap(n)"
         :title="cap(n)"
-        @click="nav.tab = n"
+        @click="((nav.tab = n), (nav.tx = null))"
       >
         <Icon :name="icons[n]" /><span class="lbl">{{ cap(n) }}</span
-        ><span v-if="n === 'queue' && queued" class="count">
-          ({{ queued }})</span
-        >
+        ><span v-if="n === 'tx' && queued" class="count"> ({{ queued }})</span>
       </button>
     </nav>
     <nav

@@ -234,12 +234,12 @@ fn tag_display_can_be_flipped_per_channel() {
     ]);
     let keytag = v["keytag"].as_str().unwrap();
     assert_eq!(
-        s.json(&["queue", "show"])["open_rows"][0]["tag_text"],
+        s.json(&["queue", "show"])["queue"]["open_rows"][0]["tag_text"],
         "my-service"
     );
     s.ok(&["tag", keytag, "off"]);
     assert_eq!(
-        s.json(&["queue", "show"])["open_rows"][0]["tag_text"],
+        s.json(&["queue", "show"])["queue"]["open_rows"][0]["tag_text"],
         hex_of("my-service")
     );
 }
@@ -264,7 +264,7 @@ fn amounts_take_base_units_or_the_symbol_and_refuse_ambiguity() {
     };
     assert!(open("5000000").status.success());
     assert!(open("5 ₳").status.success());
-    let rows = s.json(&["queue", "show"]);
+    let rows = s.json(&["queue", "show"])["queue"].clone();
     assert_eq!(rows["open_rows"].as_array().unwrap().len(), 2);
     assert_eq!(rows["open_rows"][0]["amount_text"], "5 ₳");
     assert_eq!(rows["open_rows"][1]["amount_text"], "5 ₳");
@@ -294,7 +294,7 @@ fn asset_classes_change_how_amounts_read() {
         "2 ada",
     ]);
     assert_eq!(
-        s.json(&["queue", "show"])["open_rows"][0]["amount_text"],
+        s.json(&["queue", "show"])["queue"]["open_rows"][0]["amount_text"],
         "2 ada"
     );
     assert!(
@@ -358,7 +358,7 @@ fn queued_open_can_be_dropped_and_cleared() {
     assert_eq!(s.json(&["queue", "drop-open", &keytag])["removed"], true);
     assert_eq!(s.json(&["queue", "drop-open", &keytag])["removed"], false);
     s.ok(&["queue", "clear"]);
-    assert_eq!(s.json(&["queue", "show"])["ready"], false);
+    assert_eq!(s.json(&["queue", "show"])["queue"]["ready"], false);
 }
 
 #[test]

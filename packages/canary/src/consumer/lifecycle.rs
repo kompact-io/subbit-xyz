@@ -83,15 +83,17 @@ mod tests {
     use subbit_core::{Duration, Hash28, Tag};
     use subbit_tx::step::{Can, Want};
 
+    use super::super::l1::AddPolicy;
     use super::super::{Dialect, Identity};
     use super::*;
 
     const IDLE: Spend = Spend {
         spent: 0,
         stopped: false,
+        insufficient_funds: false,
     };
 
-    fn lifecycle(add_amounts: Vec<u64>) -> Lifecycle {
+    fn lifecycle(amounts: Vec<u64>) -> Lifecycle {
         Lifecycle::new(
             Settings {
                 index: 0,
@@ -103,7 +105,7 @@ mod tests {
                 provider: Hash28::from([7u8; 28]),
                 close_period: Duration::from_secs(60),
             },
-            L1::new(100, add_amounts, 10),
+            L1::new(100, Some(AddPolicy::Simple { amounts })),
         )
     }
 
@@ -136,14 +138,10 @@ mod tests {
     }
 
     #[test]
-    fn a_live_channel_adds_once_its_balance_runs_low() {
+    fn a_live_channel_asks_l1() {
         let mut c = lifecycle(vec![50]);
-        let low = Spend {
-            spent: 95,
-            stopped: false,
-        };
         assert!(matches!(
-            c.run(channel(&[Can::Add], 100), low),
+            c.run(channel(&[Can::Add, Can::Close], 100), IDLE),
             Some(Request::Want(Want::Add { amount: 50 }))
         ));
     }

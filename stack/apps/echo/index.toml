@@ -1,0 +1,4 @@
+# subbit-index, Echo app: poll Floe every second, so a new channel shows up promptly. Layered
+# over the network's base (`stack/<network>/index.toml`).
+
+poll_interval_secs = 1

@@ -291,7 +291,7 @@ impl Db {
             (Err(_), true) => self.stats.flushes_immediate_err.inc(),
         }
         if let Err(e) = &result {
-            tracing::error!(error = %e, immediate, "buffer flush failed; entries kept for retry");
+            tracing::error!(error = %e, immediate, "buffer_flush_failed");
         }
         result
     }

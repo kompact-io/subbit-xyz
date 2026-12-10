@@ -46,7 +46,12 @@ fn ctx_with(buffer: BufferConfig) -> Ctx {
     Ctx::new(
         db,
         Arc::new(mac::Mac::new(mac::Key::default())),
-        Arc::new(Catalog::new(CatalogDto { resources: vec![] }).unwrap()),
+        Arc::new(
+            Catalog::new(CatalogDto {
+                resources: std::collections::BTreeMap::new(),
+            })
+            .unwrap(),
+        ),
         Arc::new(Terms {
             network: Network::Preprod,
             script: subbit_core::Hash28::from([0u8; 28]),
@@ -55,7 +60,9 @@ fn ctx_with(buffer: BufferConfig) -> Ctx {
             close_period: Duration::from_secs(900),
             confirmation_depth: 3,
             min_iou_amount: 0,
-            catalog: CatalogDto { resources: vec![] },
+            catalog: CatalogDto {
+                resources: std::collections::BTreeMap::new(),
+            },
             reference_script: None,
         }),
         Arc::new(crate::mutual::Unsupported),

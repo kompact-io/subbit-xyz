@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import { ref, computed } from "vue";
 import {
   nav,
@@ -6,9 +7,7 @@ import {
   store,
   view,
   run,
-  note,
   J,
-  short,
   entropy,
   JsConsole,
 } from "../engine.js";
@@ -17,7 +16,8 @@ import Modal from "../components/Modal.vue";
 const providers = view((s) => J(s.providersJson()).filter(([, e]) => e.terms));
 const ious = view((s) => J(s.iouEffectiveJson()));
 const consumers = view((s) => J(s.consumersEffectiveJson()));
-const provider = ref(nav.dialog?.provider ?? ""); // set by a link (link.js)
+// A link can choose the provider.
+const provider = ref(nav.dialog?.provider ?? "");
 const iou = ref("");
 const consumer = ref("");
 const amount = ref("");
@@ -44,7 +44,7 @@ const preview = computed(() => {
 const queue = async () => {
   const given = tag.value.trim();
   const t = given || JsConsole.newTag(entropy(8));
-  const keytag = store.value.queueOpen(
+  store.value.queueOpen(
     t,
     given ? tagUnicode.value : false,
     provider.value,
@@ -52,7 +52,6 @@ const queue = async () => {
     consumer.value || host.session?.vkh || undefined,
     store.value.parseOpenAmount(provider.value, amount.value),
   );
-  note(`queued open ${short(keytag)}`);
   nav.dialog = null;
 };
 const close = () => (nav.dialog = null);
@@ -63,7 +62,7 @@ import Info from "../components/Info.vue";
 <template>
   <Modal title="New channel" @close="close">
     <p v-if="!providers.length" class="dim">
-      Add a provider with terms first (Settings → Providers).
+      {{ t("newChannel.noProvider") }}
     </p>
     <label
       >Provider
@@ -102,9 +101,7 @@ import Info from "../components/Info.vue";
       ><input type="checkbox" v-model="tagUnicode" /> tag is text (else
       hex)</label
     >
-    <Info
-      text="A tag tells apart channels between the same two parties. Left empty, a random one is made."
-    />
+    <Info :text="t('newChannel.tagHelp')" />
     <p v-if="err" class="err">{{ err }}</p>
     <div class="row">
       <button @click="close">Cancel</button>

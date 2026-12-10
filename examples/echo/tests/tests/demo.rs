@@ -33,11 +33,11 @@ fn demo_catalog() -> Catalog {
         icon_url: None,
     };
     Catalog {
-        resources: vec![
+        resources: std::collections::BTreeMap::from([
             ("/{*rest}".to_string(), resource_info(Cost::Flat(FLAT_COST))),
             ("/echo/bytes".to_string(), resource_info(Cost::Bytes(BYTES))),
             ("/echo/custom".to_string(), resource_info(Cost::Custom(50))),
-        ],
+        ]),
     }
 }
 
@@ -63,7 +63,7 @@ fn client_config(
             cache,
             stamp: subbit_stamp::Config::new(
                 subbit_stamp::id::Config {
-                    signing_key: seed,
+                    signing_key: subbit_core::Secret::new(seed),
                     tag: subbit_core::Tag::from(tag.to_vec()),
                 },
                 subbit_core::Duration::from_secs(3600),

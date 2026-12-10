@@ -4,13 +4,8 @@
 # claim's and canary's env.
 set -euo pipefail
 
-configs() {
-  echo --config "stack/$STACK_NETWORK/$1.toml" --config "$STACK_SCENARIO_DIR/$1.toml"
-}
-# shellcheck disable=SC2046 # word splitting of `configs` is the point
-need=$(subbit-claim $(configs claim) fuel)
-# shellcheck disable=SC2046
-canary $(configs canary) fund \
+need=$(stack/bin/layered.sh claim subbit-claim fuel)
+stack/bin/layered.sh canary canary fund \
   --address "$(jq -er .address <<< "$need")" \
   --utxos "$(jq -er .utxos <<< "$need")" \
   --lovelace "$(jq -er .lovelace <<< "$need")"

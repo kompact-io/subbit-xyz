@@ -33,7 +33,7 @@ impl Verb {
 pub struct Kind(usize);
 
 impl Kind {
-    const LABELS: [(&'static str, &'static str); 14] = [
+    const LABELS: [(&'static str, &'static str); 15] = [
         ("ok", "ok"),
         ("challenge", "no_dialect"),
         ("decode", "decode"),
@@ -48,6 +48,7 @@ impl Kind {
         ("rejected", "insufficient_funds"),
         ("rejected", "rate_limited"),
         ("rejected", "mutual_not_supported"),
+        ("failed", "index_not_serving"),
     ];
     const COUNT: usize = Self::LABELS.len();
 
@@ -57,6 +58,7 @@ impl Kind {
             Outcome::Challenge(_) => 1,
             Outcome::Decode(_) => 2,
             Outcome::Failed(_) => 3,
+            Outcome::Unavailable(_) => 14,
             Outcome::Rejected(err, _) => match err {
                 Error::Other => 3,
                 Error::NoChannel => 4,
@@ -237,7 +239,7 @@ impl Metrics {
                 Some(counts)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "channel scan failed");
+                tracing::warn!(error = %e, "channel_scan_failed");
                 scan.as_ref().map(|(_, counts)| *counts)
             }
         }

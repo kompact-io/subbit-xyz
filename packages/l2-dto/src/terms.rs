@@ -57,7 +57,7 @@ mod tests {
             confirmation_depth: 3,
             min_iou_amount: 500,
             catalog: Catalog {
-                resources: vec![(
+                resources: std::collections::BTreeMap::from([(
                     "/{*rest}".to_string(),
                     crate::ResourceInfo {
                         cost: crate::Cost::Flat(1_000),
@@ -68,7 +68,7 @@ mod tests {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             reference_script: Some(OutputRef {
                 tx_hash: subbit_core::Hash32::from([3u8; 32]),

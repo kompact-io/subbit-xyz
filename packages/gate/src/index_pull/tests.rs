@@ -327,6 +327,43 @@ fn sync_errors_keep_the_view_and_staleness_stops_serving() {
     // Recovery: next good tick serves again.
     tick(&mut p, vec![resp(Some(point(50)), vec![], 50, 101, 100)]).unwrap();
     assert!(ctx.ready(stale).is_ok());
+
+    let body = ctx.render_metrics(Duration::from_secs(30));
+    for verb in ["spend", "refund"] {
+        assert!(body.contains(&format!(
+            "subbit_gate_requests_total{{verb=\"{verb}\",outcome=\"failed\",reason=\"index_not_serving\"}} 1\n"
+        )));
+    }
+}
+
+#[test]
+fn watch_reports_serving_transitions_only() {
+    let stale = Duration::from_millis(100);
+    let (_f, ctx) = gate(stale);
+    let mut p = Puller::new(ctx.clone(), None);
+    let mut w = Watch::default();
+    let down = || vec![Err(ClientError::Transport("down".into()))];
+    let up = |tip| vec![resp(Some(point(50)), vec![], 50, tip, 100)];
+
+    // First observation always reports, here "not serving" (never applied).
+    let t = tick(&mut p, down());
+    assert_eq!(w.observe(&t, ctx.serving()), Some(false));
+    let t = tick(&mut p, down());
+    assert_eq!(w.observe(&t, ctx.serving()), None);
+
+    let t = tick(&mut p, up(100));
+    assert_eq!(w.observe(&t, ctx.serving()), Some(true));
+    let t = tick(&mut p, up(101));
+    assert_eq!(w.observe(&t, ctx.serving()), None);
+
+    // Failing ticks within the staleness bound still serve.
+    let t = tick(&mut p, down());
+    assert_eq!(w.observe(&t, ctx.serving()), None);
+    std::thread::sleep(stale + Duration::from_millis(50));
+    let t = tick(&mut p, down());
+    assert_eq!(w.observe(&t, ctx.serving()), Some(false));
+    let t = tick(&mut p, up(102));
+    assert_eq!(w.observe(&t, ctx.serving()), Some(true));
 }
 
 #[test]

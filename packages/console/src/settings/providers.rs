@@ -60,7 +60,9 @@ impl ManualTerms {
             close_period: subbit_core::Duration::from_secs(self.close_period_secs),
             confirmation_depth: self.confirmation_depth,
             min_iou_amount: 0,
-            catalog: subbit_l2_dto::Catalog { resources: vec![] },
+            catalog: subbit_l2_dto::Catalog {
+                resources: BTreeMap::new(),
+            },
             reference_script: None,
         }
     }
@@ -152,7 +154,7 @@ mod tests {
             confirmation_depth: 3,
             min_iou_amount: 0,
             catalog: Catalog {
-                resources: vec![(
+                resources: BTreeMap::from([(
                     "/{*rest}".to_string(),
                     ResourceInfo {
                         cost: Cost::Flat(0),
@@ -163,7 +165,7 @@ mod tests {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             reference_script: None,
         }

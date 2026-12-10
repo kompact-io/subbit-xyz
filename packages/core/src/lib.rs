@@ -24,6 +24,9 @@ pub use tbs::Tbs;
 
 pub mod crypto;
 
+mod secret;
+pub use secret::Secret;
+
 mod parse_error;
 pub use parse_error::ParseError;
 

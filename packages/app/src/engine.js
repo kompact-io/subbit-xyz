@@ -1,5 +1,5 @@
 // The single seam between the UI and the wasm engine (`JsConsole`).
-// All logic lives in the engine; this module only owns the handles, the few
+// Allchannels | channel | tx | logic lives in the engine; this module only owns the handles, the few
 // bits of host state (wallet session, sync progress, event log) and `run`,
 // which every action goes through: it catches errors into a toast,
 // drains the engine's logs, saves the store, and bumps `tick` so every
@@ -19,6 +19,8 @@ import init, {
   JsWallet,
   decodeAddressVkh,
   fetchProviderTerms,
+  fmtDatetime,
+  fmtDuration,
   fmtShort,
 } from "../pkg/subbit_console.js";
 
@@ -26,6 +28,10 @@ await init();
 
 export { JsConsole, decodeAddressVkh };
 export const short = fmtShort;
+export const duration = (ms) => fmtDuration(BigInt(Math.round(ms))); // u64: a BigInt
+// The one time format: local 24 h with date and seconds.
+export const stamp = (ms = Date.now()) =>
+  fmtDatetime(ms, -new Date(ms).getTimezoneOffset());
 export const J = JSON.parse;
 // Randomness is the host's job; the engine's constructors take it as bytes.
 export const entropy = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -107,9 +113,10 @@ export const host = reactive({
 export const nav = reactive({
   tab: "channels", // channels | channel | queue | log | settings
   section: "connections", // within settings
-  list: {}, // the channels list's filters, order and page size (the route's query)
+  list: {}, // the channels list: scope, q, sort, rev, done, n (the route's query)
   channel: null, // the keytag on the channel page
   pick: null, // which channel, when several share that keytag (a row id)
+  tx: null, // the tx id on the tx page (tab "tx"); null: the Tx tab
   dialog: null, // { kind: "open" | "topup", row? }
 });
 
@@ -164,7 +171,7 @@ export const view = (fn) =>
 // a toast. Errors are toasts of kind "error".
 // The Log tab only (progress, say); `note` also toasts.
 export function log(msg, bad = false) {
-  logs.value.unshift({ at: new Date().toLocaleTimeString(), msg, bad });
+  logs.value.unshift({ at: stamp(), msg, bad });
 }
 export function note(msg, bad = false) {
   log(msg, bad);
@@ -225,7 +232,8 @@ function tickSoon() {
 const SESSION_KEY = "subbit-console.session";
 const readChoice = () => {
   try {
-    const c = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "null") ?? {};
+    const saved = localStorage.getItem(SESSION_KEY);
+    const c = JSON.parse(saved ?? "null") ?? {};
     // from before the choice held both: { backend: "cip30", key }
     if (c.backend === "cip30") return { active: "cip30", cip30: c.key ?? null };
     return { active: c.active ?? null, cip30: c.cip30 ?? null };
@@ -261,7 +269,7 @@ async function readWalletInfo() {
   if (!host.session || !wallet) return (host.walletInfo = null);
   try {
     host.walletInfo = J(await wallet.infoJson());
-    host.walletInfoAt = new Date().toLocaleTimeString();
+    host.walletInfoAt = stamp();
     report("wallet", true);
   } catch (e) {
     host.walletInfo = null;
@@ -274,11 +282,13 @@ async function readWalletInfo() {
 // tab's submit wallet, and remember it for next time.
 export const connectCip30 = (key) => serial(() => doConnectCip30(key));
 async function doConnectCip30(key) {
+  const cfg = J(store.value.configJson());
+  if (cfg.network === "testnet_42")
+    throw new Error("use the embedded wallet for the local devnet");
   const ext = window.cardano?.[key];
   if (!ext?.enable)
     throw new Error(`wallet "${key}" not found in this browser`);
   const api = await ext.enable();
-  const cfg = J(store.value.configJson());
   if (!store.value.walletNetworkOk(await api.getNetworkId()))
     throw new Error(`wallet is on the wrong network (Floe: ${cfg.network})`);
   const addr =
@@ -325,30 +335,29 @@ export const withWallet = (fn) =>
 // Submits the queue: a working copy goes to the wallet, which builds, signs,
 // submits and waits until final; the result is folded back. Queue edits are
 // refused meanwhile (the engine says so); everything else stays usable.
-// `submitting` follows it, whatever view is showing: each step the engine
-// reports, also logged; the outcome is a note (toast and log).
-export const submitting = reactive({ busy: false, steps: [] });
+// `submitting.txs` is the engine's live Tx view while it runs (the Tx tab
+// shows it); progress lines go to the log, the outcome is a note.
+export const submitting = reactive({ busy: false, txs: null });
+export const tzMin = () => -new Date().getTimezoneOffset();
 export const submitQueue = () =>
   withWallet(async (w) => {
     const s = store.value;
-    const step = (line, bad = false) => {
-      submitting.steps.push({ line, bad });
-      log(line, bad);
-    };
     submitting.busy = true;
-    submitting.steps = [];
+    submitting.txs = null;
     try {
-      const job = await w.submit(s.submitBegin(), (line) => step(line));
+      const job = await w.submit(s.submitBegin(), tzMin(), (line, txs) => {
+        if (line) log(line);
+        submitting.txs = J(txs);
+      });
       const hash = s.submitFinish(job);
-      submitting.steps.push({ line: `done: ${fmtShort(hash)} is final` });
       note(`submitted ${hash}: final`);
       return hash;
-    } catch (e) {
-      submitting.steps.push({ line: `failed: ${e?.message ?? e}`, bad: true });
-      throw e;
     } finally {
       submitting.busy = false;
+      submitting.txs = null;
       tick.value++;
+      // What it landed shows in the channel list.
+      refreshChannels();
     }
   });
 
@@ -576,8 +585,48 @@ export function attachSync() {
 // Starts a sync, or joins the one running (the worker folds them). Returns at
 // once: progress and rows arrive as they come.
 export function refreshChannels() {
+  pollDue = 0; // a manual refresh restarts the countdown
   postSync(true);
 }
+
+// --- Polling -----------------------------------------------------------------
+//
+// One timer, ticking each second, owns the whole schedule (`pollDue`, a
+// timestamp; 0 means "schedule at the next tick"). A poll is what Refresh does
+// plus the wallet's funds. Never while the page is hidden (on return it is
+// simply overdue, so it runs at once), never during a sync or a submit
+// (skipped; the next try is a full interval away), never over the first-run
+// and problem screens.
+export const pollStatus = reactive({ text: "" });
+let pollDue = 0;
+let pollEvery = 0; // the poll_secs `pollDue` was scheduled with
+function pollTick() {
+  if (host.firstRun || host.problem) return (pollStatus.text = "");
+  if (document.hidden) return;
+  const { display, floe_url } = J(store.value.configJson());
+  const secs = display.poll_secs;
+  if (!secs) {
+    pollDue = pollEvery = 0;
+    return (pollStatus.text = "polling off");
+  }
+  const now = Date.now();
+  if (pollDue && secs === pollEvery && now >= pollDue) {
+    if (floe_url && !sync.syncing && !submitting.busy) {
+      refreshChannels();
+      if (host.session) refreshWalletInfo();
+    }
+    pollDue = 0;
+  }
+  if (!pollDue || secs !== pollEvery) {
+    pollEvery = secs;
+    pollDue = now + secs * 1000;
+  }
+  pollStatus.text = `next poll in ${duration(Math.max(1000, pollDue - now))}`;
+}
+setInterval(pollTick, 1000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) pollTick();
+});
 
 export const goSettings = (section) => {
   nav.tab = "settings";
@@ -604,6 +653,17 @@ if (devStore)
     })
     .catch(() => {});
 
+// Replace the store with the served dev-store.json, and connect its embedded
+// key when it has one (Settings → Data and the setup wizard).
+export async function loadDevStore() {
+  if (!devStore) return;
+  const r = await fetch("./dev-store.json", { cache: "no-store" });
+  if (!r.ok) throw new Error(`dev-store.json: HTTP ${r.status}`);
+  replaceStore(new JsConsole(await r.text()));
+  note("loaded dev-store.json");
+  if (J(store.value.walletViewJson()).has_key) await connectEmbedded();
+}
+
 if (!J(initial.configJson()).floe_url) {
   nav.tab = "settings";
   nav.section = "connections";
@@ -628,11 +688,10 @@ defineCheck("floe", {
 });
 defineCheck("index", {
   configured: () => !!cfgNow().index_url,
-  probe: () =>
-    reachable(cfgNow().index_url.replace(/\/$/, "") + "/query/search-channels"),
+  probe: () => reachable(cfgNow().index_url.replace(/\/$/, "") + "/ping"),
 });
 defineCheck("providers", {
-  configured: () => J(store.value.providersJson()).length > 0,
+  configured: () => J(store.value.providersJson()).some(([, e]) => e.terms),
   probe: async () => {
     for (const [label, e] of J(store.value.providersJson()))
       await reachable(e.base_url).catch((err) => {

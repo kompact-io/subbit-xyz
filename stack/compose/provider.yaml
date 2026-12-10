@@ -1,0 +1,97 @@
+# Generated from nix/stack.nix by the nix-sync hook: do not edit.
+---
+processes:
+  config-check:
+    availability:
+      restart: 'no'
+    command: stack/bin/config-check.sh
+    depends_on:
+      chain-ready:
+        condition: process_completed_successfully
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/config-check.log
+  subbit-claim:
+    command: stack/bin/pin.sh providers stack/bin/layered.sh claim subbit-claim run
+    depends_on:
+      config-check:
+        condition: process_completed_successfully
+      subbit-gate:
+        condition: process_healthy
+    environment:
+    - SUBBIT_CLAIM_SERVER_ENDPOINT=http://127.0.0.1:7822/v1/a/channels
+    - SUBBIT_CLAIM_TELEMETRY__LISTEN=127.0.0.1:9824
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/subbit-claim.log
+    readiness_probe:
+      failure_threshold: 90
+      http_get:
+        host: 127.0.0.1
+        path: /health/ready
+        port: 9824
+      period_seconds: 2
+      timeout_seconds: 5
+  subbit-gate:
+    command: stack/bin/pin.sh providers stack/bin/layered.sh gate subbit-gate serve
+    depends_on:
+      config-check:
+        condition: process_completed_successfully
+      subbit-index:
+        condition: process_healthy
+    environment:
+    - SUBBIT_GATE_DB__DB_PATH=stack/.state/runs/current/gate.redb
+    - SUBBIT_GATE_INDEX__URL=http://127.0.0.1:7823
+    - SUBBIT_GATE_LISTEN=127.0.0.1:7822
+    - SUBBIT_GATE_METRICS__LISTEN=127.0.0.1:9822
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/subbit-gate.log
+    readiness_probe:
+      failure_threshold: 90
+      http_get:
+        host: 127.0.0.1
+        path: /health/ready
+        port: 7822
+      period_seconds: 2
+      timeout_seconds: 5
+  subbit-index:
+    command: stack/bin/pin.sh providers stack/bin/layered.sh index subbit-index run
+    depends_on:
+      config-check:
+        condition: process_completed_successfully
+    environment:
+    - SUBBIT_INDEX_LISTEN=127.0.0.1:7823
+    - SUBBIT_INDEX_TELEMETRY__LISTEN=127.0.0.1:9823
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/subbit-index.log
+    readiness_probe:
+      failure_threshold: 90
+      http_get:
+        host: 127.0.0.1
+        path: /health/ready
+        port: 9823
+      period_seconds: 2
+      timeout_seconds: 5
+version: '0.5'

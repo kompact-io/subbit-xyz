@@ -60,6 +60,7 @@ const mockResponse = fs.readFileSync(
 // A dev-store.json (what `dev-store.sh` writes) and a CIP-30 address, both made by the real CLI.
 const devStorePath = path.join(tmp, "dev.json");
 cli(devStorePath, "keyring", "generate", "zed", "--consumer", "--iou");
+cli(devStorePath, "wallet", "generate");
 const devStoreText = cli(devStorePath, "export");
 const walletStore = path.join(tmp, "wallet.json");
 cli(walletStore, "wallet", "generate");
@@ -294,7 +295,7 @@ window.T = {
   pick(scope, idx, v) { const s = scope.querySelectorAll('select')[idx]; const o = [...s.options].find((o) => o.value === v || o.textContent === v); if (!o) throw new Error('no option ' + v); s.value = o.value; s.dispatchEvent(new Event('change', { bubbles: true })); },
   check(scope, label, on = true) { const l = [...scope.querySelectorAll('label')].find((l) => l.textContent.includes(label)); l.querySelector('input').checked = on; l.querySelector('input').dispatchEvent(new Event('change', { bubbles: true })); },
   click(scope, text) { const b = this.btn(scope, text); if (!b) throw new Error('no button ' + text); if (b.disabled) throw new Error('button disabled: ' + text); b.click(); },
-  // Main tabs (Channels, Queue, Log, Settings) and, inside Settings, a second strip of sections.
+  // Main tabs (Channels, Tx, Log, Settings) and, inside Settings, a second strip of sections.
   tab(name) { const b = [...document.querySelectorAll('#tabs button')].find((b) => (b.getAttribute('aria-label') || '').toLowerCase() === name); if (!b) throw new Error('no tab ' + name); b.click(); },
   sub(name) { const b = [...document.querySelectorAll('#sections button')].find((b) => b.textContent.trim().toLowerCase() === name); if (!b) throw new Error('no section ' + name); b.click(); },
   mode: () => document.querySelector('.page').dataset.mode,
@@ -394,7 +395,7 @@ const dlg = (body) =>
   evaluate(
     `(() => { const s = T.dlg(); if (!s) throw new Error('no open dialog'); ${body} })()`,
   );
-const row1 = `T.sec('Channels').querySelector('tbody tr')`;
+const row1 = `T.sec('Channels').querySelector('tbody[data-lines] tr')`;
 
 // --- the tests ----------------------------------------------------------------
 
@@ -520,7 +521,7 @@ await test("loads cleanly in use mode: three tabs (Log included) and a cog Setti
   const tabs = await evaluate(
     `[...document.querySelectorAll('#tabs button')].map((b) => b.textContent.trim())`,
   );
-  expect(tabs.join() === "Channels,Queue,Log,Settings", `tabs: ${tabs}`);
+  expect(tabs.join() === "Channels,Tx,Log,Settings", `tabs: ${tabs}`);
   expect((await evaluate(`T.mode()`)) === "use", "starts in use mode");
   const gs = await evaluate(`T.sec('Getting started')?.textContent ?? ''`);
   expect(
@@ -590,8 +591,8 @@ await test("settings is a navbar tab with its own sections, read-only until you 
 
 await test("routing: the hash follows the app and the app follows the hash; Back walks back", async () => {
   const hash = () => evaluate(`location.hash`);
-  await use("queue");
-  expect((await hash()) === "#/queue", `queue: ${await hash()}`);
+  await use("tx");
+  expect((await hash()) === "#/tx", `tx: ${await hash()}`);
   await settings("keys");
   expect(
     (await hash()) === "#/settings/keys",
@@ -604,8 +605,8 @@ await test("routing: the hash follows the app and the app follows the hash; Back
   );
   await evaluate(`history.back()`);
   await waitFor(
-    `location.hash === '#/queue' && T.sec('Queue')`,
-    "Back again: the Queue tab",
+    `location.hash === '#/tx' && T.sec('Queue')`,
+    "Back again: the Tx tab",
   );
   await evaluate(`history.forward(); history.forward()`);
   await waitFor(
@@ -701,6 +702,35 @@ await test("show logs: on by default, a toggle in Display hides the Log tab, and
     `[...document.querySelectorAll('#tabs button')].some((b) => b.textContent.trim() === 'Log')`,
     "Log tab back",
   );
+});
+
+// The Display "Poll channels every" select: its labels and its chosen value.
+const pollSelect = `[...T.sec('Display').querySelectorAll('label')].find((l) => l.textContent.includes('Poll channels every')).querySelector('select')`;
+const pollSet = async (label) => {
+  await settings("display");
+  await evaluate(
+    `(() => { const s = ${pollSelect}; const o = [...s.options].find((o) => o.textContent.trim() === ${JSON.stringify(label)}); s.value = o.value; s.dispatchEvent(new Event('change', { bubbles: true })); })()`,
+  );
+  await waitFor(
+    `${pollSelect}.selectedOptions[0].textContent.trim() === ${JSON.stringify(label)}`,
+    `poll setting ${label}`,
+  );
+};
+
+await test("display: polling is off/15s/30s/1m/5m, 30s by default", async () => {
+  await settings("display");
+  expect(
+    (await evaluate(
+      `[...${pollSelect}.options].map((o) => o.textContent.trim()).join(',')`,
+    )) === "off,15s,30s,1m,5m",
+    "poll choices",
+  );
+  expect(
+    (await evaluate(`${pollSelect}.selectedOptions[0].textContent.trim()`)) ===
+      "30s",
+    "30s by default",
+  );
+  await pollSet("off"); // keeps the rest of the run free of background syncs
 });
 
 await test("settings: point Floe at the mock (one page)", async () => {
@@ -834,6 +864,34 @@ await test("providers: hand-entered terms are saved", async () => {
     `T.sec('Providers')?.textContent.includes('demo: https://p.example (terms known)')`,
     "provider listed",
   );
+  // Configured means: a provider with terms. Hand-entered ones count.
+  const title = `[...document.querySelectorAll('#conn button.conn')].find((b) => b.title.startsWith('Providers')).title`;
+  expect(
+    !(await evaluate(title)).includes("not configured"),
+    `providers status: ${await evaluate(title)}`,
+  );
+});
+
+await test("status: a check that is off says off, not not configured", async () => {
+  const tip = (name) =>
+    evaluate(
+      `[...document.querySelectorAll('#conn button.conn')].find((b) => b.title.startsWith(${JSON.stringify(name)})).title`,
+    );
+  await settings("connections");
+  await sec("Connections", `T.check(s, 'check on startup', false)`);
+  await goto(SITE);
+  await waitFor(`document.querySelector('#conn button.conn')`, "header");
+  await waitFor(
+    `document.querySelector('#conn button.conn.off')`,
+    "an off icon",
+  );
+  expect(
+    (await tip("Providers")).includes("Providers: off"),
+    await tip("Providers"),
+  );
+  expect((await tip("Floe")).includes(": off"), await tip("Floe"));
+  await settings("connections");
+  await sec("Connections", `T.check(s, 'check on startup', true)`);
 });
 
 await test("channels: refresh via mock Floe shows my channel with formatted amounts", async () => {
@@ -860,8 +918,8 @@ await test("channels: refresh via mock Floe shows my channel with formatted amou
   const row = await evaluate(`${row1}.innerText`);
   expect(row.includes("★") && row.includes("alice"), `mine + labelled: ${row}`);
   expect(
-    /Opened/.test(row) && /\b5\b/.test(row) && /0\s*ada/.test(row),
-    `state in columns, unit once (asset class): ${row}`,
+    /Opened/.test(row) && /\b5\s*ada/.test(row) && /0\s*ada/.test(row),
+    `state in columns, the unit on funds and subbed (asset class): ${row}`,
   );
   // Finality is implicit: only a not-yet-final row says "pending".
   expect(!row.includes("final"), `no finality text: ${row}`);
@@ -869,14 +927,49 @@ await test("channels: refresh via mock Floe shows my channel with formatted amou
   await shot("channels");
 });
 
-await test("channels: shows freshness, a state filter, and the wallet prompt", async () => {
+await test("polling: at 15s a sync happens without Refresh; off stops them", async () => {
+  await pollSet("15s");
+  await use("channels");
+  await waitFor(`!T.text().includes('fetching live')`, "no sync running");
+  await waitFor(`T.text().includes('next poll in')`, "countdown shown");
+  const before = mockHits;
+  const end = Date.now() + 40000;
+  while (mockHits === before && Date.now() < end)
+    await new Promise((r) => setTimeout(r, 500));
+  expect(mockHits > before, "mock Floe queried by a poll, no click");
+  await pollSet("off");
+  await use("channels");
+  await waitFor(`T.text().includes('polling off')`, "polling off shown");
+  await waitFor(`!T.text().includes('fetching live')`, "poll sync done");
+  const quiet = mockHits;
+  await new Promise((r) => setTimeout(r, 8000));
+  expect(mockHits === quiet, "no polls while off");
+});
+
+await test("channels: shows freshness, scope, search, groups, and the wallet prompt", async () => {
   const t = await text();
   expect(t.includes("last updated"), `freshness: ${t}`);
-  expect(/all 1/.test(t) && /Opened 1/.test(t), `state chips: ${t}`);
-  expect(/pending 0/.test(t) && /final 1/.test(t), `finality chips: ${t}`);
+  // Scope defaults to mine; the one mock channel is mine and open.
+  const scopes = await sec(
+    "Channels",
+    `return [...s.querySelectorAll('[aria-label=Scope] button')].map((b) => b.textContent.trim() + ':' + b.getAttribute('aria-pressed')).join()`,
+  );
   expect(
-    /sort/.test(t) && /Consumer/.test(t),
-    `sort control and sortable headers: ${t}`,
+    scopes === "mine:true,known:false,all on chain:false",
+    `scope control: ${scopes}`,
+  );
+  expect(
+    await sec("Channels", `return !!s.querySelector('input[type=search]')`),
+    "one search box",
+  );
+  const groups = await sec(
+    "Channels",
+    `return [...s.querySelectorAll('tbody.grp')].map((g) => g.textContent.trim()).join()`,
+  );
+  expect(groups === "open (1)", `empty groups are not shown: ${groups}`);
+  expect(
+    !/hidden by|Pending|pending \d/.test(t),
+    `no filter chips remain: ${t}`,
   );
   expect(t.includes("Getting started"), `getting-started card shown: ${t}`);
   expect(
@@ -892,10 +985,140 @@ await test("channels: shows freshness, a state filter, and the wallet prompt", a
     "step button jumps to Settings → Wallet",
   );
   await use("channels");
-  await evaluate(
-    `[...T.sec('Channels').querySelectorAll('.chips button')].find((b) => b.textContent.startsWith('Opened')).click()`,
+  await waitFor(row1, "the row is still listed");
+});
+
+// Type into the search box the way a person does.
+const searchFor = (q) =>
+  sec(
+    "Channels",
+    `const i = s.querySelector('input[type=search]'); i.value = ${JSON.stringify(q)}; i.dispatchEvent(new Event('input', { bubbles: true }))`,
   );
-  await waitFor(row1, "row under the Opened filter");
+
+await test("channels: scope buttons go in the route and widen the list", async () => {
+  await use("channels");
+  for (const [label, scope] of [
+    ["known", "known"],
+    ["all on chain", "all"],
+  ]) {
+    await sec("Channels", `T.click(s, ${JSON.stringify(label)})`);
+    await waitFor(
+      `location.hash.includes('scope=${scope}')`,
+      `scope=${scope} in the route`,
+    );
+    await waitFor(
+      `T.sec('Channels').querySelector('[aria-pressed=true]').textContent.trim() === ${JSON.stringify(label)}`,
+      `${label} is pressed`,
+    );
+    // mine ⊂ known ⊂ all: my channel stays.
+    await waitFor(row1, `my channel under ${label}`);
+  }
+  await sec("Channels", `T.click(s, 'mine')`);
+  await waitFor(`!location.hash.includes('scope=')`, "mine is the default");
+});
+
+await test("channels: a search that hides everything says so, and Clear search undoes it", async () => {
+  await use("channels");
+  await searchFor("zzz-no-such");
+  await waitFor(
+    `location.hash.includes('q=zzz-no-such')`,
+    "the search is in the route",
+  );
+  await waitFor(
+    `T.sec('Channels').textContent.includes('1 hidden by the search')`,
+    "the empty list names what hid the channel",
+  );
+  expect(
+    await evaluate(`!T.sec('Channels').querySelector('tbody[data-lines]')`),
+    "no rows",
+  );
+  await sec("Channels", `T.click(s, 'Clear search')`);
+  await waitFor(`!location.hash.includes('q=')`, "cleared from the route");
+  await waitFor(row1, "the row is back");
+  expect(
+    await sec(
+      "Channels",
+      `return s.querySelector('input[type=search]').value === ''`,
+    ),
+    "the box is empty again",
+  );
+  // A matching search keeps the row: tag text, hex and provider all count.
+  await searchFor("e2e");
+  await waitFor(`location.hash.includes('q=e2e')`, "route follows the box");
+  await waitFor(row1, "tag text matches");
+  await searchFor("");
+  await waitFor(
+    `!location.hash.includes('q=')`,
+    "empty search leaves the route",
+  );
+});
+
+await test("channels: header clicks sort, reverse, then return to the default", async () => {
+  await use("channels");
+  const th = (name) =>
+    `[...T.sec('Channels').querySelectorAll('th')].find((h) => h.textContent.trim().startsWith(${JSON.stringify(name)}))`;
+  const click = (name) =>
+    evaluate(`${th(name)}.querySelector('button').click()`);
+  const aria = (name) => evaluate(`${th(name)}.getAttribute('aria-sort')`);
+  expect((await aria("Tag")) === "none", "no sort by default");
+  await click("Tag");
+  await waitFor(`location.hash.includes('sort=tag')`, "sort=tag in the route");
+  expect(
+    (await aria("Tag")) === "ascending",
+    `ascending: ${await aria("Tag")}`,
+  );
+  expect((await aria("State")) === "none", "other headers stay unsorted");
+  await click("Tag");
+  await waitFor(`location.hash.includes('rev=1')`, "second click reverses");
+  expect((await aria("Tag")) === "descending", "descending");
+  await click("Tag");
+  await waitFor(
+    `!location.hash.includes('sort=') && !location.hash.includes('rev=')`,
+    "third click returns to the default order",
+  );
+  expect((await aria("Tag")) === "none", "default again");
+  await click("Recent");
+  await waitFor(`location.hash.includes('sort=recent')`, "recent sorts too");
+  await click("Recent");
+  await click("Recent");
+  await waitFor(`!location.hash.includes('sort=')`, "and clears");
+  const phoneSort = `T.sec('Channels').querySelector('.phone-sort')`;
+  expect(
+    await evaluate(`getComputedStyle(${phoneSort}).display === 'none'`),
+    "no sort select where the header shows",
+  );
+  // A phone has the same sort: the header is hidden, a select and a toggle stand in.
+  await cdp("Emulation.setDeviceMetricsOverride", {
+    width: 360,
+    height: 740,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  try {
+    expect(
+      await evaluate(`getComputedStyle(${phoneSort}).display !== 'none'`),
+      "sort select shown on a phone",
+    );
+    await evaluate(`(() => { const s = ${phoneSort}.querySelector('select');
+      s.value = 'provider'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await waitFor(
+      `location.hash.includes('sort=provider')`,
+      "the select sorts",
+    );
+    await waitFor(`${phoneSort}.querySelector('button')`, "direction toggle");
+    await evaluate(`${phoneSort}.querySelector('button').click()`);
+    await waitFor(`location.hash.includes('rev=1')`, "the toggle reverses");
+    await evaluate(`(() => { const s = ${phoneSort}.querySelector('select');
+      s.value = ''; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await waitFor(
+      `!location.hash.includes('sort=') && !location.hash.includes('rev=')`,
+      "back to the default",
+    );
+  } finally {
+    await cdp("Emulation.clearDeviceMetricsOverride");
+    await new Promise((r) => setTimeout(r, 300));
+  }
 });
 
 await test("mobile: nothing scrolls sideways at 360px, tables stack as cards", async () => {
@@ -923,7 +1146,7 @@ await test("mobile: nothing scrolls sideways at 360px, tables stack as cards", a
       );
       await shot(`mobile-${label}`);
     };
-    for (const name of ["channels", "queue"]) {
+    for (const name of ["channels", "tx"]) {
       await use(name);
       await fits(name);
     }
@@ -943,7 +1166,7 @@ await test("mobile: nothing scrolls sideways at 360px, tables stack as cards", a
     }
     await use("channels");
     const display = await evaluate(
-      `getComputedStyle(document.querySelector('main tbody tr td')).display`,
+      `getComputedStyle(document.querySelector('main tbody[data-lines] tr td')).display`,
     );
     expect(display === "flex", `cell display on mobile: ${display}`);
     const nav = await evaluate(
@@ -1050,9 +1273,9 @@ await test("channels: the global tag default (Settings → Mode) moves every tag
 
 await test("channels: a channel has its own page (#/channel/<keytag>); Back returns to the list as it was", async () => {
   await use("channels");
-  // A filter and an order: both go into the route's query.
-  await sec("Channels", `T.check(s, 'mine', true)`);
-  await waitFor(`location.hash.includes('mine=1')`, "filter in the route");
+  // A scope and an order: both go into the route's query.
+  await sec("Channels", `T.click(s, 'known')`);
+  await waitFor(`location.hash.includes('scope=known')`, "scope in the route");
   await waitFor(`${row1}.querySelector('[data-details]')`, "a details button");
   // Labels copy the key behind them.
   expect(
@@ -1147,20 +1370,20 @@ await test("channels: a channel has its own page (#/channel/<keytag>); Back retu
     `[...document.querySelectorAll('section.channel-page button')].find((b) => b.textContent.includes('Channels')).click()`,
   );
   await waitFor(
-    `location.hash.startsWith('#/channels') && location.hash.includes('mine=1')`,
-    "back to the filtered list",
+    `location.hash.startsWith('#/channels') && location.hash.includes('scope=known')`,
+    "back to the list with its scope",
   );
   expect(
     await sec(
       "Channels",
-      `return [...s.querySelectorAll('label')].find((l) => l.textContent.includes('mine')).querySelector('input').checked`,
+      `return s.querySelector('[aria-pressed=true]').textContent.trim() === 'known'`,
     ),
-    "the filter is restored",
+    "the scope is restored",
   );
-  await sec("Channels", `T.check(s, 'mine', false)`);
+  await sec("Channels", `T.click(s, 'mine')`);
   await waitFor(
-    `!location.hash.includes('mine=1')`,
-    "filter cleared from the route",
+    `!location.hash.includes('scope=')`,
+    "scope cleared from the route",
   );
   await shot("channels-tags");
   await cdp("Emulation.setDeviceMetricsOverride", {
@@ -1184,6 +1407,99 @@ await test("channels: a channel has its own page (#/channel/<keytag>); Back retu
     "reload keeps the channel page",
   );
   await use("channels");
+});
+
+await test("tx: Tx tab sections; a tx page by id (unknown id: not found); the channel page lists its txs", async () => {
+  // The mock cannot make a tx final: history is seeded into the stored store.
+  await use("channels");
+  await waitFor(`${row1}?.querySelector('[data-details]')`, "a channel row");
+  await evaluate(`${row1}.querySelector('[data-details]').click()`);
+  await waitFor(`location.hash.startsWith('#/channel/')`, "channel route");
+  const keytag = await evaluate(
+    `decodeURIComponent(location.hash.slice('#/channel/'.length).split('?')[0])`,
+  );
+  await waitFor(
+    `document.querySelector('section.channel-page')?.textContent.includes('None sent')`,
+    "the channel page's Transactions section, empty",
+  );
+  const done = "ab".repeat(32);
+  const refused = "cd".repeat(32);
+  await evaluate(`(() => {
+    const k = 'subbit-console.store';
+    const c = JSON.parse(localStorage.getItem(k));
+    c.history = [
+      { id: ${JSON.stringify(refused)}, outcome: { Refused: { message: 'node said no' } }, at_ms: 1700000100000,
+        steps: [{ keytag: ${JSON.stringify(keytag)}, step: 'close', amount: null, asset: null }] },
+      { id: ${JSON.stringify(done)}, outcome: 'Final', at_ms: 1700000000000,
+        steps: [{ keytag: ${JSON.stringify(keytag)}, step: 'add', amount: 1500000, asset: null }] },
+    ];
+    localStorage.setItem(k, JSON.stringify(c));
+  })()`);
+  // A full load (no fragment), so the stored store is read; a hash-only goto can race the
+  // router writing the channel route back.
+  await goto(SITE);
+  await evaluate(`T.tab('tx')`);
+  await waitFor(
+    `T.sec('Queue') && T.sec('In flight') && T.sec('History')`,
+    "three sections",
+  );
+  expect(
+    await evaluate(
+      `T.sec('In flight').textContent.includes('Nothing in flight')`,
+    ),
+    "empty in flight says so",
+  );
+  const hist = await sec("History", `return s.innerText`);
+  expect(
+    hist.includes("node said no") &&
+      hist.includes("Refused") &&
+      hist.includes("Final") &&
+      hist.indexOf("Refused") < hist.indexOf("Final"),
+    `history, newest first, with the reason: ${hist}`,
+  );
+  await shot("tx-tab");
+  await sec("History", `s.querySelector('ul.txs button.link').click()`);
+  await waitFor(`location.hash === '#/tx/${refused}'`, "the tx page route");
+  await waitFor(
+    `document.querySelector('section.tx-page')?.textContent.includes('node said no')`,
+    "the tx page",
+  );
+  const page = await evaluate(
+    `document.querySelector('section.tx-page').innerText`,
+  );
+  expect(
+    page.includes("Refused") && page.includes("close"),
+    `tx page: state and step: ${page}`,
+  );
+  await shot("tx-page");
+  await evaluate(
+    `document.querySelector('section.tx-page ul.txs button.link').click()`,
+  );
+  await waitFor(
+    `location.hash.startsWith('#/channel/')`,
+    "the step links to its channel",
+  );
+  await waitFor(
+    `document.querySelector('section.channel-page .channel-txs ul.txs')`,
+    "the channel page lists its txs",
+  );
+  const ch = await evaluate(`document.querySelector('.channel-txs').innerText`);
+  expect(ch.includes("Final") && ch.includes("Refused"), `channel txs: ${ch}`);
+  await evaluate(`history.back()`);
+  await waitFor(
+    `location.hash === '#/tx/${refused}'`,
+    "Back returns to the tx page",
+  );
+  await evaluate(`location.hash = '#/tx/${"ee".repeat(32)}'`);
+  await waitFor(
+    `document.querySelector('section.tx-page')?.textContent.includes('not found')`,
+    "an unknown id says not found",
+  );
+  await use("tx");
+  await waitFor(
+    `location.hash === '#/tx' && T.sec('History')`,
+    "the Tx tab again",
+  );
 });
 
 await test("getting started: its × hides it, recorded in Display, which brings it back", async () => {
@@ -1214,10 +1530,10 @@ await test("queue: top-up is a dialog; needs an amount, then is queued with it",
   await waitFor(toastIs("queued Add"), "queued Add");
   await waitFor(`!T.dlg()`, "dialog closed");
   await waitFor(
-    `[...document.querySelectorAll('#tabs button')].some((b) => b.textContent.includes('Queue (1)'))`,
+    `[...document.querySelectorAll('#tabs button')].some((b) => b.textContent.includes('Tx (1)'))`,
     "badge",
   );
-  await use("queue");
+  await use("tx");
   const t = await sec("Queue", `return s.innerText`);
   expect(
     t.includes("Add") && t.includes("1.5 ada"),
@@ -1230,7 +1546,7 @@ await test("queue: a second action on the channel replaces the first, and says s
   await use("channels");
   await evaluate(`T.click(${row1}, 'Close')`);
   await waitFor(toastIs("queued Close (replaced Add)"), "replacement noted");
-  await use("queue");
+  await use("tx");
   const t = await sec("Queue", `return s.innerText`);
   expect(
     t.includes("Close") && !t.includes("1.5 ada"),
@@ -1246,7 +1562,7 @@ await test("queue: drop an action", async () => {
     "dropped",
   );
   await waitFor(
-    `![...document.querySelectorAll('#tabs button')].some((b) => b.textContent.includes('Queue ('))`,
+    `![...document.querySelectorAll('#tabs button')].some((b) => b.textContent.includes('Tx ('))`,
     "badge cleared",
   );
 });
@@ -1256,7 +1572,7 @@ await test("queue: top-up accepts display units, refuses bare decimals", async (
   await evaluate(`T.click(${row1}, 'Add')`);
   await dlg(`T.set(s, 'top-up', '1.5 ada'); T.click(s, 'Queue top-up')`);
   await waitFor(toastHas("queued Add"), "queued Add");
-  await use("queue");
+  await use("tx");
   await waitFor(
     `T.sec('Queue').textContent.includes('1.5 ada')`,
     "1.5 ada queued",
@@ -1286,7 +1602,7 @@ await test("keyboard: dialogs focus the first field, Enter submits, Escape close
   );
   await waitFor(toastHas("queued Add"), "Enter queued the top-up");
   await waitFor(`!T.dlg()`, "dialog closed");
-  await use("queue");
+  await use("tx");
   await sec("Queue", `T.click(s.querySelector('tbody tr'), 'Drop')`);
   await confirmYes();
   await use("channels");
@@ -1493,7 +1809,7 @@ await test("open: New channel dialog: terms drive the open, amount preview, text
   await shot("new-channel");
   await dlg(`T.click(s, 'Queue open')`);
   await waitFor(`!T.dlg()`, "dialog closed");
-  await use("queue");
+  await use("tx");
   await waitFor(`T.sec('Queue').querySelector('tbody tr')`, "open row");
   const row = await sec(
     "Queue",
@@ -1507,7 +1823,7 @@ await test("open: New channel dialog: terms drive the open, amount preview, text
 
 await test("persistence: reload keeps keys, asset classes, queued open and tag flag", async () => {
   await goto(SITE);
-  await use("queue");
+  await use("tx");
   await waitFor(
     `T.sec('Queue').textContent.includes('my-service')`,
     "queued open survived reload",
@@ -1532,7 +1848,7 @@ async function confirmYes() {
 }
 
 await test("queue: drop the open", async () => {
-  await use("queue");
+  await use("tx");
   await sec("Queue", `T.click(s.querySelector('tbody tr'), 'Drop')`);
   await confirmYes();
   await waitFor(
@@ -1555,7 +1871,7 @@ await test("removing asks first: Cancel (and Escape) keep it, Remove removes", a
     `T.pick(s, 0, 'demo'); T.pick(s, 1, 'alice'); T.pick(s, 2, 'alice'); T.set(s, 'amount', '2000000'); T.click(s, 'Queue open')`,
   );
   await waitFor(`!T.dlg()`, "dialog closed");
-  await use("queue");
+  await use("tx");
   await waitFor(`T.sec('Queue').querySelector('tbody tr')`, "open row");
   await sec("Queue", `T.click(s.querySelector('tbody tr'), 'Drop')`);
   await waitFor(
@@ -1611,16 +1927,16 @@ await test("removing asks first: Cancel (and Escape) keep it, Remove removes", a
 
 await test("provider mode toggles the claim form", async () => {
   await setMode("provider");
-  await use("queue");
+  await use("tx");
   await waitFor(`T.sec('Provider: claim')`, "claim form shown");
   await setMode("consumer");
-  await use("queue");
+  await use("tx");
   await waitFor(`!T.sec('Provider: claim')`, "claim form hidden");
 });
 
 await test("provider mode: claim form validates, batch errors name the line", async () => {
   await setMode("provider");
-  await use("queue");
+  await use("tx");
   await waitFor(`T.sec('Provider: claim')`, "claim form");
   await sec(
     "Provider: claim",
@@ -1642,7 +1958,7 @@ await test("submit is gated: needs a wallet, then reports a missing reference sc
     `T.pick(s, 0, 'demo'); T.pick(s, 1, 'alice'); T.pick(s, 2, 'alice'); T.set(s, 'amount', '2000000'); T.click(s, 'Queue open')`,
   );
   await waitFor(`!T.dlg()`, "dialog closed");
-  await use("queue");
+  await use("tx");
   await waitFor(`T.sec('Queue').querySelector('tbody tr')`, "open row");
   expect(
     await sec("Queue", `return T.btn(s, 'Submit').disabled`),
@@ -1686,26 +2002,26 @@ await test("submit is gated: needs a wallet, then reports a missing reference sc
     "embedded state: name, balance, address, send, disconnect",
   );
   await shot("wallet-embedded");
-  await use("queue");
+  await use("tx");
   await sec("Queue", `T.click(s, 'Submit')`);
   await waitFor(
     `${errShown} && ${toastHas("reference script")}`,
     "reference-script error",
   );
-  // Its steps stay on the Queue, and the Log has them too.
+  // The failure leaves the queue as it was, Submit usable again, no step list (the Log has the steps).
   expect(
     await sec(
       "Queue",
-      `const t = s.querySelector('.progress')?.textContent ?? ''; return t.includes('syncing with Floe') && t.includes('failed:') && T.btn(s, 'Submit') && !T.btn(s, 'Submitting…')`,
+      `return !!s.querySelector('tbody tr') && !!T.btn(s, 'Submit') && !T.btn(s, 'Submitting…') && !s.querySelector('.progress')`,
     ),
-    "the submit's steps, ending in the failure",
+    "after the failure: the open is still queued and Submit is back",
   );
   await use("log");
   expect(
     await evaluate(`T.sec("Log").textContent.includes("syncing with Floe")`),
     "steps are logged",
   );
-  await use("queue");
+  await use("tx");
   await shot("submit-error");
 });
 
@@ -1805,7 +2121,7 @@ await test("CIP-30: a fake extension wallet connects (two pages), then disconnec
   await evaluate(
     `window.cardano = { fake: { name: 'Fake', enable: async () => ({ getNetworkId: async () => 0, getUsedAddresses: async () => [${JSON.stringify(cip30Hex)}], getUnusedAddresses: async () => [], getUtxos: async () => [], getChangeAddress: async () => ${JSON.stringify(cip30Hex)} }) } }`,
   );
-  await use("queue");
+  await use("tx");
   await settings("wallet");
   await waitFor(
     `T.btn(T.sec('Wallet'), 'Fake')`,
@@ -2112,6 +2428,41 @@ await test("setup wizard: import path restores an existing store", async () => {
   );
 });
 
+await test("setup wizard: a served dev store is a start tile; it loads and connects the embedded key", async () => {
+  await evaluate(`localStorage.clear()`);
+  await goto0(SITE);
+  await waitFor(
+    `T.sec('Welcome to the Subbit console')`,
+    "wizard again with no store",
+  );
+  expect(
+    !(await sec("Welcome", `return !!s.querySelector('[data-kind=dev]')`)),
+    "no test-store tile without a dev store",
+  );
+  serveDevStore = true;
+  await goto0(SITE);
+  await waitFor(
+    `T.sec('Welcome')?.querySelector('[data-kind=dev]')`,
+    "test-store tile",
+  );
+  await tile("Welcome", "dev");
+  await press("Welcome", "Finish");
+  await waitFor(
+    `document.querySelector('#tabs button')`,
+    "app opens after loading the dev store",
+  );
+  await waitFor(toastIs("embedded wallet connected"), "embedded connected");
+  await settings("keys");
+  await waitFor(`T.sec('Keys')?.textContent.includes('zed')`, "zed loaded");
+  serveDevStore = false;
+  await goto0(SITE);
+  await settings("wallet");
+  await waitFor(
+    `T.sec('Wallet')?.querySelector('[aria-pressed=true]')?.textContent.includes('Embedded')`,
+    "a reload keeps the embedded choice",
+  );
+});
+
 await test("setup wizard: new path is one page, all optional but the Floe; a provider that can't be reached keeps its URL", async () => {
   await evaluate(`localStorage.clear()`);
   await goto0(SITE);
@@ -2357,30 +2708,25 @@ if (wantReal) {
     await press("Edit connections", "Save");
     await use("channels");
     await evaluate(`T.click(T.sec('Channels'), 'Refresh')`);
+    // A first Floe-mode sync reads the validator's whole history; on
+    // preprod that is thousands of channels (about 100 s in Nov 2026).
     await waitFor(
-      `T.sec('Channels').textContent.includes('hidden)')`,
-      "unknown channels hidden by default",
-      // A first Floe-mode sync reads the validator's whole history; on
-      // preprod that is thousands of channels (about 100 s in Nov 2026).
+      `T.sec('Channels').querySelector('[aria-pressed]') && /under all on chain/.test(T.sec('Channels').textContent)`,
+      "channels outside my scope are hidden by default, and counted",
       240000,
     );
-    expect(
-      (await evaluate(
-        `T.sec('Channels').querySelectorAll('tbody tr').length`,
-      )) <= 10,
-      "unknown channels shown by default",
-    );
-    await sec("Channels", `T.check(s, 'unknown')`);
+    // Widen to all on chain, done groups open: many real channels.
+    await evaluate(`location.hash = '#/channels?scope=all&done=1'`);
     await waitFor(
-      `T.sec('Channels').querySelectorAll('tbody tr').length > 10`,
+      `T.sec('Channels').querySelectorAll('tbody[data-lines] tr').length > 10`,
       "many real channels",
       60000,
     );
     const n = await evaluate(
-      `T.sec('Channels').querySelectorAll('tbody tr').length`,
+      `T.sec('Channels').querySelectorAll('tbody[data-lines] tr').length`,
     );
     const sample = await evaluate(
-      `T.sec('Channels').querySelector('tbody tr').innerText`,
+      `T.sec('Channels').querySelector('tbody[data-lines] tr').innerText`,
     );
     expect(
       /Opened|Closed|Settled|Ended|Elapsed|Terminated/.test(sample),
@@ -2396,25 +2742,25 @@ if (wantReal) {
     expect(Number(ofN) > 50, `a long list is paged: ${ofN}`);
     await sec("Channels", `T.click(s, 'more')`);
     await waitFor(
-      `T.sec('Channels').querySelectorAll('tbody').length === ${Math.min(100, Number(ofN))}`,
+      `T.sec('Channels').querySelectorAll('tbody[data-lines]').length === ${Math.min(100, Number(ofN))}`,
       "more shows another page",
     );
     // Every view change is a route: "all" is undone by Back, and "fewer" too.
     await sec("Channels", `T.click(s, 'all')`);
     await waitFor(`location.hash.includes('n=all')`, "all is in the route");
     await waitFor(
-      `T.sec('Channels').querySelectorAll('tbody').length >= ${ofN}`,
+      `T.sec('Channels').querySelectorAll('tbody[data-lines]').length >= ${ofN}`,
       "all shown",
       60000,
     );
     await evaluate(`history.back()`);
     await waitFor(
-      `!location.hash.includes('n=all') && T.sec('Channels').querySelectorAll('tbody').length === ${Math.min(100, Number(ofN))}`,
+      `!location.hash.includes('n=all') && T.sec('Channels').querySelectorAll('tbody[data-lines]').length === ${Math.min(100, Number(ofN))}`,
       "Back undoes all",
     );
     await sec("Channels", `T.click(s, 'fewer')`);
     await waitFor(
-      `T.sec('Channels').querySelectorAll('tbody').length === 50`,
+      `T.sec('Channels').querySelectorAll('tbody[data-lines]').length === 50`,
       "fewer: one page again",
     );
     // The page size is a display setting; 0 lists everything.
@@ -2427,12 +2773,12 @@ if (wantReal) {
       await use("channels");
     };
     await setPage(0);
-    // Leaving the page resets its filters: show unknown channels again.
-    await sec("Channels", `T.check(s, 'unknown')`);
+    // Leaving the page resets its view: widen it again.
+    await evaluate(`location.hash = '#/channels?scope=all&done=1'`);
     // Everything listed: no "more", one group per channel (the canary may
     // add channels meanwhile, so compare with the count shown now).
     await waitFor(
-      `!T.btn(T.sec('Channels'), 'more') && T.sec('Channels').querySelectorAll('tbody').length >= ${ofN}`,
+      `!T.btn(T.sec('Channels'), 'more') && T.sec('Channels').querySelectorAll('tbody[data-lines]').length >= ${ofN}`,
       "one group per channel once everything is shown",
       60000,
     );

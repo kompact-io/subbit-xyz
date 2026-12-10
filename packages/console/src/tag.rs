@@ -37,24 +37,17 @@ pub fn parse(input: &str, force_unicode: Option<bool>) -> Result<(Tag, bool), Er
     }
 }
 
-/// Hex is exact. Text is lossy but one readable line: non-UTF-8 becomes
-/// U+FFFD and control characters are escaped, so a tag can't break a table or
-/// terminal. An empty tag shows as empty hex.
+/// Hex is exact. Text only when asked and the tag is printable UTF-8 (valid, no control
+/// characters); anything else is hex, so a tag can't garble or break a table or terminal.
+/// An empty tag shows as empty hex.
 pub fn display(tag: &Tag, as_text: bool) -> String {
     let bytes = tag.as_ref();
-    if !as_text || bytes.is_empty() {
-        return tag.to_string();
+    match std::str::from_utf8(bytes) {
+        Ok(text) if as_text && !bytes.is_empty() && !text.chars().any(char::is_control) => {
+            text.to_string()
+        }
+        _ => tag.to_string(),
     }
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .map(|c| {
-            if c.is_control() {
-                format!("\\u{{{:x}}}", c as u32)
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -100,17 +93,13 @@ mod tests {
     }
 
     #[test]
-    fn text_is_lossy_but_always_one_readable_line() {
-        // Invalid UTF-8 becomes U+FFFD; the valid parts survive.
-        let mixed = Tag::from(vec![b'a', 0xff, b'b', 0xc3]);
-        assert_eq!(display(&mixed, true), "a\u{fffd}b\u{fffd}");
-        // Control characters are escaped, never emitted raw.
+    fn text_only_when_printable_utf8_else_hex() {
+        let bad = Tag::from(vec![b'a', 0xff, b'b', 0xc3]);
+        assert_eq!(display(&bad, true), "61ff62c3");
         let ctl = Tag::from(b"x\ny\t\x00\x1b".to_vec());
-        assert_eq!(display(&ctl, true), "x\\u{a}y\\u{9}\\u{0}\\u{1b}");
-        assert!(!display(&ctl, true).chars().any(char::is_control));
-        // Non-ASCII text is kept as is; hex stays exact.
+        assert_eq!(display(&ctl, true), hex::encode(b"x\ny\t\x00\x1b"));
         let uni = Tag::from("café ✓".as_bytes().to_vec());
         assert_eq!(display(&uni, true), "café ✓");
-        assert_eq!(display(&mixed, false), "61ff62c3");
+        assert_eq!(display(&bad, false), "61ff62c3");
     }
 }

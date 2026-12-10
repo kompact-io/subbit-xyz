@@ -35,21 +35,55 @@ fn empty_response() -> SearchChannelsResponse {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("reading {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("parsing {path}: {source}")]
+    Parse {
+        path: String,
+        source: serde_json::Error,
+    },
+    #[error("serving: {0}")]
+    Serve(#[from] std::io::Error),
+}
+
+fn read_response(path: &std::path::Path) -> Result<SearchChannelsResponse, Error> {
+    let path_str = || path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|source| Error::Read {
+        path: path_str(),
+        source,
+    })?;
+    serde_json::from_slice(&bytes).map_err(|source| Error::Parse {
+        path: path_str(),
+        source,
+    })
+}
+
 impl Args {
-    async fn run(self) -> anyhow::Result<()> {
+    async fn run(self) -> Result<(), Error> {
         let response = match &self.response {
-            Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+            Some(path) => read_response(path)?,
             None => empty_response(),
         };
         let app = router(Arc::new(Fixed(response)), Arc::new(Metrics::default()));
-        println!("mock-index serving on {}", self.listen);
+        tracing::info!(addr = %self.listen, "started");
         subbit_telemetry::serve(self.listen, app).await?;
         Ok(())
     }
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
     subbit_telemetry::init_tracing("info");
-    Args::parse().run().await
+    match Args::parse().run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "exited");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

@@ -9,5 +9,12 @@
   victoriametrics = 8428;
   canary-stats = 7826;
   echo-proxy = 6432;
+  echo-console = 6433;
   echo-server = 3246;
+  # The local devnet (stack/bin/devnet.sh). stack/devnet/*.toml name the Floe ones too.
+  amaru-peer = 18420;
+  amaru-submit = 18421;
+  floe-grpc = 18422;
+  floe-http = 18423;
+  floe-metrics = 18424;
 }

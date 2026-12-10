@@ -28,7 +28,7 @@ mod error;
 pub use error::Error;
 
 mod network;
-pub use network::Network;
+pub use network::{Network, UnknownNetwork};
 
 pub use subbit_core::Asset;
 

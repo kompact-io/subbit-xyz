@@ -79,7 +79,6 @@ impl From<CoreError> for Reject {
 /// Why a consumer's L2 loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    Cutoff,
     /// `Inactive`: gate saw the on-chain `Close`.
     Closed,
     /// `NoChannel` after having been accepted: the channel is gone.
@@ -94,7 +93,6 @@ pub enum StopReason {
 impl StopReason {
     pub fn name(self) -> &'static str {
         match self {
-            StopReason::Cutoff => "cutoff",
             StopReason::Closed => "closed",
             StopReason::Completed => "completed",
             StopReason::Unsupported => "unsupported",

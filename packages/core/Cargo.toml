@@ -10,12 +10,10 @@ authors.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "test-utils", "conformance", "serde"]
-# default = ["std"]
+default = ["std", "serde"]
 std = []
 serde = ["dep:serde"]
 test-utils = ["dep:proptest", "dep:proptest-derive", "hex/alloc"]
-conformance = ["test-utils"]
 
 [dependencies]
 hex = { workspace = true, features = ["alloc"] }
@@ -29,3 +27,5 @@ ed25519-dalek = { workspace = true, default-features = false }
 
 [dev-dependencies]
 cryptoxide.workspace = true
+# Own tests get `test-utils` without it being a default.
+subbit-core = { path = ".", features = ["test-utils"] }

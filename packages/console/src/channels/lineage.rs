@@ -164,7 +164,7 @@ impl ConstantsLines {
         )
     }
 
-    fn row(&self) -> ChannelRow {
+    pub(crate) fn row(&self) -> ChannelRow {
         let lines = self.line_rows();
         let (state, state_text, cells, tone, finality, actions) = match lines.first() {
             Some(l) => (
@@ -241,129 +241,9 @@ impl LineageView {
     }
 }
 
-/// For `LineageView::page`. Every field defaults: `{}` is the first page of
-/// known channels.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(default)]
-pub struct RowsQuery {
-    /// Else counted in `hidden`.
-    pub show_unknown: bool,
-    /// `RowsPage::tally`'s names; empty for all.
-    pub state: String,
-    pub mine_only: bool,
-    /// `"pending"` or `"final"`; empty for all.
-    pub finality: String,
-    pub sort: RowSort,
-    pub reverse: bool,
-    /// 0: all.
-    pub limit: usize,
-}
-
-/// Each has a natural direction, which `RowsQuery::reverse` flips; ties keep
-/// the `Activity` order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RowSort {
-    /// Something to act on first, then most recent (`LineageView::rows`).
-    #[default]
-    Activity,
-    Recent,
-    /// Pending before final within a state.
-    State,
-    Finality,
-    Consumer,
-    Provider,
-    Tag,
-}
-
-impl RowSort {
-    fn cmp(self, a: &ChannelRow, b: &ChannelRow) -> std::cmp::Ordering {
-        let tip = |r: &ChannelRow| r.lines.first().map_or(0, |l| l.tip_height);
-        match self {
-            RowSort::Activity => std::cmp::Ordering::Equal,
-            RowSort::Recent => tip(b).cmp(&tip(a)),
-            RowSort::State => state_name(&a.state)
-                .cmp(state_name(&b.state))
-                .then(b.pending.cmp(&a.pending)),
-            RowSort::Finality => b.pending.cmp(&a.pending).then(tip(b).cmp(&tip(a))),
-            RowSort::Consumer => a.consumer.cmp(&b.consumer),
-            RowSort::Provider => a.provider.cmp(&b.provider),
-            RowSort::Tag => a.tag_text.cmp(&b.tag_text),
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RowsPage {
-    pub tip_height: u64,
-    pub shown: usize,
-    /// No known participant (when not shown).
-    pub hidden: usize,
-    /// Per state name, among `shown`, first-seen order.
-    pub tally: Vec<(String, usize)>,
-    /// Among `shown`.
-    pub pending: usize,
-    /// Rows matching every filter; `rows` is the first `limit` of them.
-    pub matching: usize,
-    pub rows: Vec<ChannelRow>,
-    /// Some matching row is ours but we hold no key to act on it.
-    pub mine_unsignable: bool,
-}
-
 /// `"Opened -- 5 ada funded"` -> `"Opened"`.
-fn state_name(state: &str) -> &str {
+pub(crate) fn state_name(state: &str) -> &str {
     state.split(" -- ").next().unwrap_or(state)
-}
-
-impl LineageView {
-    /// Only the page is serialized, however many channels the view holds.
-    pub fn page(&self, q: &RowsQuery) -> RowsPage {
-        let mut all = self.rows();
-        if q.sort != RowSort::Activity || q.reverse {
-            // Stable: ties keep the activity order, whichever way round.
-            all.sort_by(|a, b| {
-                let o = q.sort.cmp(a, b);
-                if q.reverse { o.reverse() } else { o }
-            });
-        }
-        let total = all.len();
-        let shown: Vec<ChannelRow> = all
-            .into_iter()
-            .filter(|r| q.show_unknown || r.known)
-            .collect();
-        let mut tally: Vec<(String, usize)> = Vec::new();
-        for r in &shown {
-            let name = state_name(&r.state);
-            match tally.iter_mut().find(|(n, _)| n == name) {
-                Some((_, n)) => *n += 1,
-                None => tally.push((name.to_string(), 1)),
-            }
-        }
-        let matching: Vec<ChannelRow> = shown
-            .iter()
-            .filter(|r| {
-                (q.state.is_empty() || state_name(&r.state) == q.state)
-                    && (!q.mine_only || r.mine)
-                    && match q.finality.as_str() {
-                        "pending" => r.pending,
-                        "final" => !r.pending,
-                        _ => true,
-                    }
-            })
-            .cloned()
-            .collect();
-        let limit = if q.limit == 0 { usize::MAX } else { q.limit };
-        RowsPage {
-            tip_height: self.tip_height,
-            shown: shown.len(),
-            hidden: total - shown.len(),
-            pending: shown.iter().filter(|r| r.pending).count(),
-            tally,
-            matching: matching.len(),
-            mine_unsignable: matching.iter().any(|r| r.mine && !r.can_sign),
-            rows: matching.into_iter().take(limit).collect(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -483,6 +363,8 @@ fn annotate(
     if crate::channels::timeline::elapsed(&items) {
         label = "Elapsed".into();
     }
+    // "pending" = unconfirmed or awaiting action; "" = normal colour.
+    let tone = if split < items.len() { "pending" } else { tone };
     let finality = match (&finalized, &current) {
         (None, _) => "pending".to_string(),
         (Some(f), Some(c)) if f.txo_ref == c.txo_ref => "final".to_string(),
@@ -537,7 +419,7 @@ fn describe(
                 amount_text(amount),
                 amount_text(subbed)
             ),
-            "pending",
+            "",
         ),
         Stagish::Settled => ("Settled".into(), tone),
         Stagish::Closed { .. } => ("Closed".into(), tone),
@@ -625,6 +507,7 @@ mod tests {
             iou_key_label: None,
             mine: false,
             can_sign: false,
+            provider_mine: false,
             provider_matches: Vec::new(),
         }
     }
@@ -699,7 +582,15 @@ mod tests {
         let view = annotate(&Line(vec![item(50)]), 100, 10, &live, &|n| format!("{n}!"));
         assert_eq!(view.actions, vec!["Add", "Close"]);
         assert_eq!(view.label, "Opened -- 1! funded, 0! subbed");
-        assert_eq!((view.tone, view.finality.as_str()), ("pending", "final"));
+        assert_eq!((view.tone, view.finality.as_str()), ("", "final"));
+    }
+
+    #[test]
+    fn unconfirmed_opened_is_pending() {
+        let view = annotate(&Line(vec![item(95)]), 100, 10, &no_live(), &|n| {
+            n.to_string()
+        });
+        assert_eq!(view.tone, "pending");
     }
 
     #[test]
@@ -913,119 +804,6 @@ mod tests {
         assert_ne!(
             rows[0].id, rows[1].id,
             "a keytag alone is not a row identity"
-        );
-    }
-
-    #[test]
-    fn page_filters_tallies_and_cuts() {
-        let channel = |tag: &[u8], provider: u8, stage: Stagish, height: u64| Channel {
-            constants_ext: subbit_index_dto_http::ConstantsExt {
-                constants: constants(tag, provider),
-                delegation: None,
-            },
-            lines: vec![line_at(height, stage, provider)],
-        };
-        let out = output(
-            vec![
-                channel(b"a", 1, Stagish::Settled, 10),
-                channel(
-                    b"b",
-                    2,
-                    Stagish::Closed {
-                        amount: 0,
-                        subbed: 0,
-                        elapse_at: 0,
-                    },
-                    20,
-                ),
-                channel(b"c", 3, Stagish::Settled, 30),
-            ],
-            100,
-        );
-        // Provider 3 is "known" and "mine".
-        let brief = |c: &Constants| Brief {
-            mine: c.provider() == &Hash28::from([3u8; 28]),
-            iou_key_label: (c.provider() != &Hash28::from([2u8; 28])).then(|| "k".to_string()),
-            ..empty_brief(c)
-        };
-        let view = group(
-            100,
-            &out.channels,
-            |_| 10,
-            brief,
-            |_, n| n.to_string(),
-            &no_live(),
-        );
-
-        let p = view.page(&RowsQuery::default());
-        assert_eq!((p.shown, p.hidden, p.matching, p.rows.len()), (2, 1, 2, 2));
-        assert_eq!(p.tally, vec![("Settled".to_string(), 2)]);
-
-        let p = view.page(&RowsQuery {
-            show_unknown: true,
-            limit: 1,
-            ..RowsQuery::default()
-        });
-        assert_eq!((p.shown, p.hidden, p.matching, p.rows.len()), (3, 0, 3, 1));
-        assert_eq!(p.tally.len(), 2);
-
-        let p = view.page(&RowsQuery {
-            show_unknown: true,
-            state: "Closed".into(),
-            ..RowsQuery::default()
-        });
-        assert_eq!(p.matching, 1);
-        let p = view.page(&RowsQuery {
-            mine_only: true,
-            ..RowsQuery::default()
-        });
-        assert_eq!(p.matching, 1);
-        assert!(p.mine_unsignable);
-
-        // Sorting reorders before the cut; reverse flips it; finality filters.
-        let all = |sort, reverse| {
-            view.page(&RowsQuery {
-                show_unknown: true,
-                sort,
-                reverse,
-                ..RowsQuery::default()
-            })
-            .rows
-            .into_iter()
-            .map(|r| r.state)
-            .collect::<Vec<_>>()
-        };
-        let by_state = all(RowSort::State, false);
-        let mut sorted = by_state.clone();
-        sorted.sort_by(|a, b| state_name(a).cmp(state_name(b)));
-        assert_eq!(by_state, sorted);
-        let mut rev = all(RowSort::State, true);
-        rev.reverse();
-        assert_eq!(
-            rev.iter().map(|s| state_name(s)).collect::<Vec<_>>(),
-            by_state.iter().map(|s| state_name(s)).collect::<Vec<_>>()
-        );
-        let p = view.page(&RowsQuery {
-            show_unknown: true,
-            ..RowsQuery::default()
-        });
-        let pending = view.page(&RowsQuery {
-            show_unknown: true,
-            finality: "pending".into(),
-            ..RowsQuery::default()
-        });
-        let fin = view.page(&RowsQuery {
-            show_unknown: true,
-            finality: "final".into(),
-            ..RowsQuery::default()
-        });
-        assert_eq!(pending.matching, p.pending);
-        assert_eq!(pending.matching + fin.matching, p.matching);
-        assert!(
-            pending
-                .rows
-                .iter()
-                .all(|r| r.pending && r.finality != "final")
         );
     }
 }

@@ -2,17 +2,12 @@ use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use subbit_l2_dto::{Asset, Catalog, Cost, Network, ResourceInfo, Terms};
 
-use crate::{crypto::mac, db, limiter};
+use crate::{crypto::mac, db};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
 pub struct Config {
     #[n(0)]
     pub mac_key: mac::Key,
-
-    /// Not yet consumed -- see the comment in `Ctx::from_config`.
-    #[n(1)]
-    #[serde(default)]
-    pub limiter: limiter::Config,
 
     #[n(2)]
     pub db: db::Config,
@@ -142,7 +137,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mac_key: Default::default(),
-            limiter: Default::default(),
             db: Default::default(),
             dialects: Default::default(),
             terms: Terms {
@@ -155,7 +149,7 @@ impl Default for Config {
                 min_iou_amount: 0,
                 // A starter: `Catalog` has no fallback.
                 catalog: Catalog {
-                    resources: vec![(
+                    resources: std::collections::BTreeMap::from([(
                         "/{*rest}".to_string(),
                         ResourceInfo {
                             cost: Cost::Flat(0),
@@ -166,7 +160,7 @@ impl Default for Config {
                             tags: None,
                             icon_url: None,
                         },
-                    )],
+                    )]),
                 },
                 reference_script: None,
             },

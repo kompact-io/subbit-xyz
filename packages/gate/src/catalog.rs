@@ -59,7 +59,7 @@ mod tests {
 
     fn catalog(info: ResourceInfo) -> Catalog {
         Catalog::new(CatalogDto {
-            resources: vec![("/{*rest}".to_string(), info)],
+            resources: std::collections::BTreeMap::from([("/{*rest}".to_string(), info)]),
         })
         .unwrap()
     }

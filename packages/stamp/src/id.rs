@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
-use subbit_core::{Instant, Iou, Signature, Tag, TagTbs, VerifyingKey};
+use subbit_core::{Instant, Iou, Secret, Signature, Tag, TagTbs, VerifyingKey};
 use subbit_l2_dto::{KeyTagTtl as Body, PopTtl};
 
 /// Serialized form of an [`Id`]; unvalidated.
@@ -9,7 +9,7 @@ pub struct Config {
     #[n(0)]
     #[serde(with = "hex::serde")]
     #[cbor(with = "minicbor::bytes")]
-    pub signing_key: [u8; 32],
+    pub signing_key: Secret<[u8; 32]>,
     #[n(1)]
     pub tag: Tag,
 }
@@ -74,7 +74,10 @@ impl Id {
 
 impl From<Config> for Id {
     fn from(config: Config) -> Self {
-        Id::new(SigningKey::from_bytes(&config.signing_key), config.tag)
+        Id::new(
+            SigningKey::from_bytes(config.signing_key.expose()),
+            config.tag,
+        )
     }
 }
 
@@ -131,11 +134,24 @@ mod tests {
     #[test]
     fn config_roundtrips_into_an_equivalent_id() {
         let config = Config {
-            signing_key: [7u8; 32],
+            signing_key: Secret::new([7u8; 32]),
             tag: Tag::from(b"t".to_vec()),
         };
         let id = Id::from(config);
         let iou = id.iou(42);
         assert!(id.verify_iou(&iou));
+    }
+
+    #[test]
+    fn config_cbor_keeps_the_key_as_a_byte_string() {
+        let config = Config {
+            signing_key: Secret::new([7u8; 32]),
+            tag: Tag::from(b"t".to_vec()),
+        };
+        let cbor = minicbor::to_vec(&config).unwrap();
+        assert_eq!(&cbor[..3], &[0x82, 0x58, 0x20]);
+        assert_eq!(&cbor[3..35], &[7u8; 32]);
+        let back: Config = minicbor::decode(&cbor).unwrap();
+        assert_eq!(back.signing_key.expose(), &[7u8; 32]);
     }
 }

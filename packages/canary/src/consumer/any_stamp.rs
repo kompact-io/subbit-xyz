@@ -28,7 +28,10 @@ const POLICY: Policy = catalog::reject;
 type AcceptPolicy = fn(&SubbitAccept, Option<&SubbitAccept>) -> TermsDecision;
 const ACCEPT_POLICY: AcceptPolicy = x402_dialect::accept_once;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Dialect {
     Vanilla,
     X402,
@@ -204,12 +207,7 @@ fn level_costs(catalog: &Catalog) -> anyhow::Result<BTreeMap<char, u64>> {
     let mut costs = BTreeMap::new();
     for &level in crate::catalog::LEVELS {
         let path = format!("/{}", crate::catalog::path(level));
-        match catalog
-            .resources
-            .iter()
-            .find(|(p, _)| *p == path)
-            .map(|(_, info)| &info.cost)
-        {
+        match catalog.resources.get(&path).map(|info| &info.cost) {
             Some(Cost::Flat(n)) => {
                 costs.insert(level, *n);
             }

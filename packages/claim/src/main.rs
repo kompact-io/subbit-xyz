@@ -3,22 +3,23 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
-use anyhow::Context;
 use cardano_sdk::{Hash, SigningKey};
 use clap::{Parser, Subcommand};
 use subbit_tx::{
     Bounds,
     lifecycle::{self, Event, Lifecycle},
+    queue,
     queue::Queue,
 };
 use subbit_wallet::{Clock, Embedded, Note, Until, Wallet, drive};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use subbit_claim::client::Client;
-use subbit_claim::config::Config;
+use subbit_claim::config::{Config, FuelConfig, NetworkParametersError};
 use subbit_claim::decide::{self, DecisionConfig};
 use subbit_claim::floe;
 use subbit_claim::keyring::Keyring;
@@ -66,11 +67,39 @@ fn now() -> subbit_core::Instant {
 #[derive(Debug, thiserror::Error)]
 enum TickError {
     #[error("searching Floe: {0}")]
-    Search(anyhow::Error),
+    Search(#[from] floe_client::Error),
     #[error("fetching channel summaries: {0}")]
     Summaries(#[from] subbit_claim::client::Error),
     #[error("staging channel utxos: {0}")]
-    Stage(anyhow::Error),
+    Stage(#[from] queue::Error),
+}
+
+/// Startup only: once running, failures are the tick's or the lifecycle's.
+#[derive(Debug, thiserror::Error)]
+enum RunError {
+    #[error("loading config: {0}")]
+    Config(#[from] subbit_config::Error),
+    #[error(transparent)]
+    NetworkParameters(#[from] NetworkParametersError),
+    #[error("no signing keys configured -- subbit-claim needs at least the provider's own key")]
+    NoSigningKeys,
+    #[error("connecting to Floe: {0}")]
+    Connect(floe_client::Error),
+    #[error("reading the wallet's change address: {0}")]
+    ChangeAddress(#[from] subbit_wallet::wallet::embedded::Error),
+    #[error("looking up subbit validator reference script: {0}")]
+    RefScriptLookup(floe_client::Error),
+    #[error(
+        "no subbit validator reference script tracked yet -- upload one first (e.g. `subbit-console reference upload`)"
+    )]
+    NoRefScript,
+    #[error("reference utxo rejected: {0}")]
+    ReferenceUtxo(queue::Error),
+    #[error("telemetry.listen {listen:?}: {source}")]
+    TelemetryListen {
+        listen: String,
+        source: std::net::AddrParseError,
+    },
 }
 
 struct Claimer {
@@ -87,14 +116,16 @@ struct Claimer {
     decision_cfg: DecisionConfig,
     poll_interval: StdDuration,
     metrics: Arc<Metrics>,
+    /// The last tick failed: the next failure is DEBUG, the next success `tick_recovered`.
+    failing: bool,
+    /// The same for `drive`: `drive_failed` once, then DEBUG until `drive_recovered`.
+    drive_failing: bool,
 }
 
 impl Claimer {
-    #[tracing::instrument(skip_all, fields(tick = tick))]
+    #[tracing::instrument(level = "debug", skip_all, fields(tick = tick))]
     async fn tick(&mut self, tick: u64) -> Result<(), TickError> {
-        let utxos = floe::search_all(&mut self.floe)
-            .await
-            .map_err(|e| TickError::Search(e.into()))?;
+        let utxos = floe::search_all(&mut self.floe).await?;
         let all_channels: BTreeMap<_, _> = utxos
             .iter()
             .filter_map(|utxo| {
@@ -112,7 +143,7 @@ impl Claimer {
             .collect();
         let (staged, events) = stage::refresh(&mut self.lifecycle, outputs);
         self.report(events);
-        let staged = staged.map_err(|e| TickError::Stage(e.into()));
+        let staged = staged.map_err(TickError::Stage);
         self.metrics
             .observe(self.lifecycle.in_flight(), all_channels.len());
         staged?;
@@ -127,12 +158,12 @@ impl Claimer {
         let summaries = self.client.channel_summaries().await?;
         let wants = decide::decide(&channels, &summaries, &self.decision_cfg, now());
         if wants.is_empty() {
-            debug!(pending = self.lifecycle.in_flight(), "nothing to claim");
+            debug!(in_flight = self.lifecycle.in_flight(), "nothing_to_claim");
         } else {
-            info!(
+            debug!(
                 count = wants.len(),
-                pending = self.lifecycle.in_flight(),
-                "staging claims"
+                in_flight = self.lifecycle.in_flight(),
+                "claims_staged"
             );
             for (_, want) in &wants {
                 self.metrics.proposed(want);
@@ -140,17 +171,19 @@ impl Claimer {
             let (skipped, events) = stage::propose(&mut self.lifecycle, wants);
             self.report(events);
             for (input, e) in skipped {
-                warn!(%input, error = %e, "a claim candidate no longer validates, skipping it");
+                warn!(input = %lifecycle::log_input(&input), error = %e, "claim_skipped");
             }
         }
 
         Ok(())
     }
 
-    /// Until the next tick is due. Runs after every tick, failed or not, so sent txs are
+    /// Until the next tick is due, a failed drive included: else the loop re-ticks at once
+    /// and hammers Floe and Gate. Runs after every tick, failed or not, so sent txs are
     /// still followed.
     async fn drive(&mut self) {
-        let until = Until::Deadline(self.clock.now() + self.poll_interval);
+        let deadline = self.clock.now() + self.poll_interval;
+        let until = Until::Deadline(deadline);
         let keyring = &self.keyring;
         let metrics = &self.metrics;
         if let Err(e) = drive(
@@ -162,14 +195,23 @@ impl Claimer {
             Bounds::default,
             |tx| {
                 if let Err(e) = keyring.sign(tx) {
-                    warn!(error = %e, "signing claim batch failed");
+                    warn!(error = %e, "sign_failed");
                 }
             },
-            |note| report_note(metrics, note),
+            |note, _| report_note(metrics, note),
         )
         .await
         {
-            warn!(error = %e, "driving the lifecycle failed, it is kept and continues next tick");
+            if std::mem::replace(&mut self.drive_failing, true) {
+                debug!(error = %e, "drive_failed");
+            } else {
+                warn!(error = %e, "drive_failed");
+            }
+            self.clock
+                .sleep(deadline.saturating_sub(self.clock.now()))
+                .await;
+        } else if std::mem::take(&mut self.drive_failing) {
+            info!("drive_recovered");
         }
         self.metrics.observe(
             self.lifecycle.in_flight(),
@@ -188,79 +230,31 @@ impl Claimer {
 fn report_note(metrics: &Metrics, note: Note) {
     match note {
         Note::Event(event) => report_event(metrics, event),
-        Note::ObserveFailed(message) => warn!(
-            %message,
-            "observing in-flight claim batches failed, leaving them pending"
-        ),
+        // Floe being down shows as `tick_failed`; this repeats every poll.
+        Note::ObserveFailed(message) => debug!(error = %message, "observe_failed"),
     }
 }
 
 fn report_event(metrics: &Metrics, event: Event) {
+    event.emit();
     match event {
-        Event::Accepted { id } => {
-            metrics.submitted();
-            info!(%id, "claim batch accepted; following it until final");
-        }
+        Event::Accepted { .. } => metrics.submitted(),
         Event::InBlock {
             id,
             height,
-            depth,
             footprint,
-        } => {
-            metrics.in_block(lifecycle::Landed {
-                id,
-                height,
-                footprint,
-            });
-            debug!(
-                %id, height, depth, size = footprint.size, steps = footprint.steps,
-                mem = footprint.mem, fee = footprint.fee, "claim batch in a block"
-            );
-        }
-        Event::RolledBack { id } => {
-            metrics.rolled_back(id);
-            warn!(%id, "the block holding a claim batch was rolled back; following it again");
-        }
-        Event::Final { id } => {
-            metrics.landed();
-            info!(%id, "claim batch final");
-        }
-        Event::Dead { id, inputs, .. } => {
-            metrics.dead();
-            warn!(
-                %id, inputs = %lifecycle::log_inputs(&inputs),
-                "claim batch can no longer land -- an input (channel or fuel) was spent by \
-                 another tx; its claims are staged again"
-            );
-        }
-        Event::Abandoned { id } => {
-            metrics.dead();
-            warn!(%id, "claim batch left the mempool and never landed; staged again");
-        }
-        Event::Refused { id, message, .. } => {
-            metrics.dead();
-            warn!(%id, %message, "claim batch refused by the node; its claims are dropped");
-        }
-        Event::StillThere { id } => {
-            metrics.rebroadcast(Rebroadcast::Duplicate);
-            debug!(%id, "rebroadcast: the node still holds the claim batch");
-        }
-        Event::Rebroadcast { id } => {
-            metrics.rebroadcast(Rebroadcast::Ok);
-            info!(%id, "claim batch had dropped out of the mempool and went back in");
-        }
-        // Backpressure, not a fault.
-        Event::Busy { id, message } => {
-            info!(%id, %message, "node busy or unreachable -- submitting the claim batch again later")
-        }
-        Event::Scrapped { id, why } => {
-            warn!(%id, why = %why.log(), "next-in-line claim batch scrapped; its claims are staged again")
-        }
-        Event::Orphaned { id, message } => warn!(
-            %id, %message,
-            "claim batch is out of the mempool and the node will not take it back"
-        ),
-        other => debug!(event = %other.log(), "lifecycle"),
+            ..
+        } => metrics.in_block(lifecycle::Landed {
+            id,
+            height,
+            footprint,
+        }),
+        Event::RolledBack { id } => metrics.rolled_back(id),
+        Event::Final { .. } => metrics.landed(),
+        Event::Dead { .. } | Event::Abandoned { .. } | Event::Refused { .. } => metrics.dead(),
+        Event::StillThere { .. } => metrics.rebroadcast(Rebroadcast::Duplicate),
+        Event::Rebroadcast { .. } => metrics.rebroadcast(Rebroadcast::Ok),
+        _ => {}
     }
 }
 
@@ -280,16 +274,13 @@ impl subbit_telemetry::Ready for Ready {
 }
 
 impl Cli {
-    async fn run(self) -> anyhow::Result<()> {
+    async fn run(self) -> Result<(), RunError> {
         let sources = self
             .config
             .into_sources(Path::new("./subbit-claim-config.toml"), "SUBBIT_CLAIM_");
 
-        let config: Config = sources.load()?;
-        let network_parameters = config.network_parameters();
-        let network_id = network_parameters.network_id;
-
         if let Command::Fuel = self.command {
+            let config: FuelConfig = sources.load()?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -301,21 +292,24 @@ impl Cli {
             return Ok(());
         }
 
+        let config: Config = sources.load()?;
+        let network_parameters = config.network_parameters()?;
+        let network_id = network_parameters.network_id;
+
         let wallet_signing_key: SigningKey = config.wallet_key.clone().into();
         let wallet_pay_hash =
             <[u8; 28]>::from(Hash::<28>::new(wallet_signing_key.to_verification_key()));
 
         let keyring = config.keyring.clone().build();
-        anyhow::ensure!(
-            !keyring.vkhs().is_empty(),
-            "no signing keys configured -- subbit-claim needs at least the provider's own key"
-        );
+        if keyring.vkhs().is_empty() {
+            return Err(RunError::NoSigningKeys);
+        }
 
         // One connection each: the client is `&mut`.
-        let mut floe = config.floe.connect().await.context("connecting to Floe")?;
-        let backend = config.floe.connect().await.context("connecting to Floe")?;
+        let mut floe = config.floe.connect().await.map_err(RunError::Connect)?;
+        let backend = config.floe.connect().await.map_err(RunError::Connect)?;
         let wallet = Embedded::new(
-            config.floe.connect().await.context("connecting to Floe")?,
+            config.floe.connect().await.map_err(RunError::Connect)?,
             wallet_signing_key,
             network_id,
             None,
@@ -333,10 +327,8 @@ impl Cli {
         };
         let ref_script = floe::find_ref_script(&mut floe, host_pay_hash)
             .await
-            .context("looking up subbit validator reference script")?
-            .context(
-                "no subbit validator reference script tracked yet -- upload one first (e.g. `subbit-console reference upload`)",
-            )?;
+            .map_err(RunError::RefScriptLookup)?
+            .ok_or(RunError::NoRefScript)?;
 
         let metrics = Arc::new(Metrics::default());
         let poll_interval = StdDuration::from_secs(config.poll_interval_secs);
@@ -344,7 +336,10 @@ impl Cli {
             let listen = telemetry
                 .listen
                 .parse()
-                .map_err(|e| anyhow::anyhow!("telemetry.listen {:?}: {e}", telemetry.listen))?;
+                .map_err(|source| RunError::TelemetryListen {
+                    listen: telemetry.listen.clone(),
+                    source,
+                })?;
             let ready = Ready {
                 metrics: Arc::clone(&metrics),
                 max_age: poll_interval * 2,
@@ -357,7 +352,7 @@ impl Cli {
                 .merge(subbit_claim::metrics::landed_router(Arc::clone(&metrics)));
             tokio::spawn(async move {
                 if let Err(e) = subbit_telemetry::serve(listen, router).await {
-                    tracing::error!(error = %e, "telemetry listener exited");
+                    error!(error = %e, "telemetry_failed");
                 }
             });
         }
@@ -369,7 +364,7 @@ impl Cli {
             queue
                 .settings_mut()
                 .set_reference_utxo(ref_script.0, ref_script.1)
-                .context("reference utxo rejected")?;
+                .map_err(RunError::ReferenceUtxo)?;
             Lifecycle::new(
                 queue,
                 lifecycle::Config {
@@ -395,6 +390,8 @@ impl Cli {
             },
             poll_interval,
             metrics,
+            failing: false,
+            drive_failing: false,
         };
 
         // No timer here: each tick drives the lifecycle until the next one is due.
@@ -403,10 +400,19 @@ impl Cli {
             n += 1;
             let started = Instant::now();
             match claimer.tick(n).await {
-                Ok(()) => claimer.metrics.tick_ok(started.elapsed()),
+                Ok(()) => {
+                    claimer.metrics.tick_ok(started.elapsed());
+                    if std::mem::take(&mut claimer.failing) {
+                        info!(tick = n, "tick_recovered");
+                    }
+                }
                 Err(e) => {
                     claimer.metrics.tick_err(started.elapsed());
-                    warn!(tick = n, error = %e, "tick failed, will retry next tick");
+                    if std::mem::replace(&mut claimer.failing, true) {
+                        debug!(tick = n, error = %e, "tick_failed");
+                    } else {
+                        warn!(tick = n, error = %e, "tick_failed");
+                    }
                 }
             }
             claimer.drive().await;
@@ -415,7 +421,13 @@ impl Cli {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     subbit_telemetry::init_tracing("info");
-    Cli::parse().run().await
+    match Cli::parse().run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!(error = %e, "startup_failed");
+            ExitCode::FAILURE
+        }
+    }
 }

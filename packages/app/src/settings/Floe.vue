@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import Help from "../components/Help.vue";
 import { computed, ref } from "vue";
 import {
@@ -16,6 +17,11 @@ import Wizard from "../components/Wizard.vue";
 import { health, probeAll } from "../health.js";
 
 const cfg = view((s) => J(s.configJson()));
+const networks = computed(() =>
+  cfg.value.devnet
+    ? ["testnet_42", "preprod", "mainnet", "preview"]
+    : ["preprod", "mainnet", "preview"],
+);
 const editing = ref(false);
 const url = ref("");
 const indexUrl = ref("");
@@ -66,36 +72,30 @@ import Info from "../components/Info.vue";
               v-model="indexUrl"
               placeholder="https://index.example.com" /></label
         ></template>
-        Index URL: leave empty to compute from Floe directly.
+        {{ t("connections.index") }}
       </Help>
       <Help>
         <template #title
           ><label
             >Network
             <select v-model="net">
-              <option
-                v-for="n in ['preprod', 'mainnet', 'preview']"
-                :key="n"
-                :value="n"
-              >
+              <option v-for="n in networks" :key="n" :value="n">
                 {{ n }}
               </option>
             </select>
           </label></template
         >
-        Floe doesn't report its network, so say it here.
+        {{ t("connections.network") }}
       </Help>
       <p v-if="net !== cfg.network" class="dim">
-        Changing network disconnects a browser wallet.
+        {{ t("connections.networkChange") }}
       </p>
     </template>
   </Wizard>
   <section v-else>
     <h2>
       Connections
-      <Info
-        text="Where this console reads the chain from (Floe, and optionally subbit-index), the network, and how often it checks they answer."
-      />
+      <Info :text="t('connections.help')" />
     </h2>
     <dl class="kv">
       <dt>URL</dt>
@@ -147,12 +147,7 @@ import Info from "../components/Info.vue";
         ></template
       >
 
-      Connections are not polled while they work: every real request (a sync, a
-      terms fetch, a wallet read) updates the icons in the header. A failure is
-      re-checked after 10 s, 30 s, 1 m, then every 5 m until it answers again.
-      The timer (0 = off) adds a check of every connection at that interval,
-      only while this tab is visible. The wallet and providers are checked the
-      same way.
+      {{ t("connections.probe") }}
     </Help>
     <div class="row">
       <button class="small" @click="probeAll">

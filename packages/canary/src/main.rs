@@ -147,6 +147,7 @@ async fn dispatch(
 
     let mut chain = chain::Chain::build(
         config.network,
+        config.devnet_profile.as_deref(),
         config.floe_endpoint,
         signing_key,
         scenario.chain_settings(),
@@ -174,7 +175,7 @@ async fn dispatch(
         build = subbit_build_info::version_line!(),
         network = %config.network,
         provider = %terms.provider,
-        close_period_s = terms.close_period.as_secs(),
+        close_period_ms = terms.close_period.as_millis() as u64,
         consumers_planned = scenario.spawn.total,
         main_lovelace = funds.lovelace,
         main_utxos = funds.utxos,
@@ -234,5 +235,7 @@ async fn dispatch(
 }
 
 fn parse_network(s: &str) -> Result<cardano_sdk::Network, String> {
-    cardano_sdk::Network::try_from(s).map_err(|e| e.to_string())
+    s.parse::<cardano_sdk::PublicNetwork>()
+        .map(cardano_sdk::Network::from)
+        .map_err(|e| e.to_string())
 }

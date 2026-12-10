@@ -1,16 +1,18 @@
+use std::net::AddrParseError;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use tokio::time::{MissedTickBehavior, interval};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use subbit_index::Config;
 use subbit_index::ingest::{Ingest, Tick};
 use subbit_index::metrics::Metrics;
 use subbit_index::server::{Ready, router};
 use subbit_index::state::IndexState;
+use subbit_index::{CardanoError, Config};
 
 #[derive(Parser)]
 #[command(
@@ -32,8 +34,33 @@ enum Command {
     Run,
 }
 
+/// A still-failing tick re-warns every this many ticks (5 min at the default 30s poll).
+const STILL_FAILING_EVERY: u64 = 10;
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error(transparent)]
+    Config(#[from] subbit_config::Error),
+    #[error(transparent)]
+    Cardano(#[from] CardanoError),
+    #[error("{field} {value:?}: {source}")]
+    Addr {
+        field: &'static str,
+        value: String,
+        source: AddrParseError,
+    },
+}
+
+fn parse_addr(field: &'static str, value: &str) -> Result<std::net::SocketAddr, Error> {
+    value.parse().map_err(|source| Error::Addr {
+        field,
+        value: value.to_string(),
+        source,
+    })
+}
+
 impl Cli {
-    async fn run(self) -> anyhow::Result<()> {
+    async fn run(self) -> Result<(), Error> {
         let sources = self
             .config
             .into_sources(Path::new("./subbit-index-config.toml"), "SUBBIT_INDEX_");
@@ -48,10 +75,7 @@ impl Cli {
         let poll_interval = Duration::from_secs(config.poll_interval_secs);
 
         if let Some(telemetry) = &config.telemetry {
-            let listen = telemetry
-                .listen
-                .parse()
-                .map_err(|e| anyhow::anyhow!("telemetry.listen {:?}: {e}", telemetry.listen))?;
+            let listen = parse_addr("telemetry.listen", &telemetry.listen)?;
             let ready = Ready {
                 state: Arc::clone(&state),
                 metrics: Arc::clone(&metrics),
@@ -64,25 +88,22 @@ impl Cli {
                 }));
             tokio::spawn(async move {
                 if let Err(e) = subbit_telemetry::serve(listen, app).await {
-                    tracing::error!(error = %e, "telemetry listener exited");
+                    tracing::error!(error = %e, "telemetry_listener_exited");
                 }
             });
         }
 
-        let listen = config
-            .listen
-            .parse()
-            .map_err(|e| anyhow::anyhow!("listen {:?}: {e}", config.listen))?;
+        let listen = parse_addr("listen", &config.listen)?;
         let app = router(
             Arc::clone(&state) as Arc<dyn subbit_index::server::Source>,
             Arc::clone(&metrics),
         );
         tokio::spawn(async move {
             if let Err(e) = subbit_telemetry::serve(listen, app).await {
-                tracing::error!(error = %e, "search listener exited");
+                tracing::error!(error = %e, "listener_exited");
             }
         });
-        info!(%listen, "serving /query/search-channels");
+        info!(addr = %listen, "started");
 
         let mut ingest = Ingest::new(
             config.cardano.connect().await?,
@@ -97,6 +118,10 @@ impl Cli {
         let mut ticker = interval(poll_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut n = 0u64;
+        // Consecutive failed ticks: logs fire on the ok/failing transitions.
+        let mut failures = 0u64;
+        // Logged once per streak of prunes that find no cutoff.
+        let mut cutoff_missing = false;
         loop {
             ticker.tick().await;
             n += 1;
@@ -104,21 +129,36 @@ impl Cli {
             match ingest.tick().await {
                 Ok(outcome) => {
                     metrics.tick_ok(started.elapsed());
-                    match outcome {
-                        Tick::Delta => info!(tick = n, "delta applied"),
-                        Tick::Rebuilt(r) => info!(tick = n, reason = r.as_str(), "rebuilt"),
+                    if failures > 0 {
+                        info!(tick = n, failures, "tick_recovered");
+                        failures = 0;
+                    }
+                    // `ingest` logs `rebuilt` itself.
+                    if outcome == Tick::Delta {
+                        debug!(tick = n, "delta_applied");
                     }
                     // Storage follows Floe's pruning; only the server prunes.
                     if last_prune.is_none_or(|t| t.elapsed() >= prune_interval) {
                         last_prune = Some(Instant::now());
-                        if ingest.prune().await.is_none() {
-                            info!(tick = n, "no prune cutoff yet: no known point floe_k deep");
+                        let found = ingest.prune().await.is_some();
+                        if !found && !cutoff_missing {
+                            info!(tick = n, "prune_cutoff_missing");
+                        } else if !found {
+                            debug!(tick = n, "prune_cutoff_missing");
                         }
+                        cutoff_missing = !found;
                     }
                 }
                 Err(e) => {
                     metrics.tick_err(started.elapsed());
-                    warn!(tick = n, error = %e, "tick failed, will retry next tick");
+                    failures += 1;
+                    if failures == 1 {
+                        warn!(tick = n, error = %e, "tick_failed");
+                    } else if failures.is_multiple_of(STILL_FAILING_EVERY) {
+                        warn!(tick = n, failures, error = %e, "tick_still_failing");
+                    } else {
+                        debug!(tick = n, failures, error = %e, "tick_failed");
+                    }
                 }
             }
         }
@@ -126,7 +166,13 @@ impl Cli {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     subbit_telemetry::init_tracing("info");
-    Cli::parse().run().await
+    match Cli::parse().run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "startup_failed");
+            ExitCode::FAILURE
+        }
+    }
 }

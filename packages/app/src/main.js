@@ -1,4 +1,4 @@
-import { createApp } from "vue";
+import { createApp, watch } from "vue";
 import "./style.css";
 import { startIcons } from "./icons.js";
 import { vCopy } from "./copy.js";
@@ -27,10 +27,13 @@ try {
   createApp(App).directive("copy", vCopy).mount(app);
   startIcons(engine.prefs);
   (await import("./router.js")).startRouter();
-  if (!engine.host.firstRun && !engine.host.problem) {
+  const active = () => !engine.host.firstRun && !engine.host.problem;
+  if (active()) {
     engine.restoreSession();
-    (await import("./health.js")).startHealth();
   }
+  // However the app gets going: at load, or out of the wizard or a storage problem.
+  const { startHealth } = await import("./health.js");
+  watch(active, (on) => on && startHealth(), { immediate: true });
 } catch (e) {
   app.innerHTML = "";
   const p = document.createElement("p");

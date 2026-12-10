@@ -1,5 +1,6 @@
 //! The spend loop, window of four, through the real vanilla stamp (standard mode) against a
-//! stand-in gate answering in delay order, as in `subbit-stamp`'s `pipelined_vanilla` test.
+//! stand-in gate answering in delay order, as in `subbit-stamp`'s `pipelined_vanilla` test,
+//! and closing the channel once it has served `REQUESTS`.
 //! Checks the consumer really overlaps, and its tally's `spent` reconciles with the charges.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ use subbit_stamp::reqwest::vanilla::Stamp as Middle;
 use subbit_stamp::{Id, Stamp};
 
 use super::*;
-use crate::consumer::behaviour::{Span, Spec};
+use crate::consumer::behaviour::{Span, Spec, only};
 use rand::SeedableRng;
 
 const COST: u64 = 10;
@@ -38,6 +39,7 @@ struct Gate {
     served: u64,
     old_ious: u64,
     insufficient: u64,
+    inactive: u64,
     out: usize,
     max_out: usize,
 }
@@ -100,6 +102,11 @@ impl Middleware for StandIn {
 }
 
 fn process(g: &mut Gate, envelope: &Envelope) -> Reply {
+    // The channel closes under the loop once it has had its fill.
+    if g.served == REQUESTS {
+        g.inactive += 1;
+        return reply(g, Some(CoreError::Inactive));
+    }
     if let Some(Commit::Iou(iou)) = commit_of(envelope) {
         if iou.amount() > g.held {
             g.held = iou.amount();
@@ -135,7 +142,7 @@ fn reply(g: &Gate, error: Option<CoreError>) -> Reply {
 
 fn catalog_of_ten() -> Catalog {
     Catalog {
-        resources: vec![(
+        resources: std::collections::BTreeMap::from([(
             "/{*rest}".to_string(),
             ResourceInfo {
                 cost: Cost::Flat(COST),
@@ -146,7 +153,7 @@ fn catalog_of_ten() -> Catalog {
                 tags: None,
                 icon_url: None,
             },
-        )],
+        )]),
     }
 }
 
@@ -187,6 +194,12 @@ async fn a_pipelined_loop_overlaps_requests_and_reconciles_exactly() {
                 let result = match client.get("http://gate.test/v1/spend/x").send().await {
                     Ok(r) if r.status().is_success() => Ok(()),
                     Ok(_) => Err(Reject::Other),
+                    Err(reqwest_middleware::Error::Middleware(e)) => match e.downcast_ref() {
+                        Some(subbit_stamp::dialect::vanilla::Error::Protocol(core)) => {
+                            Err(Reject::from(*core))
+                        }
+                        _ => Err(Reject::Transport),
+                    },
                     Err(_) => Err(Reject::Transport),
                 };
                 let cache = middle.cache();
@@ -204,14 +217,13 @@ async fn a_pipelined_loop_overlaps_requests_and_reconciles_exactly() {
         |_| COST,
         WINDOW,
         Spec::Paced {
-            every_ms: Span(0, 0),
+            every_ms: Span::fixed(0),
         }
-        .build(vec!['i'], rand::rngs::StdRng::seed_from_u64(1)),
+        .build(&only('i'), rand::rngs::StdRng::seed_from_u64(1)),
         Tuning {
             reject_backoff: Duration::from_millis(5),
             failure_cap: 3,
         },
-        Some(REQUESTS * COST),
         close_rx,
         |ctx, stopped| {
             let mut l = last.lock().unwrap();
@@ -225,7 +237,7 @@ async fn a_pipelined_loop_overlaps_requests_and_reconciles_exactly() {
 
     let (tally, stopped) = last.into_inner().unwrap();
     let g = gate.gate.lock().unwrap();
-    assert_eq!(stopped, Some(StopReason::Cutoff));
+    assert_eq!(stopped, Some(StopReason::Closed));
     assert!(g.max_out >= 2, "requests really overlapped: {}", g.max_out);
     assert!(g.max_out <= WINDOW, "window exceeded: {}", g.max_out);
     assert!(
@@ -235,7 +247,10 @@ async fn a_pipelined_loop_overlaps_requests_and_reconciles_exactly() {
     );
     assert_eq!(g.old_ious, 0, "an IOU arrived out of order");
     assert_eq!(g.insufficient, 0);
-    assert!(tally.errors.is_empty(), "{:?}", tally.errors);
+    // Only the requests still in flight when the channel closed were refused.
+    assert_eq!(tally.errors.keys().collect::<Vec<_>>(), [&Reject::Inactive]);
+    assert_eq!(tally.errors[&Reject::Inactive], g.inactive);
+    assert!(g.inactive <= WINDOW as u64);
     // Exact reconciliation: the consumer's served count and spent are the gate's.
     assert_eq!(tally.ious, g.served);
     assert_eq!(tally.spent, g.spent);

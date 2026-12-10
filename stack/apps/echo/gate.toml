@@ -1,0 +1,24 @@
+# subbit-gate, Echo app: the catalog the Echo server sells and the gate's tuning. Layered
+# over the network's base (`stack/<network>/gate.toml`), which holds the key, the network,
+# the validator and the provider. The catalog is examples/echo/gate.toml's.
+
+finality_depth = 1
+
+
+[terms.catalog.resources."/echo/flat"]
+cost = { Flat = 1_000_000 }
+description = "Flat-price echo"
+mime_type = "application/json"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/echo/bytes"]
+cost = { Bytes = { base = 1_000_000, ingress = { per_kib = 10_000, max_bytes = 4096 }, egress = { per_kib = 10_000, max_bytes = 4096 } } }
+description = "Echo priced by body size"
+mime_type = "application/json"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/echo/custom"]
+cost = { Custom = 1_000_000 }
+description = "Echo priced by the server, up to 1 ADA"
+mime_type = "application/json"
+max_timeout_seconds = 60

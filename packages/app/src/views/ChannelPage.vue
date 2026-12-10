@@ -1,16 +1,18 @@
 <script setup>
+import { t } from "../text.js";
 // One channel as a process, on its own page (#/channel/<keytag>): who and
 // what (always shown), view settings (folded), then each line's steps, newest
 // first. The engine builds all of it (`ChannelDetail`, `channelDetailJson`);
 // this only renders. Back returns to the list as it was (its filters are in
 // the route).
 import { computed, reactive, ref } from "vue";
-import { host, nav, view, run, store, J } from "../engine.js";
+import { host, nav, view, run, store, J, tzMin } from "../engine.js";
 import { copyText } from "../copy.js";
 import Mono from "../components/Mono.vue";
 import Icon from "../components/Icon.vue";
 import StepRow from "../components/StepRow.vue";
 import Known from "../components/Known.vue";
+import TxList from "../components/TxList.vue";
 
 const back = () => (nav.tab = "channels");
 const legend = ref(false);
@@ -25,7 +27,7 @@ const local = reactive({
   notation: g.notation,
 });
 const depth = computed(() => g.confirmation_depth || 10);
-const tz = -new Date().getTimezoneOffset();
+const tz = tzMin();
 // The channels with this keytag: usually one; several only when the same
 // keytag recurs under another consumer, provider or close period.
 const matches = view((s) => {
@@ -50,6 +52,14 @@ const d = view((s) => {
     return { error: e?.message ?? String(e) };
   }
 });
+// Txs that carried a step on this channel, and whether something is queued for it.
+const chTxs = view((s) =>
+  nav.channel
+    ? J(s.channelTxsJson(nav.channel, tz))
+    : { queued: false, txs: [] },
+);
+const txs = computed(() => chTxs.value.txs);
+const queued = computed(() => chTxs.value.queued);
 // Everything a client's stamp needs for this channel, in one paste.
 const copySetup = () =>
   run(() =>
@@ -75,14 +85,14 @@ const copySetup = () =>
       </span>
     </div>
     <p v-if="!host.fetched" class="dim">
-      Not fetched yet: refresh on Channels.
+      {{ t("channel.notFetched") }}
     </p>
     <template v-else-if="!d">
       <p v-if="!matches.length" class="dim">
-        No channel with keytag <Mono :v="nav.channel" />.
+        {{ t("channel.noMatch") }} <Mono :v="nav.channel" />.
       </p>
       <template v-else>
-        <p class="dim">Several channels share this keytag; pick one:</p>
+        <p class="dim">{{ t("channel.pick") }}</p>
         <ul class="picks">
           <li v-for="m in matches" :key="m.id">
             <button class="small link" @click="nav.pick = m.id">
@@ -96,24 +106,23 @@ const copySetup = () =>
     <template v-else>
       <dl v-if="legend" class="kv legend" aria-label="Legend">
         <dt>● + − ○ ⊘</dt>
-        <dd>open, add, sub, close, settle (the close, struck out)</dd>
+        <dd>{{ t("channel.legend.steps") }}</dd>
         <dt>↩ × †</dt>
         <dd>
-          elapse (funds back to the consumer), end, terminated (not by a close)
+          {{ t("channel.legend.ends") }}
         </dd>
         <dt>… ~</dt>
-        <dd>first seen here (earlier history unknown), other change</dd>
+        <dd>{{ t("channel.legend.seen") }}</dd>
         <dt>+ 1.2 / − 0.3</dt>
-        <dd>what the step moved; funds and subbed are after it</dd>
+        <dd>{{ t("channel.legend.moved") }}</dd>
         <dt>×7</dt>
-        <dd>a run of the same step, folded (expand it)</dd>
+        <dd>{{ t("channel.legend.run") }}</dd>
         <dt>k/n</dt>
         <dd>
-          not final yet: k confirmations of the n = {{ d.confirmation_depth }}
-          needed. Final steps say nothing.
+          {{ t("channel.legend.pending", { n: d.confirmation_depth }) }}
         </dd>
         <dt>elapse</dt>
-        <dd>on a close: when the consumer may take the funds back</dd>
+        <dd>{{ t("channel.legend.elapse") }}</dd>
       </dl>
 
       <dl class="pairs info">
@@ -148,7 +157,9 @@ const copySetup = () =>
         <div>
           <dt>tag</dt>
           <dd>
-            <Mono :v="d.tag_utf8" :copy="d.tag_hex" /> ·
+            <template v-if="d.tag_utf8 !== d.tag_hex"
+              ><Mono :v="d.tag_utf8" :copy="d.tag_hex" /> ·
+            </template>
             <Mono :v="d.tag_hex" />
           </dd>
         </div>
@@ -175,15 +186,13 @@ const copySetup = () =>
           <Icon name="key" /><span class="lbl">Copy stamp setup</span>
         </button>
         <p class="dim small">
-          Paste it into the app that pays from this channel. It holds this
-          channel's IOU signing key: whoever has it can spend the channel's
-          funds.
+          {{ t("channel.stampSetup") }}
         </p>
       </div>
 
       <details class="view-settings">
         <summary class="dim">view settings</summary>
-        <p class="dim small">For this channel only, not saved.</p>
+        <p class="dim small">{{ t("channel.viewSettings") }}</p>
         <label class="check"
           ><input type="checkbox" v-model="local.group_repeats" /> group
           repeated steps</label
@@ -212,6 +221,15 @@ const copySetup = () =>
           </select></label
         >
       </details>
+
+      <section class="channel-txs" aria-label="Transactions">
+        <h3>Transactions</h3>
+        <p v-if="queued" class="dim">
+          {{ t("channel.queued") }}
+        </p>
+        <p v-if="!txs.length" class="dim">{{ t("channel.noTxs") }}</p>
+        <TxList v-else :rows="txs" :steps="false" />
+      </section>
 
       <section
         v-for="l in d.lines"
@@ -252,7 +270,7 @@ const copySetup = () =>
           </li>
         </ol>
         <p v-if="!l.open_seen" class="dim small">
-          Earlier history not seen (no open among what the index holds).
+          {{ t("channel.earlier") }}
         </p>
       </section>
     </template>

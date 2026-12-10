@@ -1,0 +1,12 @@
+# subbit-claim, l1-saturate scenario (public networks): results.md §3's 24 h thresholds.
+# `min_total` binds: claim txs/min ~ L2 flux / min_total (~450 / 60 = ~7.5/min wanted), so
+# Sub batches fill txs by bytes and claim sits just under its cap. Layered over the network's
+# base (`stack/<network>/claim.toml`).
+
+poll_interval_secs = 5
+wait_interval_secs = 10
+# Lovelace.
+min_total = 60_000_000
+min_single = 1_200_000
+panic_settle_ms = 3_600_000
+max_in_flight = 6

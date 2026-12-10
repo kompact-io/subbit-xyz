@@ -3,7 +3,7 @@ use std::path::Path;
 use clap::{Parser, Subcommand};
 use pingora::prelude::*;
 
-use crate::config::Config;
+use crate::config::{Config, WriteError};
 use crate::proxy::EchoProxy;
 
 #[derive(Parser)]
@@ -22,19 +22,35 @@ enum Cmd {
     Run,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{}: {source}", path.display())]
+    Write {
+        path: std::path::PathBuf,
+        source: WriteError,
+    },
+    #[error("config: {0}")]
+    Load(#[from] subbit_config::Error),
+}
+
 impl Cli {
-    pub fn run(self) {
+    /// Returns only on `init` or a startup failure: `run` serves forever.
+    pub fn run(self) -> Result<(), Error> {
         let sources = self
             .sources
             .into_sources(Path::new("echo-proxy-config.toml"), "ECHO_PROXY_");
 
         if let Cmd::Init = self.cmd {
-            Config::write_default(sources.first()).expect("write config");
-            println!("wrote starter config to {}", sources.first().display());
-            return;
+            let path = sources.first();
+            Config::write_default(path).map_err(|source| Error::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            println!("wrote starter config to {}", path.display());
+            return Ok(());
         }
 
-        let config: Config = sources.load().expect("failed to load config");
+        let config: Config = sources.load()?;
 
         let server_conf = pingora::server::configuration::ServerConf {
             // Pingora defaults to 300s; nothing here is worth draining that long.
@@ -54,7 +70,7 @@ impl Cli {
         proxy.add_tcp(&config.listen.to_string());
         server.add_service(proxy);
 
-        tracing::info!(listen = %config.listen, upstream = %config.upstream, "Starting");
+        tracing::info!(addr = %config.listen, upstream_addr = %config.upstream, "started");
         server.run_forever();
     }
 }

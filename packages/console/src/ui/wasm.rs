@@ -12,12 +12,14 @@ use std::str::FromStr;
 use wasm_bindgen::prelude::*;
 
 use cardano_sdk::{
-    Address, Credential, Hash, Input, Network, NetworkId, Output, Signature, Transaction, Value,
-    VerificationKey, address::kind, transaction::state,
+    Address, Credential, Hash, Input, NetworkId, Output, PublicNetwork, Signature, Transaction,
+    Value, VerificationKey, address::kind, transaction::state,
 };
 use subbit_core::{Hash28, VerifyingKey};
+use subbit_tx::NetworkParameters;
 use subbit_wallet::{Mule, Policy, Wallet};
 
+use crate::tx::plain;
 use crate::{Ctx, Logs, ProviderEntry, SigningKeyHex};
 
 fn entropy<const N: usize>(bytes: &[u8]) -> Result<[u8; N], JsError> {
@@ -142,6 +144,11 @@ pub fn fmt_short(s: &str) -> String {
 #[wasm_bindgen(js_name = fmtDuration)]
 pub fn fmt_duration(ms: u64) -> String {
     crate::fmt_duration(ms)
+}
+
+#[wasm_bindgen(js_name = fmtDatetime)]
+pub fn fmt_datetime(ms: f64, tz_offset_min: i32) -> String {
+    crate::fmt::datetime(ms as u64, tz_offset_min)
 }
 
 fn js_bytes(batches: Vec<crate::Batch>) -> js_sys::Array {
@@ -622,7 +629,7 @@ impl JsConsole {
 
     fn plan(&self, address: Option<&str>, lovelace: &str) -> Result<JsTxPlan, JsError> {
         Ok(JsTxPlan {
-            network: self.ctx.config().network.clone(),
+            parameters: self.ctx.config().network_parameters().map_err(js_err)?,
             to: address.map(parse_address).transpose()?,
             lovelace: self
                 .ctx
@@ -669,6 +676,21 @@ impl JsConsole {
     #[wasm_bindgen(js_name = configSetIndex)]
     pub fn config_set_index(&mut self, url: &str) {
         self.ctx.config_set_index(url.to_string());
+    }
+
+    /// Explicit local-devnet configuration. `parameters` is a `NetworkParameters` as JSON.
+    #[wasm_bindgen(js_name = configSetDevnet)]
+    pub fn config_set_devnet(
+        &mut self,
+        floe: String,
+        index: String,
+        scope: String,
+        parameters: &str,
+    ) -> Result<(), JsError> {
+        let parameters: NetworkParameters = serde_json::from_str(parameters).map_err(js_err)?;
+        self.ctx
+            .config_set_devnet(floe, index, crate::config::Devnet { scope, parameters });
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = configSetProviderMode)]
@@ -719,28 +741,25 @@ impl JsConsole {
         self.ctx.sync_has_view()
     }
 
-    /// `query_json` is a `RowsQuery`.
-    #[wasm_bindgen(js_name = channelRowsPageJson)]
-    pub fn channel_rows_page_json(
+    /// `query_json` is a `ChannelQuery`; `tz_offset_min` as `fmtDatetime`.
+    #[wasm_bindgen(js_name = channelListJson)]
+    pub fn channel_list_json(
         &self,
         default_confirmation_depth: u32,
         query_json: &str,
+        tz_offset_min: i32,
     ) -> Result<String, JsError> {
-        let query: crate::RowsQuery = serde_json::from_str(query_json).map_err(js_err)?;
-        let view = self
+        let query: crate::ChannelQuery = serde_json::from_str(query_json).map_err(js_err)?;
+        let list = self
             .ctx
-            .lineage(default_confirmation_depth, self.active_signer_vkh())
+            .channel_list(
+                &query,
+                default_confirmation_depth,
+                self.active_signer_vkh(),
+                tz_offset_min,
+            )
             .map_err(js_err)?;
-        serde_json::to_string(&view.page(&query)).map_err(js_err)
-    }
-
-    #[wasm_bindgen(js_name = channelRowsJson)]
-    pub fn channel_rows_json(&self, default_confirmation_depth: u32) -> Result<String, JsError> {
-        let view = self
-            .ctx
-            .lineage(default_confirmation_depth, self.active_signer_vkh())
-            .map_err(js_err)?;
-        serde_json::to_string(&view.rows()).map_err(js_err)
+        serde_json::to_string(&list).map_err(js_err)
     }
 
     /// `id` is a row's `id`.
@@ -954,10 +973,36 @@ impl JsConsole {
         self.ctx.channel_set_tag_unicode(keytag, on);
     }
 
-    #[wasm_bindgen(js_name = queueJson)]
-    pub fn queue_json(&self) -> String {
-        serde_json::to_string(&self.ctx.queue_view())
-            .expect("QueueView serialization is infallible")
+    /// Queue, in flight, history. `tz_offset_min`: minutes east of UTC.
+    #[wasm_bindgen(js_name = txViewJson)]
+    pub fn tx_view_json(&self, tz_offset_min: i32) -> String {
+        serde_json::to_string(&self.ctx.tx_view(tz_offset_min))
+            .expect("TxView serialization is infallible")
+    }
+
+    /// A tx in flight or in history; throws for an unknown id.
+    #[wasm_bindgen(js_name = txDetailJson)]
+    pub fn tx_detail_json(&self, id: &str, tz_offset_min: i32) -> Result<String, JsError> {
+        let row = self.ctx.tx_detail(id, tz_offset_min).map_err(js_err)?;
+        Ok(serde_json::to_string(&row).expect("TxRow serialization is infallible"))
+    }
+
+    /// `ChannelTxs`.
+    #[wasm_bindgen(js_name = channelTxsJson)]
+    pub fn channel_txs_json(&self, keytag: &str, tz_offset_min: i32) -> String {
+        serde_json::to_string(&self.ctx.channel_txs(keytag, tz_offset_min))
+            .expect("ChannelTxs serialization is infallible")
+    }
+
+    #[wasm_bindgen(js_name = txCount)]
+    pub fn tx_count(&self) -> u32 {
+        self.ctx.tx_count() as u32
+    }
+
+    /// The poll intervals (seconds, 0 is off) a view offers for `Display.poll_secs`.
+    #[wasm_bindgen(js_name = pollChoices)]
+    pub fn poll_choices(&self) -> Vec<u32> {
+        crate::Display::POLL_CHOICES.to_vec()
     }
 
     // --- Provider mode (Settings toggle) -----------------------------------------------
@@ -1059,7 +1104,12 @@ impl JsConsole {
 
     #[wasm_bindgen(js_name = walletAddress)]
     pub fn wallet_address(&self, network: &str) -> Result<Option<String>, JsError> {
-        let network = NetworkId::from(Network::try_from(network).map_err(js_err)?);
+        let network =
+            if network == crate::config::DEVNET_NETWORK && network == self.ctx.config().network {
+                self.ctx.config().network_id().map_err(js_err)?
+            } else {
+                NetworkId::from(PublicNetwork::try_from(network).map_err(js_err)?)
+            };
         Ok(self.ctx.wallet_address(network).map(|a| a.to_string()))
     }
 }
@@ -1094,7 +1144,7 @@ pub struct JsConnect {
 
 #[wasm_bindgen]
 pub struct JsTxPlan {
-    network: String,
+    parameters: NetworkParameters,
     to: Option<Address<kind::Any>>,
     lovelace: u64,
 }
@@ -1185,7 +1235,7 @@ impl JsWallet {
     #[wasm_bindgen(js_name = sendPayment)]
     pub async fn send_payment(&mut self, plan: JsTxPlan) -> Result<String, JsError> {
         let to = need_to(&plan)?;
-        let hash = crate::send_payment(&mut self.mule, &plan.network, to, plan.lovelace)
+        let hash = plain::send_payment(&mut self.mule, &plan.parameters, to, plan.lovelace)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
@@ -1194,7 +1244,7 @@ impl JsWallet {
     /// Everything but the plan's amount, in as many txs as it takes; returns how many.
     pub async fn sweep(&mut self, plan: JsTxPlan) -> Result<u32, JsError> {
         let to = need_to(&plan)?;
-        let txs = crate::sweep(&mut self.mule, &plan.network, to, 30, plan.lovelace)
+        let txs = plain::sweep(&mut self.mule, &plan.parameters, to, 30, plan.lovelace)
             .await
             .map_err(js_err)?;
         Ok(txs as u32)
@@ -1203,7 +1253,7 @@ impl JsWallet {
     /// At the plan's address, else the wallet's own.
     #[wasm_bindgen(js_name = uploadReferenceScript)]
     pub async fn upload_reference_script(&mut self, plan: JsTxPlan) -> Result<String, JsError> {
-        let hash = crate::upload_reference_script(&mut self.mule, &plan.network, plan.to)
+        let hash = plain::upload_reference_script(&mut self.mule, &plan.parameters, plan.to)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
@@ -1211,23 +1261,28 @@ impl JsWallet {
 
     #[wasm_bindgen(js_name = teardownReferenceScript)]
     pub async fn teardown_reference_script(&mut self, plan: JsTxPlan) -> Result<String, JsError> {
-        let hash = crate::teardown_reference_script(&mut self.mule, &plan.network)
+        let hash = plain::teardown_reference_script(&mut self.mule, &plan.parameters)
             .await
             .map_err(js_err)?;
         Ok(hash.to_string())
     }
 
     /// Refresh, reference script, build, sign, submit, wait for landing, on the
-    /// job's copy. Never throws: `JsConsole.submitFinish` reports. `on_progress`
-    /// gets a line per step (`progress_line`).
+    /// job's copy. Never throws: `JsConsole.submitFinish` reports. `on_progress(line, txViewJson)`
+    /// on every step: `line` (`progress_line`) is undefined for what only a trace wants; the
+    /// view is `txViewJson(tz)` as the job has it.
     pub async fn submit(
         &mut self,
         mut job: JsSubmit,
+        tz_offset_min: i32,
         on_progress: Option<js_sys::Function>,
     ) -> JsSubmit {
-        let mut progress = |line: String| {
+        let mut progress = |p: crate::SubmitProgress| {
             if let Some(f) = &on_progress {
-                let _ = f.call1(&JsValue::NULL, &JsValue::from_str(&line));
+                let line = p.line.map_or(JsValue::UNDEFINED, |l| JsValue::from_str(&l));
+                let txs =
+                    serde_json::to_string(&p.txs).expect("TxView serialization is infallible");
+                let _ = f.call2(&JsValue::NULL, &line, &JsValue::from_str(&txs));
             }
         };
         let result =
@@ -1239,6 +1294,7 @@ impl JsWallet {
                         &mut client,
                         &clock,
                         &mut job.work,
+                        tz_offset_min,
                         &mut progress,
                     )
                     .await

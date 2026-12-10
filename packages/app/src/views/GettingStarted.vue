@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 // First-run guidance: what is still missing before the first channel. It
 // disappears by itself once a provider with terms and a wallet are in place.
 import { computed } from "vue";
@@ -12,19 +13,22 @@ const providers = view(
 const steps = computed(() => [
   {
     done: !!cfg.value.floe_url,
-    text: `Floe: ${cfg.value.floe_url || "not set"} (${cfg.value.network})`,
+    text: t("start.floe", {
+      url: cfg.value.floe_url,
+      network: cfg.value.network,
+    }),
     go: "connections",
     label: "Change",
   },
   {
     done: providers.value > 0,
-    text: "Add a provider to open channels with",
+    text: t("start.provider"),
     go: "providers",
     label: "Add provider",
   },
   {
     done: !!host.session,
-    text: "Connect a wallet to sign and submit",
+    text: t("start.wallet"),
     go: "wallet",
     label: "Connect wallet",
   },

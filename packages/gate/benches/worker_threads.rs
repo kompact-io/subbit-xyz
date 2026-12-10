@@ -46,7 +46,7 @@ const SPEND_PATH: &str = "/v1/spend/resource";
 
 fn catalog_dto() -> CatalogDto {
     CatalogDto {
-        resources: vec![(
+        resources: std::collections::BTreeMap::from([(
             "/{*rest}".to_string(),
             ResourceInfo {
                 cost: Cost::Flat(1),
@@ -57,7 +57,7 @@ fn catalog_dto() -> CatalogDto {
                 tags: None,
                 icon_url: None,
             },
-        )],
+        )]),
     }
 }
 

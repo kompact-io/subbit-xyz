@@ -8,27 +8,27 @@ use std::str::FromStr;
 use cardano_sdk::Hash;
 use ed25519_dalek::SigningKey;
 
-use subbit_core::{Hash28, VerifyingKey};
+use subbit_core::{Hash28, Secret, VerifyingKey};
 
 use crate::{Consumers, Error, IouKeys};
 
 /// Hex 32-byte ed25519 seed, the shape `subbit_stamp::account::Config::signing_key`
 /// expects, so an entry exports directly to Stamp.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SigningKeyHex(#[serde(with = "hex::serde")] [u8; 32]);
+pub struct SigningKeyHex(#[serde(with = "hex::serde")] Secret<[u8; 32]>);
 
 impl SigningKeyHex {
     /// The engine never draws its own entropy.
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self(seed)
+        Self(Secret::new(seed))
     }
 
     pub fn to_bytes(&self) -> [u8; 32] {
-        self.0
+        *self.0.expose()
     }
 
     pub fn verifying_key(&self) -> VerifyingKey {
-        let sk = SigningKey::from_bytes(&self.0);
+        let sk = SigningKey::from_bytes(self.0.expose());
         VerifyingKey::from(sk.verifying_key().to_bytes())
     }
 
@@ -40,7 +40,7 @@ impl SigningKeyHex {
 
 impl From<[u8; 32]> for SigningKeyHex {
     fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self(Secret::new(bytes))
     }
 }
 
@@ -52,7 +52,7 @@ impl FromStr for SigningKeyHex {
         let bytes: [u8; 32] = bytes
             .try_into()
             .map_err(|_| Error::Key("signing key must be 32 bytes".to_string()))?;
-        Ok(Self(bytes))
+        Ok(Self(Secret::new(bytes)))
     }
 }
 
@@ -142,6 +142,14 @@ impl Keyring {
         self.entries
             .values()
             .filter(|e| e.is_consumer)
+            .map(|e| e.consumer_hash())
+    }
+
+    /// The provider vkhs this keyring can sign for (`signing_key_for_provider`).
+    pub fn provider_signers(&self) -> impl Iterator<Item = Hash28> + '_ {
+        self.entries
+            .values()
+            .filter(|e| e.is_provider)
             .map(|e| e.consumer_hash())
     }
 
@@ -270,6 +278,26 @@ impl Keyring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hides_keys_but_the_store_keeps_hex() {
+        let mut keyring = Keyring::default();
+        let (none, none_ious) = (Consumers::default(), IouKeys::default());
+        let key = SigningKeyHex::from_seed([0xAB; 32]);
+        keyring
+            .insert("k".into(), key, true, true, false, &none, &none_ious)
+            .unwrap();
+        let key_hex = "ab".repeat(32);
+
+        let shown = format!("{keyring:?}");
+        assert!(shown.contains("SigningKeyHex(<redacted>)"));
+        assert!(!shown.contains(&key_hex) && !shown.contains("171"));
+
+        let json = serde_json::to_string(&keyring).unwrap();
+        assert!(json.contains(&format!("\"{key_hex}\"")));
+        let back: Keyring = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.entries["k"].key.to_bytes(), [0xAB; 32]);
+    }
 
     #[test]
     fn signing_key_for_iou_finds_only_iou_flagged_keys() {

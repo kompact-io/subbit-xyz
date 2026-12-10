@@ -1,0 +1,78 @@
+# Test deployment (not production): https://kompact-io.github.io/subbit-xyz/
+# /app/, /echo/, /docs/. Not gated: main only takes merges that passed CI.
+name: Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CC_wasm32_unknown_unknown: clang
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack,wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/app/package-lock.json
+      - name: app
+        run: |
+          bash packages/app/build-wasm.sh
+          (cd packages/app && npm ci && npm run build)
+      - name: echo
+        run: bash examples/echo/www/build.sh
+      - name: docs
+        run: |
+          cargo doc --workspace --no-deps --locked
+          .github/scripts/build-docs-index.sh target/doc
+      - name: assemble site
+        run: |
+          mkdir -p site/echo
+          cp -r packages/app/dist site/app
+          cp examples/echo/www/index.html examples/echo/www/favicon.png site/echo/
+          cp -r examples/echo/www/pkg site/echo/pkg
+          rm -f site/echo/pkg/.gitignore
+          cp -r target/doc site/docs
+          cat > site/index.html <<HTML
+          <!DOCTYPE html>
+          <html lang="en">
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>subbit-xyz (test)</title></head>
+          <body style="font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem">
+          <h1>subbit-xyz</h1>
+          <p>Test deployment. Test keys only; never real funds.</p>
+          <ul>
+          <li><a href="./app/">app</a></li>
+          <li><a href="./echo/">echo</a></li>
+          <li><a href="./docs/">docs</a></li>
+          </ul>
+          <p><small>${GITHUB_REF_NAME} @ <code>${GITHUB_SHA::7}</code></small></p>
+          </body>
+          </html>
+          HTML
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

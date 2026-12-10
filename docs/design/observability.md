@@ -22,13 +22,13 @@ Constraints, in order:
 
 ### Levels mean who is at fault
 
-| Level | Meaning                                    | Examples                                                      |
-| ----- | ------------------------------------------ | ------------------------------------------------------------- |
-| error | this process is broken or losing data      | redb commit failed, checkpoint failed, listener bind failed   |
-| warn  | a dependency misbehaved, we will retry     | Floe unreachable, index pull failed, claim tx rejected        |
-| info  | lifecycle and batch progress, bounded rate | startup, config summary, index batch applied, claim submitted |
-| debug | per request / per item detail              | one spend's outcome, one channel's backing transition         |
-| trace | internals                                  | buffer flush, carry-forward                                   |
+| Level | Meaning                                   | Examples                                                      |
+| ----- | ----------------------------------------- | ------------------------------------------------------------- |
+| error | this process is broken or losing data     | redb commit failed, checkpoint failed, listener bind failed   |
+| warn  | a dependency misbehaved, we will retry    | Floe unreachable, index pull failed, claim tx rejected        |
+| info  | lifecycle and state changes, bounded rate | startup, config summary, index batch applied, claim submitted |
+| debug | per request / per item detail             | one spend's outcome, one channel's backing transition         |
+| trace | internals                                 | buffer flush, carry-forward                                   |
 
 A client sending an old IOU is not a warning: it is a `debug` event and a counter increment.
 
@@ -50,19 +50,50 @@ readiness its "last failure".
 
 ### One subscriber
 
-Every binary calls `init_tracing(default)`: env filter, stderr, one JSON object per event
-(`timestamp`, `level`, `target`, `type`, `fields`, `spans`), or rendered for people as
-`<timestamp> <LEVEL> <type> {fields}`: on a tty unless `LOG_FORMAT=json`, elsewhere with
-`LOG_FORMAT=text` (the canary stack sets it). Coloured on a tty or with `FORCE_COLOR` (the
-stack sets that too), never with `NO_COLOR`.
+Every binary that logs calls `init_tracing(level)` (`info`; the interactive `subbit-console`
+CLI `warn`; `subbit-stamp` emits nothing and installs none): env filter, stderr, one JSON
+object per event (`timestamp`, `level`, `target`, `type`, `fields`, `spans`), or rendered for
+people as `<UTC date-time> <LEVEL> <component> <message> {fields}` (time to the second,
+`2026-12-09T11:25:49Z`): on a tty unless `LOG_FORMAT=json`, elsewhere with `LOG_FORMAT=text`.
+Coloured on a tty or with `FORCE_COLOR`, never with `NO_COLOR`. `LOG_COMPONENT` can override
+the text label (the Echo stack uses the process name).
+
+With `RUST_LOG` unset the filter is `level` plus `QUIET_DEPS` (`pingora`, `hyper`, `h2`,
+`rustls`, `tower`, `reqwest`, `tonic`, `quinn` at `warn`; see `subbit-telemetry`). A set
+`RUST_LOG` replaces the whole default, so `RUST_LOG=info` brings dependency INFO back. A
+malformed `RUST_LOG` or `LOG_FORMAT` falls back to the default with one `log_config_ignored`
+warning.
+
+`log` records (pingora, rustls, reqwest) are bridged in and rendered under their own target
+and level, e.g. `pingora_core::server`, without the bridge's `log.*` fields. Filter
+directives match that target.
+
+### Events are names, fields are conventional
+
+The message is a stable snake_case event name (`started`, `request_received`,
+`response_sent`), never prose. Field names:
+
+| What           | Field                                                                 |
+| -------------- | --------------------------------------------------------------------- |
+| an error       | `error = %e`, `e` a typed `thiserror` error (no `anyhow` in services) |
+| a transaction  | `tx_id`                                                               |
+| chain position | `height`, `slot`                                                      |
+| money          | `*_lovelace`                                                          |
+| a duration     | integer `*_ms`                                                        |
+| a socket addr  | `addr`, `*_addr`                                                      |
+| a channel      | `keytag`                                                              |
+
+INFO is lifecycle and state changes only. Per-request, per-tick and per-block events are
+DEBUG; their counts are metrics. A failing dependency logs on the transition (down, back up),
+not on every failed call.
 
 ### Values are Display
 
 Fields are `%value` (Display) or a plain number/bool/str, never `?value` (Debug): Debug output
-is unstable and unreadable. A value that renders as a JSON object or array (`%event.log()`,
-`%serde_json::json!(..)`) is inlined as JSON. An `Option` field is `x.map(field::display)`
+is unstable and unreadable. A value that renders as a JSON object or array
+(`%serde_json::json!(..)`) is inlined as JSON. An `Option` field is `x.map(field::display)`
 and is left out when `None`. `#[instrument]` takes `skip_all` plus explicit `fields`, and
-`err(Display)`. An `anyhow::Error` is logged once, where it is handled, as `format!("{e:#}")`.
+`err(Display)`.
 
 ## Health
 

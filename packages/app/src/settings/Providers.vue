@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 import { computed, ref } from "vue";
 import { store, view, run, J, fetchProvider } from "../engine.js";
 import Items from "../components/Items.vue";
@@ -30,14 +31,14 @@ const hows = [
   {
     value: "fetch",
     title: "Fetch from the provider",
-    blurb: "Ask the provider's URL for its terms.",
+    blurb: t("providers.fetch"),
   },
   {
     value: "manual",
     title: "Enter by hand",
-    blurb: "Provider key, asset, close period.",
+    blurb: t("providers.manual"),
   },
-  { value: "later", title: "Save the URL only", blurb: "Fetch terms later." },
+  { value: "later", title: "Save the URL only", blurb: t("providers.later") },
 ];
 const text = (p) =>
   `${p.label}: ${p.base_url} (${p.has_terms ? "terms known" + (p.fetched_text ? `, fetched ${p.fetched_text}` : "") : "no terms"})`;
@@ -118,13 +119,11 @@ import Info from "../components/Info.vue";
   <section v-else>
     <h2>
       Providers
-      <Info
-        text="Providers whose terms (asset, close period, confirmation depth) are used when you open channels."
-      />
+      <Info :text="t('providers.help')" />
     </h2>
     <Items
       :list="providers"
-      warn="Its terms are forgotten, so you can no longer open channels with it until you add it again."
+      :warn="t('providers.removeWarn')"
       :text="text"
       @remove="(p) => run(() => store.providersRemove(p.label))"
     >

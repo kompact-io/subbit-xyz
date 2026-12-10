@@ -232,7 +232,7 @@ mod tests {
         Embedded::new(
             backend,
             SigningKey::from([1u8; 32]),
-            NetworkId::from(cardano_sdk::Network::Preprod),
+            NetworkId::from(cardano_sdk::PublicNetwork::Preprod),
             None,
         )
     }

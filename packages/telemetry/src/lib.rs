@@ -17,30 +17,77 @@ pub use http::*;
 
 // --- Tracing ---
 
-/// Install the process-wide subscriber. `RUST_LOG` sets the filter,
-/// `default` applies when it is unset. Writes to stderr one JSON object per
-/// event, or rendered for people (see [`line`]): on a terminal unless
-/// `LOG_FORMAT=json`, elsewhere only with `LOG_FORMAT=text`. Rendered lines are
-/// coloured on a terminal or with `FORCE_COLOR`, never with `NO_COLOR`.
-pub fn init_tracing(default: &str) {
+/// Dependencies held at warn under the default filter: their INFO is
+/// per-connection noise. A set `RUST_LOG` replaces the whole default.
+pub const QUIET_DEPS: &str =
+    "pingora=warn,hyper=warn,h2=warn,rustls=warn,tower=warn,reqwest=warn,tonic=warn,quinn=warn";
+
+/// The filter used when `RUST_LOG` is unset: `level` plus [`QUIET_DEPS`].
+pub fn default_filter(level: &str) -> String {
+    format!("{level},{QUIET_DEPS}")
+}
+
+/// Install the process-wide subscriber. `RUST_LOG` sets the filter, else
+/// [`default_filter`]`(level)`. Writes to stderr one JSON object per event, or
+/// rendered for people (see [`line`]): on a terminal unless `LOG_FORMAT=json`,
+/// elsewhere only with `LOG_FORMAT=text`. Rendered lines are coloured on a
+/// terminal or with `FORCE_COLOR`, never with `NO_COLOR`. `LOG_COMPONENT`
+/// overrides the component label in text output. A malformed `RUST_LOG` or
+/// `LOG_FORMAT` falls back to the default, with a warn event saying so.
+/// `log` records are bridged in and rendered under their own target.
+pub fn init_tracing(level: &str) {
     use std::io::IsTerminal;
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into());
+    use tracing_subscriber::EnvFilter;
+    let default = default_filter(level);
+    let mut bad: Vec<(&str, String, String)> = Vec::new();
+    let filter = match std::env::var("RUST_LOG") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(s) if s.is_empty() => None,
+        Ok(s) => match EnvFilter::try_new(&s) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                bad.push(("RUST_LOG", s, e.to_string()));
+                None
+            }
+        },
+        Err(e @ std::env::VarError::NotUnicode(_)) => {
+            bad.push(("RUST_LOG", String::new(), e.to_string()));
+            None
+        }
+    }
+    .unwrap_or_else(|| EnvFilter::new(&default));
     let tty = std::io::stderr().is_terminal();
     let json = match std::env::var("LOG_FORMAT").as_deref() {
         Ok("json") => true,
         Ok("text") => false,
-        Ok(other) => panic!("LOG_FORMAT={other}: expected json or text"),
-        Err(_) => !tty,
+        Ok("") | Err(_) => !tty,
+        Ok(other) => {
+            bad.push((
+                "LOG_FORMAT",
+                other.to_owned(),
+                "expected json or text".into(),
+            ));
+            !tty
+        }
     };
     let set = |var| std::env::var_os(var).is_some_and(|v| !v.is_empty());
     let ansi = !json && (tty || set("FORCE_COLOR")) && !set("NO_COLOR");
+    let component = std::env::var("LOG_COMPONENT")
+        .ok()
+        .filter(|s| !s.is_empty());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .fmt_fields(line::Fields)
-        .event_format(line::Line { json, ansi })
+        .event_format(line::Line {
+            json,
+            ansi,
+            component,
+        })
         .init();
+    for (var, value, error) in bad {
+        tracing::warn!(var, value, error, "log_config_ignored");
+    }
 }
 
 // --- Counters ---
@@ -441,6 +488,11 @@ mod http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_filter_parses() {
+        tracing_subscriber::EnvFilter::try_new(default_filter("info")).unwrap();
+    }
 
     #[test]
     fn render_escapes_label_values_and_omits_empty_braces() {

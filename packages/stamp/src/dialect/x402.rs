@@ -220,7 +220,7 @@ mod tests {
             confirmation_depth: 3,
             min_iou_amount: 5_000,
             catalog: subbit_l2_dto::Catalog {
-                resources: vec![(
+                resources: std::collections::BTreeMap::from([(
                     "/{*rest}".to_string(),
                     subbit_l2_dto::ResourceInfo {
                         cost: subbit_l2_dto::Cost::Flat(0),
@@ -231,7 +231,7 @@ mod tests {
                         tags: None,
                         icon_url: None,
                     },
-                )],
+                )]),
             },
             reference_script: None,
         }

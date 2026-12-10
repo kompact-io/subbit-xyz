@@ -17,7 +17,20 @@ pub enum Outcome {
         status: u16,
         headers: HeaderMap,
         body: Option<Vec<u8>>,
+        error: Error,
     },
+}
+
+/// Why a call came back [`Outcome::Ko`]: for the caller's logs.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("gate unreachable: {0}")]
+    Transport(#[from] reqwest::Error),
+    /// Not 2xx or 4xx: relayed as 502, headers and body dropped.
+    #[error("gate answered {0}, out of spec")]
+    OutOfSpec(u16),
+    #[error("gate refused with {0}")]
+    Refused(u16),
 }
 
 /// A spend the gate accepted: the dialect-neutral [`Spent`] for the
@@ -56,10 +69,6 @@ impl Client {
             addr,
             http: reqwest::Client::builder().timeout(timeout).build()?,
         })
-    }
-
-    pub async fn spend(&self, path: &str, headers: &HeaderMap) -> Outcome {
-        self.call("spend", path, headers).await
     }
 
     /// Spend, for an application that gates its own routes: it learns no
@@ -132,10 +141,11 @@ impl Client {
     async fn call(&self, action: &str, path: &str, headers: &HeaderMap) -> Outcome {
         match self.request(action, path, headers).send().await {
             Ok(resp) => Self::interpret(resp).await,
-            Err(_err) => Outcome::Ko {
+            Err(e) => Outcome::Ko {
                 status: 502,
                 headers: HeaderMap::new(),
                 body: None,
+                error: e.into(),
             },
         }
     }
@@ -148,6 +158,7 @@ impl Client {
                 status: 502,
                 headers: HeaderMap::new(),
                 body: None,
+                error: Error::OutOfSpec(status.as_u16()),
             };
         }
         if status.is_client_error() {
@@ -157,6 +168,7 @@ impl Client {
                 status: status.as_u16(),
                 headers,
                 body,
+                error: Error::Refused(status.as_u16()),
             };
         }
         Outcome::Ok(resp.headers().clone())

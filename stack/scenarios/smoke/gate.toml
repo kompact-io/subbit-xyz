@@ -4,14 +4,6 @@
 
 finality_depth = 1
 
-[limiter]
-capacity = 30000
-
-[limiter.actions]
-iou = 6000
-reg = 10000
-auth = 3000
-
 # Flush and checkpoint on the 1 s timers; the amount thresholds (lovelace) are a backstop.
 [db.buffer]
 max_pending = 10_000_000
@@ -35,62 +27,86 @@ min_iou_amount = 0
 # (`i` 5 ... `m` 5_000), under both the gate-side (`/roman/x`) and client-side
 # (`/v1/spend/roman/x`) path. `i` is sized for a firehose: a by-id consumer at ~2.2k req/s
 # (22k/s over 10 consumers) spends ~2.6 ADA in 4 min.
-[terms.catalog]
-resources = [
-  [
-    "/roman/i",
-    { cost = { Flat = 5 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/i",
-    { cost = { Flat = 5 }, description = "Roman-numeral tier i", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/roman/v",
-    { cost = { Flat = 25 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/v",
-    { cost = { Flat = 25 }, description = "Roman-numeral tier v", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/roman/x",
-    { cost = { Flat = 50 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/x",
-    { cost = { Flat = 50 }, description = "Roman-numeral tier x", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/roman/l",
-    { cost = { Flat = 250 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/l",
-    { cost = { Flat = 250 }, description = "Roman-numeral tier l", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/roman/c",
-    { cost = { Flat = 500 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/c",
-    { cost = { Flat = 500 }, description = "Roman-numeral tier c", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/roman/d",
-    { cost = { Flat = 2500 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/d",
-    { cost = { Flat = 2500 }, description = "Roman-numeral tier d", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/roman/m",
-    { cost = { Flat = 5000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-  [
-    "/v1/spend/roman/m",
-    { cost = { Flat = 5000 }, description = "Roman-numeral tier m", mime_type = "text/plain", max_timeout_seconds = 60 },
-  ],
-]
+[terms.catalog.resources."/roman/i"]
+cost = { Flat = 5 }
+description = "Roman-numeral tier i"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/i"]
+cost = { Flat = 5 }
+description = "Roman-numeral tier i"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/roman/v"]
+cost = { Flat = 25 }
+description = "Roman-numeral tier v"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/v"]
+cost = { Flat = 25 }
+description = "Roman-numeral tier v"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/roman/x"]
+cost = { Flat = 50 }
+description = "Roman-numeral tier x"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/x"]
+cost = { Flat = 50 }
+description = "Roman-numeral tier x"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/roman/l"]
+cost = { Flat = 250 }
+description = "Roman-numeral tier l"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/l"]
+cost = { Flat = 250 }
+description = "Roman-numeral tier l"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/roman/c"]
+cost = { Flat = 500 }
+description = "Roman-numeral tier c"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/c"]
+cost = { Flat = 500 }
+description = "Roman-numeral tier c"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/roman/d"]
+cost = { Flat = 2500 }
+description = "Roman-numeral tier d"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/d"]
+cost = { Flat = 2500 }
+description = "Roman-numeral tier d"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/roman/m"]
+cost = { Flat = 5000 }
+description = "Roman-numeral tier m"
+mime_type = "text/plain"
+max_timeout_seconds = 60
+
+[terms.catalog.resources."/v1/spend/roman/m"]
+cost = { Flat = 5000 }
+description = "Roman-numeral tier m"
+mime_type = "text/plain"
+max_timeout_seconds = 60

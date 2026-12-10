@@ -35,10 +35,19 @@ pub(super) enum Cmd {
     #[command(subcommand)]
     Config(ConfigCmd),
     /// Fetch from Floe and show every channel with its state and available actions.
+    #[command(args_conflicts_with_subcommands = true)]
     Channels {
         /// Confirmation depth when no provider's terms say.
         #[arg(long, default_value_t = 10)]
         depth: u32,
+        /// mine (default), known (labelled parties too) or all on chain.
+        #[arg(long, value_enum, default_value_t = ScopeArg::Mine)]
+        scope: ScopeArg,
+        /// Tag, provider or keytag contains this (case-insensitive).
+        #[arg(long, default_value = "")]
+        search: String,
+        #[command(subcommand)]
+        cmd: Option<ChannelsCmd>,
     },
     /// What's staged, and what to do with it.
     #[command(subcommand)]
@@ -99,6 +108,35 @@ pub(super) enum ConfigCmd {
     ProviderMode {
         mode: Toggle,
     },
+    /// A local devnet: Floe and index URLs, and the seed's `profile.json`.
+    Devnet {
+        floe: String,
+        index: String,
+        profile: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum ScopeArg {
+    Mine,
+    Known,
+    All,
+}
+
+impl From<ScopeArg> for crate::Scope {
+    fn from(s: ScopeArg) -> Self {
+        match s {
+            ScopeArg::Mine => Self::Mine,
+            ScopeArg::Known => Self::Known,
+            ScopeArg::All => Self::All,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChannelsCmd {
+    /// Print the `StampSetup` line a client's stamp needs for this channel (a secret).
+    StampSetup { keytag: String },
 }
 
 #[derive(Subcommand)]

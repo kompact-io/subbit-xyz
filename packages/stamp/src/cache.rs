@@ -193,7 +193,7 @@ mod tests {
 
     fn catalog() -> Catalog {
         Catalog {
-            resources: vec![(
+            resources: BTreeMap::from([(
                 "/{*rest}".to_string(),
                 subbit_l2_dto::ResourceInfo {
                     cost: subbit_l2_dto::Cost::Flat(10),
@@ -204,7 +204,7 @@ mod tests {
                     tags: None,
                     icon_url: None,
                 },
-            )],
+            )]),
         }
     }
 

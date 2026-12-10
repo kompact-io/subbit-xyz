@@ -1,0 +1,87 @@
+# Generated from nix/stack.nix by the nix-sync hook: do not edit.
+---
+processes:
+  amaru:
+    command: stack/bin/devnet.sh amaru 127.0.0.1:18420 127.0.0.1:18421
+    depends_on:
+      devnet-seed:
+        condition: process_completed_successfully
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/amaru.log
+    readiness_probe:
+      exec:
+        command: stack/bin/devnet.sh amaru-ready 127.0.0.1:18420 127.0.0.1:18421
+      failure_threshold: 60
+      period_seconds: 2
+      timeout_seconds: 5
+    shutdown:
+      signal: 2
+      timeout_seconds: 30
+  chain-ready:
+    availability:
+      restart: 'no'
+    command: 'true'
+    depends_on:
+      devnet-ref:
+        condition: process_completed_successfully
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/chain-ready.log
+  devnet-ref:
+    availability:
+      restart: 'no'
+    command: stack/bin/devnet.sh ref http://127.0.0.1:18423
+    depends_on:
+      floe:
+        condition: process_healthy
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/devnet-ref.log
+  devnet-seed:
+    availability:
+      restart: 'no'
+    command: stack/bin/devnet.sh seed
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/devnet-seed.log
+  floe:
+    command: stack/bin/devnet.sh floe 127.0.0.1:18420 127.0.0.1:18421 127.0.0.1:18422 127.0.0.1:18423 127.0.0.1:18424
+    depends_on:
+      amaru:
+        condition: process_healthy
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/floe.log
+    readiness_probe:
+      exec:
+        command: stack/bin/devnet.sh floe-ready 127.0.0.1:18424
+      failure_threshold: 60
+      period_seconds: 2
+      timeout_seconds: 5
+version: '0.5'

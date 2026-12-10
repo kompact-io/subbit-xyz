@@ -1,12 +1,12 @@
-//! Floe discovery of live txos at whitelisted validators, generic over
-//! `floe_client::Backend`. Backs the queue's live-txo cache and submit's
-//! ref-script lookup; lineage is `Ctx::refresh_lineage`.
+//! Floe discovery, generic over `floe_client::Backend`: live txos at whitelisted
+//! validators (the queue's live-txo cache) and providers' published reference scripts
+//! (submit's ref-script lookup). Lineage is `Ctx::refresh_lineage`.
 
 use std::collections::BTreeSet;
 
 use cardano_sdk::Hash;
 use floe_client::Backend;
-use floe_dto_http::query::Utxo;
+use floe_dto_http::query::{ReadUtxosRequest, TxoRef, Utxo};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum ReferenceSource {
@@ -27,6 +27,19 @@ pub async fn discover_live(
         items.extend(floe_client::search_live(backend, pay_hash, None).await?.0);
     }
     Ok(items)
+}
+
+/// The unspent outputs among `keys`: each known provider's published reference script,
+/// which sits at the provider's own address, outside every validator's live set.
+pub async fn read_unspent(
+    backend: &mut impl Backend,
+    keys: Vec<TxoRef>,
+) -> floe_client::Result<Vec<Utxo>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items = backend.read_utxos(ReadUtxosRequest { keys }).await?.items;
+    Ok(items.into_iter().filter(|u| u.spent_by.is_none()).collect())
 }
 
 #[cfg(test)]

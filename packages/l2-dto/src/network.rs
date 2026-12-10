@@ -11,6 +11,10 @@ pub enum Network {
     Preprod,
     #[n(2)]
     Preview,
+    /// Local private devnet using Cardano network magic 42. Not a public network.
+    #[n(3)]
+    #[cfg_attr(feature = "serde", serde(rename = "devnet"))]
+    Devnet,
 }
 
 impl Network {
@@ -21,6 +25,7 @@ impl Network {
             Network::Mainnet => "cip34:1-764824073",
             Network::Preprod => "cip34:0-1",
             Network::Preview => "cip34:0-2",
+            Network::Devnet => "cip34:0-42",
         }
         .to_string()
     }
@@ -32,8 +37,35 @@ impl Network {
             Network::Mainnet => "cardano:mainnet",
             Network::Preprod => "cardano:preprod",
             Network::Preview => "cardano:preview",
+            Network::Devnet => "cardano:devnet-42",
         }
         .to_string()
+    }
+}
+
+/// Not a recognised CAIP-2 or CIP-34 identifier for a [`Network`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unrecognised network identifier {0:?}")]
+pub struct UnknownNetwork(pub String);
+
+impl Network {
+    const ALL: [Network; 4] = [
+        Network::Mainnet,
+        Network::Preprod,
+        Network::Preview,
+        Network::Devnet,
+    ];
+}
+
+/// Accepts either the CAIP-2 (`to_caip2`) or CIP-34 (`to_cip34`) form.
+impl std::str::FromStr for Network {
+    type Err = UnknownNetwork;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Network::ALL
+            .into_iter()
+            .find(|n| s == n.to_caip2() || s == n.to_cip34())
+            .ok_or_else(|| UnknownNetwork(s.to_string()))
     }
 }
 
@@ -43,6 +75,27 @@ impl std::fmt::Display for Network {
             Network::Mainnet => "mainnet",
             Network::Preprod => "preprod",
             Network::Preview => "preview",
+            Network::Devnet => "devnet",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_both_forms_for_every_network() {
+        for n in Network::ALL {
+            assert_eq!(n.to_caip2().parse::<Network>(), Ok(n));
+            assert_eq!(n.to_cip34().parse::<Network>(), Ok(n));
+        }
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        for s in ["", "cip34:0-3", "cardano:foo", "preprod"] {
+            assert!(s.parse::<Network>().is_err(), "{s}");
+        }
     }
 }

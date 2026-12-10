@@ -66,8 +66,30 @@ async fn dispatch(
                 *dirty = true;
                 r.out(ctx.config())?;
             }
+            ConfigCmd::Devnet {
+                floe,
+                index,
+                profile,
+            } => {
+                let devnet = crate::config::Devnet::from_profile_file(&profile)?;
+                ctx.config_set_devnet(floe, index, devnet);
+                *dirty = true;
+                r.out(ctx.config())?;
+            }
         },
-        Cmd::Channels { depth } => {
+        Cmd::Channels {
+            cmd: Some(ChannelsCmd::StampSetup { keytag }),
+            ..
+        } => {
+            let setup = ctx.stamp_setup_for_keytag(&keytag)?;
+            r.secret(&keytag, &setup.to_string())?;
+        }
+        Cmd::Channels {
+            depth,
+            scope,
+            search,
+            cmd: None,
+        } => {
             let mut backend = floe(ctx).await?;
             // The synced lineage lives next to the store, so a run is a delta.
             let sync = io::sync_path(store);
@@ -76,13 +98,14 @@ async fn dispatch(
             io::write_sync(&sync, &ctx.sync_state_export());
             *dirty = true;
             r.note(format!("{live} live txo(s)"));
-            let view = ctx.lineage(depth, ctx.wallet_vkh())?;
-            let table: Vec<_> = view
-                .rows()
-                .into_iter()
-                .map(|c| json!({ "consumer": c.consumer, "provider": c.provider, "tag": c.tag_text, "state": c.state, "finality": c.finality, "actions": c.actions, "lines": c.lines.len(), "mine": c.mine, "known": c.known }))
-                .collect();
-            r.out_as(&view, &table)?;
+            let query = crate::ChannelQuery {
+                scope: scope.into(),
+                search,
+                expand_done: true,
+                ..Default::default()
+            };
+            let list = ctx.channel_list(&query, depth, ctx.wallet_vkh(), 0)?;
+            r.channel_list(&list)?;
         }
         Cmd::Queue(q) => queue(q, ctx, r, dirty)?,
         Cmd::Tag { keytag, mode } => {
@@ -100,7 +123,12 @@ async fn dispatch(
                 &mut backend,
                 &clock,
                 ctx,
-                &mut |line| r.note(line),
+                0,
+                &mut |p| {
+                    if let Some(line) = p.line {
+                        r.note(line);
+                    }
+                },
             )
             .await?;
             r.out(&json!({ "tx": hash.to_string() }))?;
@@ -303,9 +331,13 @@ async fn dispatch(
                     .map_err(|e| Error::Wallet(e.to_string()))?;
                 let mut wallet = embedded(ctx).await?;
                 r.note("sending -- waiting for it to land");
-                let hash =
-                    crate::send_payment(&mut wallet, &ctx.config().network.clone(), to, lovelace)
-                        .await?;
+                let hash = crate::send_payment(
+                    &mut wallet,
+                    &ctx.config().network_parameters()?,
+                    to,
+                    lovelace,
+                )
+                .await?;
                 r.out(&json!({ "tx": hash.to_string(), "amount": ctx.amount_text(&subbit_core::Asset::Lovelace, lovelace) }))?;
             }
             WalletCmd::Sweep {
@@ -320,7 +352,7 @@ async fn dispatch(
                 r.note("sweeping -- waiting for each batch to land");
                 let txs = crate::sweep(
                     &mut wallet,
-                    &ctx.config().network.clone(),
+                    &ctx.config().network_parameters()?,
                     to,
                     max_inputs,
                     margin,
@@ -332,17 +364,17 @@ async fn dispatch(
         },
         Cmd::Reference(c) => {
             let mut wallet = embedded(ctx).await?;
-            let network = ctx.config().network.clone();
+            let parameters = ctx.config().network_parameters()?;
             let hash = match c {
                 ReferenceCmd::Upload { address } => {
                     let address = address
                         .map(|a| cardano_sdk::Address::from_str(&a))
                         .transpose()
                         .map_err(|e| Error::Wallet(e.to_string()))?;
-                    crate::upload_reference_script(&mut wallet, &network, address).await?
+                    crate::upload_reference_script(&mut wallet, &parameters, address).await?
                 }
                 ReferenceCmd::Teardown => {
-                    crate::teardown_reference_script(&mut wallet, &network).await?
+                    crate::teardown_reference_script(&mut wallet, &parameters).await?
                 }
             };
             r.out(&json!({ "tx": hash.to_string() }))?;
@@ -372,18 +404,39 @@ fn queue(cmd: QueueCmd, ctx: &mut Ctx, r: &Render, dirty: &mut bool) -> Result<(
     };
     match cmd {
         QueueCmd::Show => {
-            let view = ctx.queue_view();
-            let opens: Vec<_> = view
+            let view = ctx.tx_view(0);
+            let section = &view.queue;
+            let opens: Vec<_> = section
                 .open_rows
                 .iter()
                 .map(|o| json!({ "keytag": o.keytag, "tag": o.tag_text, "provider": o.provider, "amount": o.amount_text, "close period": o.close_period_text }))
                 .collect();
-            let actions: Vec<_> = view
+            let actions: Vec<_> = section
                 .actions
                 .iter()
                 .map(|a| json!({ "channel": a.channel, "action": a.action, "amount": a.amount_text, "known": a.live }))
                 .collect();
-            r.out_as(&view, &json!({ "opens": opens, "actions": actions, "in_flight": view.in_flight, "ready": view.ready }))?;
+            let txs = |rows: &[crate::TxRow]| -> Vec<serde_json::Value> {
+                rows.iter()
+                    .map(|t| {
+                        let steps: Vec<String> = t
+                            .steps
+                            .iter()
+                            .map(|s| match &s.amount_text {
+                                Some(a) => {
+                                    format!("{} {a} on {}", s.step, crate::fmt_short(&s.keytag))
+                                }
+                                None => format!("{} on {}", s.step, crate::fmt_short(&s.keytag)),
+                            })
+                            .collect();
+                        json!({
+                            "tx": t.id, "state": t.state_text, "progress": t.progress_text,
+                            "at": t.at_text, "reason": t.message, "steps": steps.join(", "),
+                        })
+                    })
+                    .collect()
+            };
+            r.out_as(&view, &json!({ "opens": opens, "actions": actions, "in_flight": txs(&view.in_flight), "history": txs(&view.history), "ready": section.ready }))?;
         }
         QueueCmd::Open {
             provider,

@@ -91,7 +91,7 @@ enum Mode {
 
 fn empty_catalog() -> Catalog {
     Catalog::new(CatalogDto {
-        resources: Vec::new(),
+        resources: std::collections::BTreeMap::new(),
     })
     .expect("an empty catalog never fails to index")
 }

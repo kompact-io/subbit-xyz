@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use subbit_core::Tag;
+use subbit_core::{Secret, Tag};
 
 use crate::{Id, id};
 
@@ -27,7 +27,10 @@ pub enum SetupError {
 
 impl StampSetup {
     pub fn new(signing_key: [u8; 32], tag: Tag) -> Self {
-        Self(id::Config { signing_key, tag })
+        Self(id::Config {
+            signing_key: Secret::new(signing_key),
+            tag,
+        })
     }
 }
 
@@ -42,7 +45,7 @@ impl fmt::Display for StampSetup {
         write!(
             f,
             "{PREFIX}{}:{}",
-            hex::encode(self.0.signing_key),
+            hex::encode(self.0.signing_key.expose()),
             self.0.tag
         )
     }
@@ -73,8 +76,18 @@ mod tests {
         let text = setup.to_string();
         assert_eq!(text, format!("subbit-stamp:1:{}:74", "07".repeat(32)));
         let back: StampSetup = text.parse().unwrap();
-        assert_eq!(back.0.signing_key, [7; 32]);
+        assert_eq!(back.0.signing_key.expose(), &[7; 32]);
         assert_eq!(back.0.tag, Tag::from(b"t".to_vec()));
+    }
+
+    #[test]
+    fn debug_redacts_the_key_display_does_not() {
+        let setup = StampSetup::new([0xAB; 32], Tag::from(b"t".to_vec()));
+        let key_hex = "ab".repeat(32);
+        let shown = format!("{setup:?}");
+        assert!(shown.contains("signing_key: <redacted>"));
+        assert!(!shown.contains(&key_hex) && !shown.contains("171"));
+        assert!(setup.to_string().contains(&key_hex));
     }
 
     #[test]

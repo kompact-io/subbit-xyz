@@ -1,0 +1,82 @@
+# Generated from nix/stack.nix by the nix-sync hook: do not edit.
+---
+processes:
+  console:
+    command: stack/bin/echo-console.sh 6433 http://127.0.0.1:18423 http://127.0.0.1:7823 http://127.0.0.1:6432
+    depends_on:
+      echo-proxy:
+        condition: process_healthy
+      subbit-index:
+        condition: process_healthy
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/console.log
+    readiness_probe:
+      failure_threshold: 60
+      http_get:
+        host: 127.0.0.1
+        path: /dev-store.json
+        port: 6433
+      period_seconds: 2
+      timeout_seconds: 5
+  echo-proxy:
+    command: echo-proxy --config /dev/null run
+    depends_on:
+      echo-server:
+        condition: process_started
+      subbit-gate:
+        condition: process_healthy
+    environment:
+    - ECHO_PROXY_LISTEN=127.0.0.1:6432
+    - ECHO_PROXY_SUBBIT__GATE=127.0.0.1:7822
+    - ECHO_PROXY_UPSTREAM=127.0.0.1:3246
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/echo-proxy.log
+    readiness_probe:
+      failure_threshold: 60
+      http_get:
+        host: 127.0.0.1
+        path: /v1/terms
+        port: 6432
+      period_seconds: 2
+      timeout_seconds: 5
+  echo-server:
+    command: echo-server --addr 127.0.0.1 --port 3246
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/echo-server.log
+  smoke:
+    availability:
+      restart: 'no'
+    command: stack/bin/echo-smoke.sh http://127.0.0.1:18423 http://127.0.0.1:7823 http://127.0.0.1:6432 http://127.0.0.1:9824
+    depends_on:
+      echo-proxy:
+        condition: process_healthy
+      subbit-claim:
+        condition: process_healthy
+    disabled: true
+    log_configuration:
+      disable_json: true
+      fields_order:
+      - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: stack/.state/runs/current/smoke.log
+version: '0.5'

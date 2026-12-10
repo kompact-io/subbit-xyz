@@ -1,0 +1,40 @@
+# Canary L1 saturation: results.md §3's "24 h saturate" shape, held for ~25 min instead of a
+# day. 450 live consumers, a third of the 30 ms pace at about 3x the amount, so claim's Sub
+# batches (min_total 60 ADA, claim.toml) fill txs by bytes and blocks run ~70-80% of steps.
+# Layered over the network's base (`stack/<network>/canary.toml`): keys, network, Floe.
+#
+# Flux: ~11 spends/s x mean 1,500 lovelace (`c` 500, `d` 2,500; gate.toml) = ~0.017 ADA/s
+# each, ~450 ADA/min over 450 live. A consumer lives ~16 ADA + 10-20 ADA of Adds = ~25 min.
+# Arrivals stop after `max_rounds`; the drain then closes everyone. Some channels may Elapse
+# under saturation: `require_claim_win` is off.
+#
+# Devnet blocks come ~10x as often, so the same flux leaves its L1 mostly idle: its claim
+# thresholds are l1-saturate-devnet/claim.toml's.
+
+elapse_margin_secs = 120
+max_loop_time_secs = 7200
+scan_consumers = 4096
+round_secs = 60
+max_rounds = 25
+drain_grace_rounds = 40
+require_claim_win = false
+# About half amaru's ~11-tx mempool, as in the 24 h run.
+max_in_flight = 6
+chain_step_timeout_secs = 720
+
+[personas.light]
+deposit = [15_000_000, 18_000_000]
+adds = { kind = "threshold", budget = [
+  10_000_000,
+  20_000_000,
+], trigger_at = 7_000_000, up_to = 16_000_000 }
+levels = { c = 1, d = 1 }
+pipeline = 2
+behaviour = { paced = { every_ms = [60, 120] } }
+
+[spawn]
+mix = { light = 1 }
+dialects = { vanilla = 1, x402 = 1 }
+target_live = 450
+expected_lifetime_rounds = 25
+max_per_round = 60

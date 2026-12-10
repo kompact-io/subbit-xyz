@@ -36,17 +36,26 @@ pub fn init(
     };
     let existing_network = existing
         .as_ref()
-        .and_then(|t| t.get("network")?.as_str().map(Network::try_from))
+        .and_then(|t| {
+            t.get("network")?
+                .as_str()
+                .map(|s| s.parse::<cardano_sdk::PublicNetwork>().map(Network::from))
+        })
         .transpose()
         .with_context(|| format!("{}: `network`", path.display()))?;
-    let network = network.or(existing_network).unwrap_or(Network::Preprod);
+    let network = network.or(existing_network).unwrap_or(Network::PREPROD);
     let floe = match floe {
         Some(floe) => floe,
         None => existing
             .as_ref()
             .filter(|_| existing_network == Some(network))
             .and_then(|t| t.get("floe_endpoint")?.as_str().map(str::to_string))
-            .or_else(|| subbit_floe::public_endpoint(network).map(str::to_string))
+            .or_else(|| {
+                cardano_sdk::PublicNetwork::try_from(network)
+                    .ok()
+                    .and_then(subbit_floe::public_endpoint)
+                    .map(str::to_string)
+            })
             .ok_or_else(|| anyhow::anyhow!("no Floe endpoint known for {network}: pass --floe"))?,
     };
 
@@ -111,10 +120,10 @@ wallet_skey_file = \"{WALLET}\"
 }
 
 fn l2_network(network: Network) -> subbit_l2_dto::Network {
-    match network {
-        Network::Mainnet => subbit_l2_dto::Network::Mainnet,
-        Network::Preprod => subbit_l2_dto::Network::Preprod,
-        Network::Preview => subbit_l2_dto::Network::Preview,
+    match cardano_sdk::PublicNetwork::try_from(network).expect("public network") {
+        cardano_sdk::PublicNetwork::Mainnet => subbit_l2_dto::Network::Mainnet,
+        cardano_sdk::PublicNetwork::Preprod => subbit_l2_dto::Network::Preprod,
+        cardano_sdk::PublicNetwork::Preview => subbit_l2_dto::Network::Preview,
     }
 }
 
@@ -133,7 +142,7 @@ mod tests {
     fn a_fresh_dir_gets_identity_and_keys() {
         let d = dir("fresh");
         let out = init(&d, None, None).unwrap();
-        assert_eq!(out.network, Network::Preprod);
+        assert_eq!(out.network, Network::PREPROD);
         assert!(out.keys.iter().all(|(_, o)| *o == Outcome::Wrote));
         assert!(out.wallet_address.starts_with("addr_test1"));
         let table: toml::Table =
@@ -160,8 +169,10 @@ mod tests {
             .extract()
             .unwrap();
         assert_eq!(config.network, subbit_l2_dto::Network::Preprod);
-        config.l2_seed().unwrap();
-        config.wallet_skey().unwrap();
+        let shown = format!("{config:?}");
+        for key in [config.l2_seed().unwrap(), config.wallet_skey().unwrap()] {
+            assert!(!shown.contains(&hex::encode(key)));
+        }
     }
 
     #[test]
@@ -182,7 +193,7 @@ mod tests {
     #[test]
     fn a_network_without_a_public_floe_needs_one() {
         let d = dir("preview");
-        let err = init(&d, Some(Network::Preview), None).unwrap_err();
+        let err = init(&d, Some(Network::PREVIEW), None).unwrap_err();
         assert!(err.to_string().contains("--floe"), "{err}");
     }
 }

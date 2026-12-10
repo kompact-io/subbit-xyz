@@ -1,4 +1,5 @@
 <script setup>
+import { t } from "../text.js";
 // Shown instead of the app when the browser cannot keep data ("blocked") or
 // the stored data cannot be read ("corrupt"). Nothing here writes to storage
 // unless the user asks, so no choice is made for them.
@@ -23,15 +24,13 @@ const restore = (e) =>
 
 <template>
   <section v-if="host.problem === 'blocked'">
-    <h2>This browser won't let the console keep data</h2>
+    <h2>{{ t("storage.blocked.title") }}</h2>
     <p>
-      Storage is blocked here (often a private window, or a browser setting).
-      You can carry on, but <b>nothing will be saved</b>: closing this tab loses
-      everything, including any keys you create.
+      {{ t("storage.blocked.lead") }} <b>{{ t("storage.blocked.bold") }}</b
+      >{{ t("storage.blocked.tail") }}
     </p>
     <p class="dim">
-      For anything you want to keep, open the console in a normal window. Or
-      carry on and use Settings → Data → Export before you close.
+      {{ t("storage.blocked.advice") }}
     </p>
     <div class="row">
       <button class="primary" @click="continueSessionOnly">
@@ -44,11 +43,11 @@ const restore = (e) =>
   </section>
 
   <section v-else-if="host.problem === 'corrupt'">
-    <h2>Your saved data couldn't be read</h2>
+    <h2>{{ t("storage.corrupt.title") }}</h2>
     <p>
-      The console has data stored in this browser, but it is not valid.
-      <b>Nothing has been changed or deleted</b>, and nothing will be saved
-      until you decide below.
+      {{ t("storage.corrupt.lead") }}
+      <b>{{ t("storage.corrupt.bold") }}</b
+      >{{ t("storage.corrupt.tail") }}
     </p>
     <pre>{{ host.loadError }}</pre>
     <div class="row">
@@ -64,12 +63,11 @@ const restore = (e) =>
       </button>
     </div>
     <h3>Restore a backup</h3>
-    <p class="dim">A file made by Export. It replaces the unreadable data.</p>
+    <p class="dim">{{ t("storage.corrupt.restore") }}</p>
     <input type="file" accept="application/json,.json" @change="restore" />
     <h3>Start over</h3>
     <p class="dim">
-      Erases the unreadable data and starts the setup again. Download it first
-      if it might matter.
+      {{ t("storage.corrupt.startOver") }}
     </p>
     <div class="row">
       <input v-model="typed" placeholder="type delete to confirm" />

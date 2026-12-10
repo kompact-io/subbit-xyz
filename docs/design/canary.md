@@ -11,7 +11,7 @@ date: 2026-11-24
 Floe, and spends against a real `subbit-gate` on the same host. It is a consumer only: it is
 given the gate's URL and the index's URL, reads the provider's terms from the gate, and uses
 `subbit-console`'s engine for every chain step. The providers run beside it in the
-`canary-stack` process-compose stack (`stack/README.md`).
+process-compose stack, as its `canary` app (`stack/README.md`).
 
 It is both an end-to-end check and the L2 throughput benchmark. Measured numbers live in the
 repo root's [`results.md`](../../results.md).
@@ -22,7 +22,7 @@ signing is 50-60x slower.
 
 ## Running
 
-Canary runs as the `canary` process of the `canary-stack` stack, once the index, the gate
+Canary runs as the `canary` process of the stack's `canary` app, once the index, the gate
 and claim are healthy. `stack/README.md` covers starting a scenario, stopping it and tidying.
 The subcommands are `run`, `status` (which channels on chain are this run's, by stage) and
 `tidy`.
@@ -74,13 +74,12 @@ N times `round_secs`, never exactly that.
 
 - Built by the spawner when due, which also connects its stamp (the `/v1/terms` fetch).
   Nothing spends before its channel is first seen.
-- `run(view)` returns `Open` while it has no channel; then an `Add` whenever its balance
-  runs low (see Add threshold); then `Close` once the `Add` budget is spent and the
-  balance is low again, or once its L2 loop has stopped; then `Elapse`/`End`. It is a
-  function of what it sees: no clock, no memory of what it asked before.
-- A consumer's effective balance is `amount + subbed` from its channel (everything paid in;
-  only an `Add` raises it) less the L2 loop's `spent`. How much of the `Add` budget is used
-  is read off the chain the same way: `funded - deposit`.
+- `run(view)` returns `Open` while it has no channel, then whatever its L1 decision picks
+  from the `Can` list (see [L1 decisions](#l1-decisions)). It is a function of what it sees
+  and what its L2 loop reports: no clock, no memory of what it asked before.
+- A consumer's remaining balance is `funded` (`amount + subbed` from its channel: everything
+  paid in; only an `Add` raises it) less the L2 loop's `spent`. What its `Add`s have paid
+  in is read off the chain the same way, as `funded - deposit`.
 - A consumer with a step still in the chain queue is skipped: not asked at all that round.
   A step stays queued while it is staged, in the tx next in line, or in a tx the lifecycle
   still follows (in the mempool or in a block not yet final), and while a tx that died puts
@@ -119,29 +118,83 @@ A `Behaviour` decides only `Wait(d)` or `Spend(level)` from a context (the tally
 the consecutive-failure streak, time since start). The guards every behaviour shares live
 in one loop:
 
-| guard          | effect                                                                                                                                                                                                                                                                                                     |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| reject backoff | every rejected spend pauses _issuing_ for `reject_backoff_secs`, even when flat out (without it a firehose floods gate with 402s while `Open` clears finality); requests already in flight carry on                                                                                                        |
-| failure cap    | `failure_cap` consecutive counted failures stop the loop, counted in completion order; any success resets the streak. Requests already in flight when the cap trips still finish and are tallied                                                                                                           |
-| amount cutoff  | stops issuing once what has been served plus the cost of what is in flight reaches the persona's cutoff, so it overshoots by nothing more than a request that was already counted; if an in-flight request is then rejected there is room again, and the loop ends `Cutoff` only when nothing is in flight |
-| close signal   | the consumer staging its L1 `Close` stops the loop (`Closing`): no more requests are issued, the requests in flight finish, the final tally is published, even with `Add`s still pending                                                                                                                   |
-| stop reasons   | `Inactive` is `Closed`, `NoChannel` after a success is `Completed`, `MutualNotSupported` is `Unsupported`                                                                                                                                                                                                  | (the first one to fire is reported; later in-flight outcomes are tallied but do not change it) |
+| guard          | effect                                                                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| reject backoff | every rejected spend pauses _issuing_ for `reject_backoff_secs`, even when flat out (without it a firehose floods gate with 402s while `Open` clears finality); requests already in flight carry on |
+| failure cap    | `failure_cap` consecutive counted failures stop the loop, counted in completion order; any success resets the streak. Requests already in flight when the cap trips still finish and are tallied    |
+| close signal   | the consumer staging its L1 `Close` stops the loop (`Closing`): no more requests are issued, the requests in flight finish, the final tally is published, even with `Add`s still pending            |
+| stop reasons   | `Inactive` is `Closed`, `NoChannel` after a success is `Completed`, `MutualNotSupported` is `Unsupported`                                                                                           | (the first one to fire is reported; later in-flight outcomes are tallied but do not change it) |
 
-`NoChannel` before the first success and `InsufficientFunds` are awaited, not counted: an
-`Open` or an `Add` is expected to resolve them and may take minutes.
+`NoChannel` before the first success and `InsufficientFunds` are awaited, not counted. An
+`Open` resolves the first. L1 resolves the second, with an `Add` if one is left, else a
+`Close`. A loop never ends itself for lack of funds, and never waits on an `Add` that
+cannot come. The loop reports the latest `InsufficientFunds` to L1 as a fact.
 
-A persona with `pipeline = [lo, hi]` (default `[1, 1]`) draws a window `W` per consumer. `W = 1` is the stamp in by-id mode, one request at a time, exactly as before. `W > 1` builds the stamp in standard mode with `with_max_in_flight(W)` (by-id cannot pipeline), both dialects, and the loop keeps up to `W` requests in flight through the one shared client. Each `Spend` the behaviour decides issues one request, so `paced { every_ms = [0, 0] }` keeps the window full; a `Wait(d)` delays only the next issue. The stamp itself waits internally when its window is full or a top-up IOU is outstanding. A stamp's gate-side `OldIou` under pipelining would be a finding, not something the loop papers over. The first x402 request, the one that learns the terms, is sent alone; the others wait for it.
+A persona's `pipeline` (default 1) draws a window `W` per consumer. `W = 1` is the stamp in by-id mode, one request at a time, exactly as before. `W > 1` builds the stamp in standard mode with `with_max_in_flight(W)` (by-id cannot pipeline), both dialects, and the loop keeps up to `W` requests in flight through the one shared client. Each `Spend` the behaviour decides issues one request, so `paced { every_ms = 0 }` keeps the window full; a `Wait(d)` delays only the next issue. The stamp itself waits internally when its window is full or a top-up IOU is outstanding. A stamp's gate-side `OldIou` under pipelining would be a finding, not something the loop papers over. The first x402 request, the one that learns the terms, is sent alone; the others wait for it.
 
-Presets: `paced { every_ms = [lo, hi] }` (steady when equal, jitter when wider, flat out
-at zero) and `bursty { n, spacing_ms, gap_ms }`. Levels are drawn per spend from the
-persona's list.
+Behaviours are presets: `paced { every_ms }` (steady when fixed, jitter when a range, flat
+out at 0) and `bursty { n, spacing_ms, gap_ms }`. Neither ends by itself: a loop runs
+until L1 closes it or a rejection stops it.
 
 ### Personas and spawning
 
-A persona is a distribution over consumers (deposit, dialect, adds, behaviour, levels,
-cutoff, pipeline window). `[spawn].mix` weights personas; consumers are dealt from a shuffled deck, so each
-block of `sum(weights)` has exactly that ratio. Every draw is seeded from `l2_seed` and the
-consumer index, so a config reproduces its population.
+A persona is a distribution over consumers, made of presets with a few surfaced parameters.
+Every `[lo, hi]` is a uniform draw, inclusive, made once per consumer unless noted, and a
+bare number is fixed. Units are the key's: amounts are in the channel's asset (lovelace for
+an ADA channel), `count` is a count, and `*_ms` are milliseconds. Unknown keys are errors.
+
+```toml
+[personas.steady]
+deposit   = [5_000_000, 6_000_000]
+adds      = { kind = "simple", count = [1, 2], amount = [1_000_000, 1_500_000] }
+levels    = { m = 1 }
+pipeline  = 1
+behaviour = { paced = { every_ms = 100 } }
+
+[personas.jitter]
+deposit   = [5_000_000, 6_000_000]
+adds      = { kind = "threshold", budget = [5_000_000, 10_000_000], trigger_at = 1_000_000, up_to = 6_000_000 }
+levels    = { d = 1, m = 1 }
+behaviour = { paced = { every_ms = [20, 400] } }
+
+[personas.bursty]
+deposit   = 5_000_000
+levels    = { m = 1 }
+behaviour = { bursty = { n = [5, 20], spacing_ms = 20, gap_ms = [500, 3_000] } }
+```
+
+| key         | meaning                                                                  |
+| ----------- | ------------------------------------------------------------------------ |
+| `deposit`   | the `Open` amount                                                        |
+| `adds`      | optional; how the consumer tops up, by `kind` (below). Absent: no `Add`s |
+| `levels`    | catalog route → weight; one route drawn per spend                        |
+| `pipeline`  | spends in flight (default 1)                                             |
+| `behaviour` | the L2 preset: when to spend                                             |
+
+`adds` is tagged by `kind`:
+
+- `simple { count, amount }`: `count` `Add`s of `amount` each (drawn per `Add`), one per
+  round from the round the channel is live, whatever the balance. The amounts are drawn at
+  spawn, so which have landed is the prefix of them that `funded - deposit` covers.
+- `threshold { budget, trigger_at, up_to }`: an `Add` whenever the remaining balance is at
+  most `trigger_at` or the loop has met `InsufficientFunds`, sized to bring the balance
+  up to `up_to`, until `budget` has been paid in on top of the deposit (the last `Add` is
+  capped at what is left of it). A budget, not a count: the sizes vary, so `funded -
+deposit` cannot say how many have landed, only how much. `trigger_at = 0` tops up only on
+  `InsufficientFunds`. `trigger_at` above 0 starts the `Add` while there is still money
+  to spend, so the loop doesn't pause while it lands. `trigger_at < up_to`.
+
+Dialect is not a persona's: `[spawn].mix` weights personas, `[spawn].dialects` weights
+dialects (default 1:1), and consumers are dealt from a shuffled deck of their cross
+product, so each block of `sum(mix) × sum(dialects)` holds every persona-dialect pairing
+in weight ratio. Every draw is seeded from `l2_seed` and the consumer index, so a config
+reproduces its population: the same key spawns the same consumers every run.
+
+```toml
+[spawn]
+mix      = { steady = 2, jitter = 1, bursty = 1 }
+dialects = { vanilla = 1, x402 = 1 }
+```
 
 The arrival rate starts at `target_live / expected_lifetime_rounds`, which holds the target
 on average if the lifetime guess is right (Little's law), and then integrates the error
@@ -149,26 +202,24 @@ each round, so a wrong guess slows settling but leaves no bias. Arrivals are spr
 rounds, so consumers do not all finish together. `max_per_round` bounds one round's `Open`
 batch; `total` stops spawning on count.
 
-### Add threshold
+### L1 decisions
 
-`add_below` (lovelace, per persona, required) is worked out before a run, not estimated by
-the consumer: about four `Sub`s' worth at the persona's spend rate,
+Once per round, a consumer with a channel picks at most one `Want` from what its `Can` list
+offers, from three facts: the channel (`Can`, `funded`), its L2 loop's `spent`, and whether
+the loop has stopped or last met `InsufficientFunds`. First match wins:
 
-    add_below ~ 4 x max(claim_min_single, r x T_sub)
+1. `Can` `End`: `End`.
+2. `Can` `Elapse`: `Elapse`.
+3. Not `Opened`: nothing.
+4. The L2 loop has stopped: `Close`.
+5. An `Add` is left and its `kind` fires: `Add`.
+6. `InsufficientFunds` and no `Add` left: `Close`.
+7. Otherwise nothing.
 
-where `r` is the achieved spend rate (lovelace/s, not the nominal pacing: pipelining and
-latency change it) and `T_sub` is how often `subbit-claim` lands a `Sub` on one channel.
-Four `Sub`s should also cover an `Add`'s latency (up to a round of waiting plus a flush),
-or the consumer runs into `insufficient_funds` while its `Add` lands.
-
-Worked example (r5 endurance, 2026-11-27: paced 25-35 ms, pipeline 2, 600 lovelace per
-spend, ~450 live on preprod): mean `Sub` 1.24 ADA (86.1 bn subbed over 65.6k `Sub`s + 3.7k
-`Settle`s), r ~ 24 spends/s = 14.6k lovelace/s, so T_sub ~ 85 s and `add_below` ~ 5 ADA.
-That is ~340 s of spending: one 180 s round plus a p95 flush (155 s). On a quiet chain
-T_sub is shorter (claim ticks every 5 s; a batch lands within a block or two), so ~30-40 s.
-
-If `add_below` exceeds the deposit, `Add`s fire as soon as the channel is seen and the
-consumer runs hand to mouth; raise the deposit if that is not the point.
+So a consumer closes only when it won't spend (its loop stopped) or can't (the money is
+gone and no `Add` is left). It never closes on spendable money. It still holds less than one
+spend when it closes, and that is refunded at `Settle`. L1 knows time only as rounds: a
+congested chain stretches them, so nothing in L1 is in seconds.
 
 `max_rounds` is the last round in which consumers are spawned. After it consumers finish on
 their own schedules. `drain_grace_rounds` later, every spend loop is killed and what is
@@ -210,35 +261,31 @@ series prefixed `canary_` on its private `/metrics` (`telemetry.listen`); both a
 
 Every consumer reports exactly one `consumer` event with `transition=ended`. Its `reason` is the loop's stop reason, or `never_ran`, or `killed` for a consumer reaped (or drained) before its loop published one; those two carry `why`.
 
-A consumer closes once its `Add` budget is spent and its balance is at `add_below`, or as soon
-as its L2 loop stops. It still holds up to `add_below` when it closes; that is refunded at
-`Settle`, not spent. A persona whose deposit is under `add_below` and has no `Add`s closes in the
-first round its channel is seen.
-
 ## Output
 
 ### Events
 
 The message string is the event name; fields are fixed per event. Levels: `error` = the run
-failed, `warn` = an alert, `info` otherwise. Times are seconds (`_s`). Library events (submit,
-Floe, `telemetry listening`) pass through; `RUST_LOG` filters them.
+failed, `warn` = an alert, `debug` per consumer, `info` otherwise. Durations are integer
+milliseconds (`_ms`), amounts `_lovelace`. Library events (submit, Floe, `telemetry listening`)
+pass through; `RUST_LOG` filters them.
 
-| Event                   | Level                   | Fields                                                                                                                                                                                                       |
-| ----------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `started`               | info                    | `build`, `network`, `provider`, `close_period_s`, `consumers_planned` (when `spawn.total` is set), `main_lovelace`, `main_utxos`, `debug`, `app_store` (when set)                                            |
-| `debug_build`           | warn                    | none (a debug build's throughput means nothing)                                                                                                                                                              |
-| `channels`              | info                    | `total`, `belong`, `opened`, `closed`, `settled`, `unrecognized`                                                                                                                                             |
-| `ref_script_upload`     | info                    | none                                                                                                                                                                                                         |
-| `consumer`              | info                    | `index`, `transition`; `spawned`: `persona`, `dialect`, `deposit`, `adds`, `add_lovelace`, `cutoff`; `ended`: `reason`, `why` (for `killed`/`never_ran`), `ok`, `ko`, `committed`, `spent`, `peak_in_flight` |
-| `stalled`               | warn                    | `index`, `events`, `timeout_s` (the spend loop is killed)                                                                                                                                                    |
-| `round`                 | info                    | `round`, `live`, `spends`, `spends_total`, `steps_submitted`, `steps_dropped`, `elapsed_s` (skipped when nothing happened)                                                                                   |
-| `flush`                 | info, warn unless `ok`  | `round`, `steps`, `opens_queued`, `carried`, `outcome` (`ok` / `failed` / `timeout`), `elapsed_s`, `error`                                                                                                   |
-| `l2_flat`               | warn                    | `round`, `spends_total`, `rounds`                                                                                                                                                                            |
-| `draining`              | info                    | `round`                                                                                                                                                                                                      |
-| `drain_grace_exhausted` | warn                    | `round`                                                                                                                                                                                                      |
-| `tidy`                  | info                    | `staged`, `waiting` (one per pass; `0`/`0` is done)                                                                                                                                                          |
-| `steps`                 | info                    | `kind`, `staged`, `landed` (one per kind, at the end of a run)                                                                                                                                               |
-| `stopped`               | info, error when failed | `reason` (`done` / `interrupted` / `failed`), `rounds`, `consumers`, `spends_total`, `error`                                                                                                                 |
+| Event                   | Level                   | Fields                                                                                                                                                                                                                                                                                                                            |
+| ----------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `started`               | info                    | `build`, `network`, `provider`, `close_period_ms`, `consumers_planned` (when `spawn.total` is set), `main_lovelace`, `main_utxos`, `debug`, `app_store` (when set)                                                                                                                                                                |
+| `debug_build`           | warn                    | none (a debug build's throughput means nothing)                                                                                                                                                                                                                                                                                   |
+| `channels`              | info                    | `total`, `belong`, `opened`, `closed`, `settled`, `unrecognized`                                                                                                                                                                                                                                                                  |
+| `ref_script_upload`     | info                    | none                                                                                                                                                                                                                                                                                                                              |
+| `consumer`              | debug                   | `index`, `transition`; `spawned`: `persona`, `dialect`, `deposit_lovelace`, `adds` (the `kind`, or `none`), `add_count` (`simple` and `none` only), `add_budget_lovelace` (what the `Add`s may pay in); `ended`: `reason`, `why` (for `killed`/`never_ran`), `ok`, `ko`, `committed_lovelace`, `spent_lovelace`, `peak_in_flight` |
+| `stalled`               | warn                    | `index`, `events`, `timeout_ms` (the spend loop is killed)                                                                                                                                                                                                                                                                        |
+| `round`                 | info                    | `round`, `live`, `spawned`, `spends`, `spends_total`, `steps_submitted`, `steps_dropped`, `elapsed_ms` (skipped when nothing happened)                                                                                                                                                                                            |
+| `flush`                 | info, warn unless `ok`  | `round`, `steps`, `opens_queued`, `carried`, `outcome` (`ok` / `failed` / `timeout`), `elapsed_ms`, `error`                                                                                                                                                                                                                       |
+| `l2_flat`               | warn                    | `round`, `spends_total`, `rounds`                                                                                                                                                                                                                                                                                                 |
+| `draining`              | info                    | `round`                                                                                                                                                                                                                                                                                                                           |
+| `drain_grace_exhausted` | warn                    | `round`                                                                                                                                                                                                                                                                                                                           |
+| `tidy`                  | info                    | `staged`, `waiting` (one per pass; `0`/`0` is done)                                                                                                                                                                                                                                                                               |
+| `steps`                 | info                    | `kind`, `staged`, `landed` (one per kind, at the end of a run)                                                                                                                                                                                                                                                                    |
+| `stopped`               | info, error when failed | `reason` (`done` / `interrupted` / `failed`), `rounds`, `consumers`, `spends_total`, `error`                                                                                                                                                                                                                                      |
 
 ### Metrics
 

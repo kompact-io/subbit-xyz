@@ -1,5 +1,6 @@
 // How each connection is doing, for the status icons in the header:
-// "none" (not configured), "checking", "ok" or "ko".
+// "none" (not configured), "off" (configured, but no check runs: startup
+// checks are off and nothing has reported yet), "checking", "ok" or "ko".
 //
 // Cheap by design. Real traffic reports its own outcome (`report`): a sync, a
 // terms fetch, a wallet read. Nothing is polled while things work. A failure
@@ -7,7 +8,7 @@
 // probes at startup (if enabled), and an optional timer (off by default) that
 // only runs while the tab is visible.
 import { reactive, watch } from "vue";
-import { prefs } from "./engine.js";
+import { prefs, view } from "./engine.js";
 
 const blank = () => ({ state: "none", at: null, msg: "" });
 export const health = reactive({
@@ -66,14 +67,28 @@ export async function probe(name) {
   }
 }
 
+// Without a check to run: unconfigured is "none", configured but unchecked "off".
+function settle(name) {
+  if (!checks[name].configured()) return probe(name);
+  if (health[name].state === "none") health[name].state = "off";
+}
+
 export const probeAll = () => Promise.all(Object.keys(checks).map(probe));
 
 let interval = null;
-// Startup round and the optional timer; call once the app is running.
+let started = false;
+// Startup round and the optional timer, once the app is running.
 export function startHealth() {
+  if (started) return;
+  started = true;
   if (prefs.probeOnStart) probeAll();
-  else
-    for (const n of Object.keys(checks)) if (!checks[n].configured()) probe(n);
+  else for (const n of Object.keys(checks)) settle(n);
+  // Adding a provider, loading a store: a thing becoming (un)configured.
+  for (const n of Object.keys(checks))
+    watch(
+      view(() => checks[n].configured()),
+      () => (prefs.probeOnStart ? probe(n) : settle(n)),
+    );
   watch(
     () => prefs.probeEveryMin,
     (min) => {

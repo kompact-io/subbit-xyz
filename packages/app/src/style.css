@@ -184,15 +184,24 @@ select {
   flex: 1 1 100%;
   font-size: 16px;
 } /* 16px stops iOS zooming on focus */
-input[type="checkbox"] {
-  flex: none;
-  min-height: 0;
-  width: 1.1rem;
-  height: 1.1rem;
-}
 input[type="file"] {
   border: 0;
   padding-left: 0;
+}
+input[type="file"]::file-selector-button {
+  font: inherit;
+  font-size: 0.85rem;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0 0.5rem;
+  min-height: var(--btn-h-sm);
+  margin-right: 0.6rem;
+  cursor: pointer;
+}
+input[type="file"]:hover:not(:disabled)::file-selector-button {
+  border-color: var(--fg);
 }
 textarea {
   width: 100%;
@@ -287,6 +296,28 @@ button.danger {
 .chips button.on {
   background: var(--fg);
   color: var(--bg);
+}
+.chips input[type="search"] {
+  flex: 1 1 12rem;
+  min-height: var(--btn-h-sm);
+}
+/* A channel group's heading row in the list. */
+tbody.grp th {
+  display: block;
+  padding: 0.6rem 0 0.2rem;
+  color: var(--fg);
+  border-bottom: 1px solid var(--line);
+}
+tbody.grp tr {
+  border-bottom: 0;
+}
+.need {
+  margin-left: 0.4rem;
+}
+@media (min-width: 720px) {
+  tbody.grp th {
+    display: table-cell;
+  }
 }
 
 .tiles {
@@ -834,7 +865,22 @@ th button.link {
   text-decoration: none;
   font: inherit;
   color: inherit;
+  text-transform: inherit;
   cursor: pointer;
+}
+/* The list's sort where the table header is hidden (phones). */
+.phone-sort {
+  display: flex;
+  gap: 0.5rem;
+  flex: 1 1 100%;
+}
+.phone-sort select {
+  flex: 1;
+}
+@media (min-width: 720px) {
+  .phone-sort {
+    display: none;
+  }
 }
 
 /* A muted icon-only control: no border, dim, full contrast on hover/focus.
@@ -879,8 +925,8 @@ button.quiet.set::after {
 dialog.wide {
   width: min(56rem, calc(100vw - 1.5rem));
 }
-/* The channel page: a back link, then the legend button. */
-.channel-page .head {
+/* The channel and tx pages: a back link, then the legend button. */
+.detail .head {
   display: flex;
   align-items: center;
   padding: 0.25rem 0;
@@ -1068,6 +1114,9 @@ button.conn .ic {
 button.conn.none {
   color: var(--line);
 }
+button.conn.off {
+  color: var(--line);
+}
 button.conn.checking {
   color: var(--warn);
 }
@@ -1106,10 +1155,15 @@ button.conn.ko {
   margin: 0.15rem 0 0;
 }
 
-/* Checkboxes in the house style: a plain square, ticked in the text colour. */
-input[type="checkbox"] {
+/* Checkboxes and radios in the house style: a plain box, marked in the text
+   colour, sized to sit inline with text. */
+input:is([type="checkbox"], [type="radio"]) {
   appearance: none;
   -webkit-appearance: none;
+  flex: none;
+  min-height: 0;
+  width: 1.1rem;
+  height: 1.1rem;
   padding: 0;
   margin: 0;
   border: 1px solid var(--fg);
@@ -1118,19 +1172,30 @@ input[type="checkbox"] {
   place-content: center;
   cursor: pointer;
 }
-input[type="checkbox"]::before {
+input[type="radio"] {
+  border-radius: 50%;
+}
+input:is([type="checkbox"], [type="radio"])::before {
   content: "";
   width: 0.65rem;
   height: 0.65rem;
   transform: scale(0);
   background: var(--fg);
+}
+input[type="checkbox"]::before {
   clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
 }
-input[type="checkbox"]:checked::before {
+input[type="radio"]::before {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+}
+input:is([type="checkbox"], [type="radio"]):checked::before {
   transform: scale(1);
 }
-input[type="checkbox"]:disabled {
-  opacity: 0.5;
+/* Disabled, as buttons are. */
+:is(input, select, textarea):disabled {
+  opacity: 0.4;
   cursor: default;
 }
 /* Selects: no native rounded chrome; a plain caret. */
@@ -1146,6 +1211,14 @@ select {
     calc(100% - 0.6rem) 55%;
   background-size: 0.3rem 0.3rem;
   background-repeat: no-repeat;
+  cursor: pointer;
+}
+select option {
+  background: var(--bg);
+  color: var(--fg);
+}
+select:hover:not(:disabled) {
+  border-color: var(--fg);
 }
 input[type="number"] {
   font-variant-numeric: tabular-nums;
@@ -1264,23 +1337,21 @@ details.step > dl.pairs {
   }
 }
 
-ul.in-flight {
+/* Tx rows (components/TxList.vue): one tx per line, its steps beneath. */
+ul.txs {
   list-style: none;
   padding: 0;
   margin: 0.25rem 0 0.75rem;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
-  gap: 0.2rem 1.5rem;
 }
-ul.in-flight li {
+ul.txs li {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.5rem;
+  gap: 0 0.4rem;
+  padding: 0.2rem 0;
 }
-
-/* A submit's steps (Queue), as the engine reports them. */
-.progress ol {
-  margin: 0.5rem 0;
+ul.txs .step-line {
+  flex-basis: 100%;
   padding-left: 1.5rem;
   font-size: 0.85rem;
 }

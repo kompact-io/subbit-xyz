@@ -27,6 +27,8 @@ pub enum Error {
     UnknownChannel(String),
     #[error("display settings: {0}")]
     Display(String),
+    #[error("unknown tx {0}")]
+    UnknownTx(String),
     #[error("nothing fetched yet -- refresh from Floe first")]
     NotFetched,
     #[error("provider mode is off (Settings)")]
@@ -48,9 +50,6 @@ pub enum Error {
     Asset(String),
     #[error("nothing queued to submit")]
     NothingStaged,
-    /// Mempool had no room for even the first tx; everything is still staged.
-    #[error("node mempool full, nothing submitted (still staged)")]
-    MempoolFull,
     #[error("{0}")]
     Wallet(String),
     #[error("invalid JSON: {0}")]
