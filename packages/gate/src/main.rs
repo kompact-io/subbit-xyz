@@ -129,15 +129,7 @@ impl Command {
 }
 
 fn init_tracing() {
-    #[cfg(feature = "console")]
-    {
-        // Silent unless built with `RUSTFLAGS="--cfg tokio_unstable"`.
-        console_subscriber::init();
-    }
-    #[cfg(not(feature = "console"))]
-    {
-        subbit_telemetry::init_tracing("info");
-    }
+    subbit_telemetry::init_tracing("info");
 }
 
 /// Not `#[tokio::main]`, so `TOKIO_WORKER_THREADS` can override the worker

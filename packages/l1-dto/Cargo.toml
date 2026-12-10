@@ -10,7 +10,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "test-utils", "serde"]
+default = ["std", "serde"]
 std = ["subbit-core/std"]
 serde = ["dep:serde", "subbit-core/serde"]
 test-utils = ["dep:proptest", "dep:proptest-derive", "subbit-core/test-utils"]
@@ -21,3 +21,7 @@ serde = { workspace = true, optional = true }
 minicbor = { workspace = true, features = ["alloc", "derive"] }
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Own tests get `test-utils` without it being a default.
+subbit-l1-dto = { path = ".", features = ["test-utils"] }

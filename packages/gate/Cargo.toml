@@ -40,11 +40,6 @@ setup = [
 # have the same names and the same meaning here as there, on purpose.
 vanilla = ["subbit-l2-dto/vanilla", "subbit-l2-dto/serde"]
 x402 = ["subbit-l2-dto/x402"]
-# Diagnostic only: wires in
-# `tokio-console` instrumentation instead of the plain `fmt` subscriber.
-# Needs `RUSTFLAGS="--cfg tokio_unstable"` to actually emit the events
-# tokio-console reads -- off by default, never on in a normal build.
-console = ["main", "dep:console-subscriber"]
 
 [dependencies]
 subbit-build-info.workspace = true
@@ -79,7 +74,6 @@ subbit-config = { workspace = true, optional = true, features = ["clap"] }
 subbit-telemetry.workspace = true
 tracing.workspace = true
 dashmap.workspace = true
-console-subscriber = { version = "0.5", optional = true }
 cardano-sdk = { workspace = true, optional = true }
 dialoguer = { workspace = true, optional = true }
 figment = { workspace = true, optional = true }

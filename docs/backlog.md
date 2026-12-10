@@ -167,6 +167,20 @@ For newcomers, without claiming production readiness (alpha; `deploy.md` has the
 
 ## Repo hygiene
 
+- **no_std stamp.** The `std` features in core, l1-dto and index-dto-http are groundwork, but
+  inert: core has no `#![cfg_attr(not(feature = "std"), no_std)]`, so it builds with std either
+  way. Steps: add the attribute to core (only `prelude.rs` touches `std`) and set `base64` to
+  `default-features = false, features = ["alloc"]`; then cost and l2-dto (a few `std::fmt`,
+  `str`, `collections`, `time` uses; `web-time`); then stamp's own non-`local`/`reqwest`/`cli`
+  surface. Guard each step with a no_std target check (`wasm32v1-none` in
+  `rust-toolchain.toml`) in the feature checks below.
+- **Feature-flag checks.** `cargo test --workspace` unifies features, so no crate is built with
+  only its own; 2026-12-10 found gate's tokio-console panic (`--all-features`) and wallet's fake
+  `serde` (per crate) this way. Add a nix check: an `--all-features` test run and
+  `cargo hack check --workspace --feature-powerset --depth 2 --no-dev-deps` (nixpkgs
+  `cargo-hack`; `--each-feature` passes today). Use `--mutually-exclusive-features` /
+  `--at-least-one-of` for the dialects, and `--exclude-features wasm` on native.
+
 - **Keep `anyhow` out of libraries.** Replace `anyhow` in library targets with typed errors
   that preserve their sources. Keep `anyhow` for executable targets only. Start with
   `subbit_tx::NetworkParameters` and audit the rest of the workspace.

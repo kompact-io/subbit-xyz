@@ -14,7 +14,9 @@ pub use mule::{
     Backoff, Clock, Event, InputStatus, Mule, Observation, Outcome, Policy, Resolution, Sleep,
     StepReport, Tracker,
 };
-pub use store::{Store, reveal_hex};
+pub use store::Store;
+#[cfg(feature = "serde")]
+pub use store::reveal_hex;
 pub use wallet::embedded::{Embedded, credential_of, derive_address};
 pub use wallet::witness::{self, decode_single_vkey_witness};
 pub use wallet::{Classify, Wallet};
