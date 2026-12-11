@@ -186,8 +186,13 @@ For newcomers, without claiming production readiness (alpha; `deploy.md` has the
   `subbit_tx::NetworkParameters` and audit the rest of the workspace.
 - Commit the dirty tree in pieces; treefmt and prettier; commit `packages/app/package-lock.json`.
 - Clippy warnings in `subbit-tx`, `subbit-wallet`, `subbit-floe`.
-- **Likely dead code:** `Stamp::resume`/cache "resume" path justified by the deleted CLI, now
-  only `Local`.
+- **Dead-code sweep.** Find what nothing uses, systematically: `-W unreachable-pub`,
+  `cargo udeps`, and a coverage run for code both untested and unreached. Known candidates:
+  `Stamp::resume`/cache "resume" path (justified by the deleted CLI, now only `Local`), the
+  canary leftovers and app leftovers listed above, the pre-worker `sync-state` IndexedDB entry.
+  Crates stay as they are: no two are pulled in by exactly the same executables, except
+  `cost`/`l2-dto` and `l1-dto`/`index-dto-http`, where merging gains nothing (checked
+  2026-12-11).
 - **Logging:** the convention is [observability.md](design/observability.md) (event names,
   conventional fields and units, `Secret` redaction, quiet dependencies through a normalised
   `log` bridge, typed errors). Remains: run each service's text, colour, piped and JSON output
