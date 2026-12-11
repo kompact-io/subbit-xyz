@@ -26,13 +26,13 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack,wasm-bindgen@0.2.130
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -55,24 +55,27 @@ jobs:
           cp -r examples/echo/www/pkg site/echo/pkg
           rm -f site/echo/pkg/.gitignore
           cp -r target/doc site/docs
+          cp .github/pages/theme.css site/theme.css
           cat > site/index.html <<HTML
           <!DOCTYPE html>
           <html lang="en">
-          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>subbit-xyz (test)</title></head>
-          <body style="font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem">
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>subbit-xyz (nightly)</title><link rel="stylesheet" href="./theme.css"></head>
+          <body>
+          <header>
           <h1>subbit-xyz</h1>
-          <p>Test deployment. Test keys only; never real funds.</p>
+          <span class="dim">nightly builds (preprod)</span>
+          </header>
           <ul>
-          <li><a href="./app/">app</a></li>
-          <li><a href="./echo/">echo</a></li>
-          <li><a href="./docs/">docs</a></li>
+          <li><a href="./app/">app</a> <span class="dim">— consumer-facing channel management</span></li>
+          <li><a href="./echo/">echo</a> <span class="dim">— a toy app (backend not hosted)</span></li>
+          <li><a href="./docs/">docs</a> <span class="dim">— rustdoc for the workspace crates</span></li>
           </ul>
           <p><small>${GITHUB_REF_NAME} @ <code>${GITHUB_SHA::7}</code></small></p>
           </body>
           </html>
           HTML
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
