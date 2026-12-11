@@ -1,0 +1,48 @@
+/* Pages landing + docs index. Palette from packages/app/src/style.css. */
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --fg: #111;
+  --dim: #6b7280;
+  --line: #d1d5db;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111;
+    --fg: #eee;
+    --dim: #9ca3af;
+    --line: #333;
+  }
+}
+body {
+  margin: 3rem auto;
+  max-width: 40rem;
+  padding: 0 1rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 var(--mono);
+}
+h1 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  margin: 0;
+}
+header {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.75rem;
+  margin-bottom: 1rem;
+}
+a {
+  color: inherit;
+}
+ul {
+  padding-left: 1.2rem;
+}
+li {
+  margin: 0.25rem 0;
+}
+.dim,
+small {
+  color: var(--dim);
+}

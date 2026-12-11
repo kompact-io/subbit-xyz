@@ -26,19 +26,16 @@ cat >"$index" <<HTML
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>subbit-xyz docs</title>
-<style>
-body { font-family: sans-serif; max-width: 40rem; margin: 3rem auto; line-height: 1.5; padding: 0 1rem; color: #222; }
-h1 { font-size: 1.4rem; }
-ul { padding-left: 1.2rem; }
-a { color: #0550ae; text-decoration: none; }
-a:hover { text-decoration: underline; }
-code { background: #eee; padding: 0 0.3rem; border-radius: 3px; }
-</style>
+<!-- Served under the Pages site, whose root holds the shared theme. -->
+<link rel="stylesheet" href="../theme.css">
 </head>
 <body>
+<header>
 <h1>subbit-xyz docs</h1>
-<p>Generated rustdoc for every workspace crate and binary with a doc target.</p>
+<span class="dim">rustdoc for every workspace crate and binary with a doc target</span>
+</header>
 <ul>
 $items
 </ul>
