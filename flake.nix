@@ -67,6 +67,7 @@
               config.rust-project.toolchain
               clang-unwrapped
               pkgs.cargo-machete
+              pkgs.cargo-nextest
               pkgs.wasm-pack
               pkgs.wasm-bindgen-cli_0_2_130
               # CONSOLE WEB UI (Vue + Vite + PWA; npm deps live in packages/app)
