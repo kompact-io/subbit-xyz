@@ -33,6 +33,8 @@ jobs:
         with:
           tool: cargo-nextest,cargo-machete
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # echo tests spawn other packages' binaries, which nextest doesn't build
+      - run: cargo build --workspace --bins --locked
       - run: cargo nextest run --workspace --locked
       - run: cargo test --doc --workspace --locked
       - run: cargo machete
