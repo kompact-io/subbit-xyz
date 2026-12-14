@@ -118,6 +118,27 @@
           wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_130;
         };
         stack = import ./nix/stack.nix {inherit lib pkgs;};
+        devnetPins = (builtins.fromJSON (builtins.readFile ./stack/assets.json)).devnet;
+        devnetTools = lib.mapAttrsToList (name: pin:
+          pkgs.stdenv.mkDerivation {
+            inherit name;
+            src = pkgs.fetchurl {inherit (pin) url sha256;};
+            dontUnpack = true;
+            nativeBuildInputs = [pkgs.autoPatchelfHook];
+            buildInputs = [pkgs.stdenv.cc.cc.lib];
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/bin"
+              ${
+                if pin ? member
+                then ''tar -xOzf "$src" -- ${lib.escapeShellArg pin.member} > "$out/bin/${name}"''
+                else ''cp "$src" "$out/bin/${name}"''
+              }
+              chmod +x "$out/bin/${name}"
+              runHook postInstall
+            '';
+          })
+        devnetPins.${pkgs.stdenv.hostPlatform.system};
       in {
         checks = {
           aiken-lock-is-nix-compatible = aikenNix.lockIsNixCompatible;
@@ -137,15 +158,22 @@
           inherit pkgs;
           page = ./stack/canary-stats/index.html;
         };
-        # Its own module so that, being Linux only, it can be absent elsewhere.
+        # Expose these only on supported platforms.
         imports = [
           {
-            packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              adhoc-deploy = import ./nix/adhoc-deploy.nix {
-                inherit lib pkgs self;
-                inherit (inputs) nixpkgs;
+            packages =
+              lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                adhoc-deploy = import ./nix/adhoc-deploy.nix {
+                  inherit lib pkgs self;
+                  inherit (inputs) nixpkgs;
+                };
+              }
+              // lib.optionalAttrs (builtins.hasAttr pkgs.stdenv.hostPlatform.system devnetPins) {
+                stack-devnet-tools = pkgs.symlinkJoin {
+                  name = "stack-devnet-tools";
+                  paths = devnetTools;
+                };
               };
-            };
           }
         ];
         # The stack (docs/design/stack.md): the checkout's stack/bin/run.sh with the nix-built

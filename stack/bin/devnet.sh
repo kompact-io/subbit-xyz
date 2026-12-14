@@ -91,7 +91,7 @@ case $cmd in
       [ -e "$state/$f" ] || die "devnet seed wrote no $f"
     done
     [ -n "$(seed_archive)" ] || die "devnet seed wrote no snapshot archive"
-    # The run layer (stack/bin/prehook.sh): each service's wallet and this chain's profile.
+    # The run layer (stack/bin/run.sh): each service's wallet and this chain's profile.
     profile=$(realpath "$state/profile.json")
     cat > "$run/canary.toml" << EOF
 # Written by stack/bin/devnet.sh seed: this launch's chain.

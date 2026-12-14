@@ -28,8 +28,8 @@ nix-built binaries on `PATH` and execs it. Every process finds binaries by name,
 
 1. resolves binaries: `$STACK_BIN`, else `target/release`, else `target/debug`; fetched
    binaries from `stack/.state/bin` (see [Pins](#pins));
-2. checks everything the selected fragments need is on `PATH`;
-3. sources `stack/bin/prehook.sh` (run dir, `runs/current`, log env);
+2. selects the fragments and config layers, then checks the prerequisites;
+3. creates the run directory, sets `runs/current` and exports the config layers and log env;
 4. execs `process-compose -f stack/compose/<network>.yaml -f stack/compose/provider.yaml
 -f stack/compose/<app>.yaml ...`.
 
@@ -96,8 +96,9 @@ A fresh chain every launch (Amaru's forging window makes old chains unusable); k
 
 ## Pins
 
-One pin file (URL + sha256 per binary, per platform) read by both `run.sh` (curl +
-`sha256sum -c` into `stack/.state/bin`) and nix (`fetchurl`):
+Subbit owns `stack/assets.json` (URL + sha256 per asset, per platform for devnet tools).
+Explicit setup via `bash stack/bin/prepare.sh devnet` checks hashes and installs into
+`stack/.state/bin`; the optional Nix package `stack-devnet-tools` uses the same pins:
 
 - `amaru`: upstream release tarball (`pragma-org/amaru`, `v10.11.20261210`);
 - `floe`: `kompact-io/floe` release `v0.1.2`;
@@ -129,8 +130,7 @@ Don't rediscover:
 
 ## Order
 
-1. Pins + fetch in `run.sh`. The seed release CI is done; `stack/devnet/seed.rs` is deleted.
-   Then delete `stack/devnet/prepare.sh`.
+1. Shared pins and explicit setup. Done; the launcher no longer fetches assets.
 2. Fragments + `run.sh` composition; port canary onto it. Done, except `nix run .#stack`
    has never run.
 3. Console CLI gaps. Done.

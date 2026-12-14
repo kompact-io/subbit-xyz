@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # layered <service> <cmd> [args...]: cmd with `--config <layer>/<service>.toml` for every
-# layer in $STACK_LAYERS (stack/bin/prehook.sh), in order, then args. A layer without the
+# layer in $STACK_LAYERS (stack/bin/run.sh), in order, then args. A layer without the
 # file is an empty layer.
 set -euo pipefail
 

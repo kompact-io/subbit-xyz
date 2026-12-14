@@ -3,7 +3,7 @@
 # by name on PATH and every helper in stack/bin/. The nix-sync hook writes each fragment to
 # stack/compose/<name>.yaml, and `scrapeConfig` to stack/compose/victoriametrics.yml.
 #
-# Every service loads the layers in `$STACK_LAYERS` (stack/bin/prehook.sh), via
+# Every service loads the layers in `$STACK_LAYERS` (stack/bin/run.sh), via
 # stack/bin/layered.sh. Env here is wiring only: listeners and URLs from ./ports.nix.
 {
   lib,
@@ -238,7 +238,7 @@
           path = "/health";
         };
       };
-      # The page from the store under `nix run .#stack`, else the repo's (stack/bin/run.sh).
+      # The page from the store under `nix run .#stack`, else the repo's.
       canary-stats.command = "${pin "observe"} darkhttpd \"\${STACK_CANARY_STATS:-stack/canary-stats}\" --addr ${host} --port ${toString port.canary-stats}";
       # Copies VictoriaMetrics' data into the run's dir when canary ends.
       vm-snapshot = {

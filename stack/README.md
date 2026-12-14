@@ -228,13 +228,15 @@ from `PATH`. It needs:
 
 - [process-compose](https://github.com/F1bonacc1/process-compose),
   [VictoriaMetrics](https://github.com/VictoriaMetrics/VictoriaMetrics) (`victoria-metrics`)
-  and [darkhttpd](https://github.com/emikulic/darkhttpd), on `PATH`;
-- `git`, `jq`, `curl`, `sha256sum`, and `taskset` (util-linux) if you pin cpus.
+  and [darkhttpd](https://github.com/emikulic/darkhttpd), on `PATH` (VictoriaMetrics is only
+  needed for canary);
+- `jq`, `curl`, and `taskset` (util-linux) if you pin cpus.
 
 It checks for what the selected fragments run before starting anything, and names what is
-missing. On its
-first run it fetches the dashboard's uPlot into `stack/canary-stats/vendor/` (gitignored),
-at the version and hash nix pins.
+missing. Before your first canary run (or after a dashboard pin changes), run
+`bash stack/bin/prepare.sh canary` to install the dashboard's uPlot into the gitignored
+`stack/canary-stats/vendor/`. Setup uses `curl` and `sha256sum`; the launcher doesn't install
+anything.
 
 `stack/compose/` is generated from `nix/stack.nix`: don't edit it. The `nix-sync` pre-commit hook rewrites them on
 every commit, so a change to the stack's definition reaches both ways of running it.
@@ -248,15 +250,22 @@ genesis, so no faucet.
   writes the [run layer](#configuration). Provider keys in `stack/devnet/secrets/` persist.
 - `amaru` → `floe` → `devnet-ref` (splits the genesis funds and publishes the reference
   script) → `chain-ready`.
-- `amaru`, `floe` and `amaru-seed` come from `PATH` or `stack/.state/bin`. Until they are
-  pinned, `bash stack/devnet/prepare.sh` downloads amaru and the `kompact-io/amaru-seed`
-  `v0.1.1` release into `tmp/bin/`; `floe` is the `kompact-io/floe` `v0.1.2` release.
-  `amaru-seed` also writes Floe's seed archives itself (`snapshots/testnet_42/` in the run
-  dir).
+- On Linux x86-64, `bash stack/bin/prepare.sh devnet` installs the three pinned release
+  binaries into `stack/.state/bin`. You can instead put compatible `amaru`, `floe`, and
+  `amaru-seed` binaries on `PATH`, which takes precedence. `amaru-seed` also writes Floe's
+  seed archives (`snapshots/testnet_42/` in the run dir).
+- On Nix, the optional `stack-devnet-tools` package supplies the same pins without a
+  separate download step. `stack/assets.json` holds this repo's pins for both paths.
+
+```sh
+STACK_NETWORK=devnet STACK_APPS=echo nix shell .#stack .#stack-devnet-tools -c stack
+```
 
 ## Echo
 
 ```sh
+cargo build --release -p subbit-index -p subbit-gate -p subbit-claim -p subbit-console \
+  -p subbit-examples-echo-server -p subbit-examples-echo-proxy -p subbit-examples-echo-client
 STACK_NETWORK=devnet STACK_APPS=echo stack/bin/run.sh
 ```
 
