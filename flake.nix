@@ -82,6 +82,7 @@
               pkgs.darkhttpd
               pkgs.victoriametrics
               pkgs.just
+              pkgs.patchelf
             ]
             ++ lib.concatMap (crate: crate.crane.args.nativeBuildInputs) (lib.attrValues config.rust-project.crates);
 

@@ -246,10 +246,13 @@ genesis, so no faucet.
 
 - Each launch seeds a fresh chain and wallets into `<run>/devnet/` (`devnet.sh seed`) and
   writes the [run layer](#configuration). Provider keys in `stack/devnet/secrets/` persist.
-- `amaru` → `floe` → `devnet-ref` (publishes the reference script) → `chain-ready`.
-- `amaru`, `floe` and `subbit-devnet-seed` come from `PATH` or `stack/.state/bin`. Until
-  they are pinned, `bash stack/devnet/prepare.sh` builds amaru and the seed into `tmp/bin/`;
-  `floe` is the `kompact-io/floe` `v0.1.2` release.
+- `amaru` → `floe` → `devnet-ref` (splits the genesis funds and publishes the reference
+  script) → `chain-ready`.
+- `amaru`, `floe` and `amaru-seed` come from `PATH` or `stack/.state/bin`. Until they are
+  pinned, `bash stack/devnet/prepare.sh` downloads amaru and the `kompact-io/amaru-seed`
+  `v0.1.1` release into `tmp/bin/`; `floe` is the `kompact-io/floe` `v0.1.2` release.
+  `amaru-seed` also writes Floe's seed archives itself (`snapshots/testnet_42/` in the run
+  dir).
 
 ## Echo
 

@@ -5,42 +5,45 @@ umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd -- "$here/../.." && pwd -P)
 work="$repo/tmp"
-src="$work/amaru-devnet"
-tag=v10.11.20261204
-rev=d1f97710891548c39023978d2e296403cf446f1e
-archive="amaru-${tag#v}-linux-x86_64.tar.gz"
-sha=f5e8a4fcd760b8633d66072bf36fdf66094eea35b8c30f3509da1dd40d132847
+amaru_tag=v10.11.20261210
+amaru_archive="amaru-${amaru_tag#v}-linux-x86_64.tar.gz"
+amaru_sha=578718bbb7677f2c33c61981c61095b4b6d7f05486a4702541c32bc8787c5c61
+seed_tag=v0.1.1
+seed_asset=amaru-seed-linux-x86_64
+seed_sha=5bddaaf288680dbbeb283149665857348162ad573413266ac0795efc18898590
 
 [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]] || {
   echo "prepare.sh: this developer stack pins Linux x86-64 artifacts" >&2
   exit 1
 }
 assets="$work/devnet-artifacts"
-mkdir -p -- "$work/build-tmp" "$work/bin" "$assets"
-if [[ ! -f "$assets/$archive" ]]; then
-  curl -fsSL "https://github.com/pragma-org/amaru/releases/download/$tag/$archive" -o "$assets/$archive.part"
-  mv -- "$assets/$archive.part" "$assets/$archive"
-fi
-printf '%s  %s\n' "$sha" "$assets/$archive" | sha256sum -c -
-bin_path="${archive%.tar.gz}/bin/amaru"
-tar --no-same-owner -xf "$assets/$archive" -C "$assets" -- "$bin_path"
+mkdir -p -- "$work/bin" "$assets"
+
+download() {
+  local url=$1 sha=$2 dest=$3
+  # Refetch when the cache is missing or does not match (e.g. a bumped version under the
+  # same asset name), so raising a pin just works.
+  if [[ ! -f "$dest" ]] || ! printf '%s  %s\n' "$sha" "$dest" | sha256sum -c --quiet 2>/dev/null; then
+    rm -f -- "$dest"
+    curl -fsSL "$url" -o "$dest.part"
+    mv -- "$dest.part" "$dest"
+  fi
+  printf '%s  %s\n' "$sha" "$dest" | sha256sum -c -
+}
+
+download \
+  "https://github.com/pragma-org/amaru/releases/download/$amaru_tag/$amaru_archive" \
+  "$amaru_sha" "$assets/$amaru_archive"
+bin_path="${amaru_archive%.tar.gz}/bin/amaru"
+tar --no-same-owner -xf "$assets/$amaru_archive" -C "$assets" -- "$bin_path"
 install -m 755 -- "$assets/$bin_path" "$work/bin/amaru"
 
-if [[ ! -e "$src" ]]; then
-  git clone --depth 1 --branch "$tag" https://github.com/pragma-org/amaru.git "$src"
+download \
+  "https://github.com/kompact-io/amaru-seed/releases/download/$seed_tag/$seed_asset" \
+  "$seed_sha" "$assets/$seed_asset"
+install -m 755 -- "$assets/$seed_asset" "$work/bin/amaru-seed"
+# GitHub's Ubuntu binary needs nix-ld's interpreter on NixOS. Elsewhere it runs as shipped.
+if [[ -n ${NIX_LD:-} ]] && command -v patchelf > /dev/null; then
+  patchelf --set-interpreter "$NIX_LD" "$work/bin/amaru-seed"
 fi
-if [[ $(git -C "$src" rev-parse HEAD) != "$rev" ]] ||
-   [[ -n $(git -C "$src" status --porcelain --untracked-files=no) ]]; then
-  echo "prepare.sh: expected an unmodified Amaru $tag checkout in $src" >&2
-  exit 1
-fi
-# Build the separate seed tool against Amaru's pinned workspace and lockfile.
-example="$src/crates/amaru/examples/subbit-devnet-seed.rs"
-mkdir -p -- "$(dirname -- "$example")"
-cp -- "$here/seed.rs" "$example"
-export TMPDIR="$work/build-tmp"
-export CARGO_TARGET_DIR="$src/target"
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
-cd -- "$src"
-cargo build --locked --jobs "${CARGO_BUILD_JOBS:-4}" -p amaru --example subbit-devnet-seed
-install -m 755 -- "$CARGO_TARGET_DIR/debug/examples/subbit-devnet-seed" "$work/bin/subbit-devnet-seed"
+"$work/bin/amaru-seed" --version > /dev/null

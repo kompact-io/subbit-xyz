@@ -24,7 +24,7 @@ fi
 if [ -n "${STACK_BIN:-}" ]; then
   export PATH=$STACK_BIN:$PATH
 fi
-# The tools not built here (the devnet's amaru, floe and subbit-devnet-seed) are installed
+# The tools not built here (the devnet's amaru, floe and amaru-seed) are installed
 # in stack/.state/bin, after the builds on PATH.
 export PATH=$PATH:$root/stack/.state/bin
 
@@ -36,7 +36,7 @@ need=(process-compose curl jq subbit-index subbit-gate subbit-gate-setup subbit-
 crates=(subbit-index subbit-gate subbit-claim)
 case $STACK_NETWORK in
   devnet)
-    need+=(amaru floe subbit-devnet-seed subbit-console tar zstd od realpath)
+    need+=(amaru floe amaru-seed subbit-console od realpath)
     crates+=(subbit-console)
     ;;
 esac

@@ -73,17 +73,16 @@ overrides in nix. Env in fragments is wiring only: listen addresses and URLs fro
 A fresh chain every launch (Amaru's forging window makes old chains unusable); keys in
 `stack/devnet/secrets/` persist across launches. Chain state lives in the run dir.
 
-- `devnet-seed` (`stack/bin/devnet.sh seed`): `subbit-devnet-seed` writes the Amaru chain
-  and ledger stores, the Floe seed archive, and `profile.json` (network params, clock,
-  wallets). Genesis funds every wallet the stack needs, generously: `claim` (several
-  outputs, so it has fuel and collateral), `consumer` (Echo) and `canary`, each a fresh key
-  per launch. It writes the run layer: `devnet_profile` for claim and canary, and each
-  service's wallet key.
+- `devnet-seed` (`stack/bin/devnet.sh seed`): `amaru-seed` writes the Amaru chain and ledger
+  stores, `profile.json` (network params, clock, protocol parameters, anchor) and Floe's seed
+  archives (`snapshots/testnet_42/`). Stack-side key generation adds the wallets. It writes
+  the run layer: `devnet_profile` for claim and canary, and each service's wallet key.
 - `amaru`, `floe`: `stack/bin/devnet.sh`, with readiness probes (Amaru's
   `peer probe --tip` past the seed tip; Floe's `/health` `.run.phase == "volatile"`).
-- `devnet-ref`: a one-shot that publishes the validator reference script from the claim
-  wallet (`subbit-console reference upload`), before claim starts. Genesis outputs are
-  coin-only, so the script can't be seeded.
+- `devnet-ref`: a one-shot that splits the funder's genesis output into freshly generated
+  `claim`, `consumer` (Echo) and `canary` wallets, then publishes the validator reference
+  script from claim (`subbit-console reference upload`), before claim starts. Genesis outputs
+  are coin-only, so the script can't be seeded.
 
 ## Echo
 
@@ -100,10 +99,10 @@ A fresh chain every launch (Amaru's forging window makes old chains unusable); k
 One pin file (URL + sha256 per binary, per platform) read by both `run.sh` (curl +
 `sha256sum -c` into `stack/.state/bin`) and nix (`fetchurl`):
 
-- `amaru`: upstream release tarball (`pragma-org/amaru`, `v10.11.20261204`);
+- `amaru`: upstream release tarball (`pragma-org/amaru`, `v10.11.20261210`);
 - `floe`: `kompact-io/floe` release `v0.1.2`;
-- `subbit-devnet-seed`: release asset of this repo, built by CI against Amaru's pinned
-  workspace with its nightly toolchain. Its source (`seed.rs`) moves somewhere tracked.
+- `amaru-seed`: `kompact-io/amaru-seed` release `v0.1.1`. It seeds one funder wallet;
+  `devnet-ref` splits those funds into the stack's three service wallets on chain.
 
 Linux x86-64 only to start.
 
@@ -130,8 +129,8 @@ Don't rediscover:
 
 ## Order
 
-1. Pins + fetch in `run.sh`; seed release CI. Then delete `stack/devnet/prepare.sh` and
-   move `seed.rs`.
+1. Pins + fetch in `run.sh`. The seed release CI is done; `stack/devnet/seed.rs` is deleted.
+   Then delete `stack/devnet/prepare.sh`.
 2. Fragments + `run.sh` composition; port canary onto it. Done, except `nix run .#stack`
    has never run.
 3. Console CLI gaps. Done.
