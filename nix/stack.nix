@@ -89,12 +89,15 @@
     availability.restart = "no";
   };
 
-  # The Echo app's wiring, shared by its console and smoke.
-  echoUrls = lib.concatStringsSep " " [
-    "http://${addr port.floe-http}"
-    "http://${addr port.index}"
-    "http://${addr port.echo-proxy}"
-  ];
+  # Each demo's wiring, shared by its console and smoke.
+  demoUrls = proxyPort:
+    lib.concatStringsSep " " [
+      "http://${addr port.floe-http}"
+      "http://${addr port.index}"
+      "http://${addr proxyPort}"
+    ];
+  echoUrls = demoUrls port.echo-proxy;
+  dddUrls = demoUrls port.ddd-proxy;
   httpReady = p: path: {
     http_get = {
       inherit host path;
@@ -252,8 +255,6 @@
       };
     };
 
-    # The Echo demo (devnet): the server, its metering proxy, subbit-app's dev build with a
-    # test store, and an on-demand smoke.
     echo = {
       echo-server = {
         command = "echo-server --addr ${host} --port ${toString port.echo-server}";
@@ -271,7 +272,6 @@
         };
         readiness_probe = httpReady port.echo-proxy "/v1/terms";
       };
-      # The test store carries the provider's terms, so it waits for the proxy.
       console = {
         command = "stack/bin/echo-console.sh ${toString port.echo-console} ${echoUrls}";
         depends_on = {
@@ -280,13 +280,51 @@
         };
         readiness_probe = httpReady port.echo-console "/dev-store.json";
       };
-      # Started on demand, from the TUI or `process-compose process start smoke`.
       smoke = {
         command = "stack/bin/echo-smoke.sh ${echoUrls} http://${addr port.claim-telemetry}";
         disabled = true;
         availability.restart = "no";
         depends_on = {
           echo-proxy.condition = "process_healthy";
+          subbit-claim.condition = "process_healthy";
+        };
+      };
+    };
+
+    # The DDD demo (devnet): server, chat app, paid-write proxy and Subbit console.
+    ddd = {
+      ddd-server = {
+        command = "ddd-server --listen ${addr port.ddd-server} --data ${runs}/current/ddd.redb";
+        readiness_probe = httpReady port.ddd-server "/ddd/v1/";
+      };
+      ddd-app = {
+        command = "darkhttpd \"$STACK_DDD_APP\" --addr ${host} --port ${toString port.ddd-app} --no-listing";
+        readiness_probe = httpReady port.ddd-app "/";
+      };
+      ddd-proxy = {
+        command = "node stack/apps/ddd/proxy/server.mjs ${toString port.ddd-proxy} http://${addr port.ddd-server} http://${addr port.gate} stack/apps/ddd/web";
+        depends_on = {
+          ddd-server.condition = "process_healthy";
+          subbit-gate.condition = "process_healthy";
+        };
+        readiness_probe = httpReady port.ddd-proxy "/v1/terms";
+      };
+      # The test store carries the provider's terms, so it waits for the proxy.
+      ddd-console = {
+        command = "stack/bin/ddd-console.sh ${toString port.ddd-console} ${dddUrls}";
+        depends_on = {
+          ddd-proxy.condition = "process_healthy";
+          subbit-index.condition = "process_healthy";
+        };
+        readiness_probe = httpReady port.ddd-console "/dev-store.json";
+      };
+      # Started on demand, from the TUI or `process-compose process start ddd-smoke`.
+      ddd-smoke = {
+        command = "stack/bin/ddd-smoke.sh ${dddUrls} http://${addr port.claim-telemetry}";
+        disabled = true;
+        availability.restart = "no";
+        depends_on = {
+          ddd-proxy.condition = "process_healthy";
           subbit-claim.condition = "process_healthy";
         };
       };

@@ -22,6 +22,7 @@
     };
     aiken.url = "github:aiken-lang/aiken";
     process-compose-flake.url = "github:Platonic-Systems/process-compose-flake";
+    ddd.url = "github:kompact-io/ddd/c3b51d8f8bff2eb856e6a7d11364a5fed73225ee";
   };
 
   outputs = inputs @ {
@@ -144,11 +145,15 @@
           aiken-lock-is-nix-compatible = aikenNix.lockIsNixCompatible;
           aiken-check = aikenNix.check;
           aiken-plutus-json-is-up-to-date = aikenNix.plutusJsonIsUpToDate;
+          ddd-proxy = pkgs.runCommand "ddd-proxy-tests" {nativeBuildInputs = [pkgs.nodejs_24];} ''
+            node --test ${./stack/apps/ddd}/proxy/server.test.mjs ${./stack/apps/ddd}/web/stamp-fetch.test.mjs ${./stack/apps/ddd}/web/payer.test.mjs
+            touch "$out"
+          '';
         };
         packages.echo-www = echoWwwNix;
         packages.subbit-app = appWww;
         # The e2e build: offers a served dev-store.json (packages/app/src/dev.js). The stack's
-        # Echo console only.
+        # Used only by the devnet consoles.
         packages.subbit-app-dev = appWww.overrideAttrs {
           pname = "subbit-app-dev";
           npmBuildScript = "build:e2e";
@@ -206,6 +211,12 @@
                 subbit-examples-echo-client
               ];
             }}/bin
+            if [[ ",''${STACK_APPS:-canary}," == *,ddd,* ]]; then
+              export PATH="${lib.getBin inputs'.ddd.packages.ddd-server}/bin:${pkgs.nodejs_24}/bin:$PATH"
+              export STACK_DDD_APP=${inputs'.ddd.packages.ddd-app}
+              export STACK_DDD_WASM=${inputs'.ddd.packages.ddd-wasm}
+              export STACK_STAMP_PKG=${echoWwwNix}/pkg
+            fi
             export STACK_CANARY_STATS=${config.packages.canary-stats}
             export STACK_APP_DEV=${config.packages.subbit-app-dev}
             exec "$(git rev-parse --show-toplevel)/stack/bin/run.sh" "$@"

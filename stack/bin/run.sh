@@ -73,6 +73,18 @@ for app in "${apps[@]}"; do
       need+=(echo-server echo-proxy echo-client subbit-console darkhttpd mktemp)
       layers+=:stack/apps/$app
       ;;
+    ddd)
+      [[ "$network" == devnet ]] || die "ddd requires STACK_NETWORK=devnet"
+      need+=(ddd-server node darkhttpd mktemp)
+      [[ -n "${STACK_DDD_APP:-}" && -f "$STACK_DDD_APP/index.html" ]] ||
+        die "set STACK_DDD_APP to the built DDD app directory or use the Nix launcher"
+      [[ -n "${STACK_DDD_WASM:-}" && -f "$STACK_DDD_WASM/ddd.js" && -f "$STACK_DDD_WASM/ddd_bg.wasm" ]] ||
+        die "set STACK_DDD_WASM to the DDD client's wasm-bindgen web output or use the Nix launcher"
+      export STACK_STAMP_PKG=${STACK_STAMP_PKG:-examples/echo/www/pkg}
+      [[ -f "$STACK_STAMP_PKG/subbit_stamp.js" && -f "$STACK_STAMP_PKG/subbit_stamp_bg.wasm" ]] ||
+        die "missing stamp WASM in $STACK_STAMP_PKG; see 'DDD' in stack/README.md"
+      layers+=:stack/apps/$app
+      ;;
     *) layers+=:stack/apps/$app ;;
   esac
 done

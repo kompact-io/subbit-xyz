@@ -1,0 +1,14 @@
+# Gate's catalog is keyed by path. ddd-proxy only asks Gate about PUTs.
+finality_depth = 1
+
+[terms.catalog.resources."/ddd/v1/b/{digest}"]
+cost = { Flat = 1_000_000 }
+description = "Store a DDD blob (PUT)"
+mime_type = "application/octet-stream"
+max_timeout_seconds = 10
+
+[terms.catalog.resources."/ddd/v1/r/{author}"]
+cost = { Flat = 1_000_000 }
+description = "Update a DDD ref (PUT)"
+mime_type = "application/octet-stream"
+max_timeout_seconds = 10

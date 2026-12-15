@@ -11,6 +11,10 @@
   echo-proxy = 6432;
   echo-console = 6433;
   echo-server = 3246;
+  ddd-console = 6436;
+  ddd-app = 6434;
+  ddd-proxy = 6435;
+  ddd-server = 3247;
   # The local devnet (stack/bin/devnet.sh). stack/devnet/*.toml name the Floe ones too.
   amaru-peer = 18420;
   amaru-submit = 18421;
