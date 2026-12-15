@@ -39,7 +39,9 @@ subbit-console.json
 
 # Canary stack state: VictoriaMetrics data and per-run dirs (logs, gate db, snapshots).
 # Its keys live in `stack/<network>/secrets/`, covered by `secrets/` above.
-stack/.state/
+examples/stack/.state/
+# Runtime data created by an earlier stack-launch attempt before paths were fixed.
+/examples/examples/stack/.state/
 # Private devnet fixtures, build checkouts and local run output.
 /tmp/
 # Older layouts
@@ -47,7 +49,7 @@ _runs/
 
 # Downloaded third-party assets (uPlot for canary's dashboard)
 .cache/
-stack/canary-stats/vendor/
+examples/canary/stats/vendor/
 
 # Internal working notes (docs/ holds what lasts)
 notes/

@@ -6,12 +6,12 @@ date: 2026-11-24
 
 ## Intro
 
-`packages/canary` drives simulated consumers through the full channel lifecycle
+`examples/canary` drives simulated consumers through the full channel lifecycle
 (`Open`, `Add`, `Close`, `Settle`/`Elapse`, `End`) against real Cardano preprod via
 Floe, and spends against a real `subbit-gate` on the same host. It is a consumer only: it is
 given the gate's URL and the index's URL, reads the provider's terms from the gate, and uses
 `subbit-console`'s engine for every chain step. The providers run beside it in the
-process-compose stack, as its `canary` app (`stack/README.md`).
+process-compose stack, as its `canary` app (`examples/stack/README.md`).
 
 It is both an end-to-end check and the L2 throughput benchmark. Measured numbers live in the
 repo root's [`results.md`](../../results.md).
@@ -23,7 +23,7 @@ signing is 50-60x slower.
 ## Running
 
 Canary runs as the `canary` process of the stack's `canary` app, once the index, the gate
-and claim are healthy. `stack/README.md` covers starting a scenario, stopping it and tidying.
+and claim are healthy. `examples/stack/README.md` covers starting a scenario, stopping it and tidying.
 The subcommands are `run`, `status` (which channels on chain are this run's, by stage) and
 `tidy`.
 

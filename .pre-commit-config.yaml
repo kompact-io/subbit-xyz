@@ -52,7 +52,7 @@
         {
           "always_run": true,
           "args": [],
-          "entry": "sh -c '\n  if [ -f .nix-prek-config.yaml ]; then\n    # PRE-COMMIT\n    grep -v \"^#\" .nix-prek-config.yaml | jq \".repos[].hooks[].entry |= gsub(\\\"/nix/store/[^/]+/bin/\\\"; \\\"\\\")\" > .pre-commit-config.yaml\n    git add .pre-commit-config.yaml\n    git add treefmt.toml\n    # STACK, for stack/bin/run.sh (nix/stack.nix)\n    rm -rf stack/compose && mkdir stack/compose\n    for f in /nix/store/ad21kailzz4xj94kaqmr353jqv8yypw1-stack-compose/*; do\n      { echo \"# Generated from nix/stack.nix by the nix-sync hook: do not edit.\"; grep -v \"^%YAML\" \"$f\"; } > \"stack/compose/$(basename \"$f\")\"\n    done\n    git add -A stack/compose\n  fi\n'\n",
+          "entry": "sh -c '\n  if [ -f .nix-prek-config.yaml ]; then\n    # PRE-COMMIT\n    grep -v \"^#\" .nix-prek-config.yaml | jq \".repos[].hooks[].entry |= gsub(\\\"/nix/store/[^/]+/bin/\\\"; \\\"\\\")\" > .pre-commit-config.yaml\n    git add .pre-commit-config.yaml\n    git add treefmt.toml\n  fi\n'\n",
           "exclude": "^$",
           "exclude_types": [],
           "fail_fast": false,

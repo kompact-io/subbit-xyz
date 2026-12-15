@@ -77,7 +77,7 @@ binds:** claim fires as soon as the batch total clears, so claim txs/min ≈ L2 
 
 ## Canary campaign 2026-12-10
 
-Eight canary runs on the local process-compose stack (`stack/bin/run.sh`), 2026-12-10 02:46–07:54
+Eight canary runs on the local process-compose stack (`examples/stack/bin/run.sh`), 2026-12-10 02:46–07:54
 UTC: smoke, firehose-1-1, firehose-8-8 and L1 saturation, first on devnet (amaru + Floe, ~2 s
 blocks), then on preprod (public, ~25 s blocks, shared). Build: `a8b9b8e` plus the uncommitted
 `docs-alignment` working tree (`0.0.0 (a8b9b8e-dirty)`), release binaries from `target/release`.
@@ -112,7 +112,7 @@ in the round its last End went final, so canary counted End 617 of 618 staged (s
 
 ### Smoke
 
-`stack/scenarios/smoke`: 8 consumers (steady ×2, jitter, bursty; vanilla/x402 half each), 10 s
+`examples/canary/scenarios/smoke`: 8 consumers (steady ×2, jitter, bursty; vanilla/x402 half each), 10 s
 rounds, 20 arrival rounds, `require_claim_win`. Claim `min_total` 10 ADA, `min_single` 0.7 ADA,
 close period 60 s.
 
@@ -180,7 +180,7 @@ lovelace).
 
 ### L1 saturation
 
-`stack/scenarios/l1-saturate`: §3's 24 h saturate shape compressed to ~25 min.
+`examples/canary/scenarios/l1-saturate`: §3's 24 h saturate shape compressed to ~25 min.
 `light` persona: deposit 15–18 ADA, 10–20 ADA of threshold Adds (top up to 16 at 7), routes
 `c`/`d` (500/2,500 lovelace, mean 1,500), pipeline 2, paced 60–120 ms. 60 s rounds, 25 arrival
 rounds, drain grace 40 rounds, `max_in_flight` 6, `require_claim_win` off, `chain_step_timeout`
@@ -284,7 +284,7 @@ rounds, drain grace 40 rounds, `max_in_flight` 6, `require_claim_win` off, `chai
   end), and the preprod l1-saturate canary wallet after the run (no later run started). There is
   no per-tx build → landing latency: the logs give submit-accepted → final only.
 
-Raw data: run dirs under `stack/.state/runs/` (logs, `vm/` snapshot reloadable with
+Raw data: run dirs under `examples/stack/.state/runs/` (logs, `vm/` snapshot reloadable with
 `victoria-metrics -storageDataPath=<run>/vm`). Koios dumps and analysis scripts live in the
 campaign scratch dir, not in the repo.
 

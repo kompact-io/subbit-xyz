@@ -18,12 +18,12 @@ members = [
   "packages/stamp",
   "packages/index",
   "packages/claim",
-  "packages/canary",
   "packages/console",
   "packages/wallet",
   ######### CARDANO ############
   # "packages/cardano-session",
   ######### EXAMPLE ############
+  "examples/canary",
   "examples/echo/server",
   "examples/echo/proxy",
   "examples/echo/client",
