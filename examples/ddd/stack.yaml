@@ -1,0 +1,103 @@
+# DDD example processes. This file is merged with the shared network/provider stack.
+---
+processes:
+  ddd-app:
+    command: darkhttpd "$STACK_DDD_APP" --addr 127.0.0.1 --port 6434 --no-listing
+    log_configuration:
+      disable_json: true
+      fields_order:
+        - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: examples/stack/.state/runs/current/ddd-app.log
+    readiness_probe:
+      failure_threshold: 60
+      http_get:
+        host: 127.0.0.1
+        path: /
+        port: 6434
+      period_seconds: 2
+      timeout_seconds: 5
+  ddd-console:
+    command: examples/stack/bin/ddd-console.sh 6436 http://127.0.0.1:18423 http://127.0.0.1:7823 http://127.0.0.1:6435
+    depends_on:
+      ddd-proxy:
+        condition: process_healthy
+      subbit-index:
+        condition: process_healthy
+    log_configuration:
+      disable_json: true
+      fields_order:
+        - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: examples/stack/.state/runs/current/ddd-console.log
+    readiness_probe:
+      failure_threshold: 60
+      http_get:
+        host: 127.0.0.1
+        path: /dev-store.json
+        port: 6436
+      period_seconds: 2
+      timeout_seconds: 5
+  ddd-proxy:
+    command: node examples/ddd/stack/proxy/server.mjs 6435 http://127.0.0.1:3247 http://127.0.0.1:7822 examples/ddd/stack/web
+    depends_on:
+      ddd-server:
+        condition: process_healthy
+      subbit-gate:
+        condition: process_healthy
+    log_configuration:
+      disable_json: true
+      fields_order:
+        - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: examples/stack/.state/runs/current/ddd-proxy.log
+    readiness_probe:
+      failure_threshold: 60
+      http_get:
+        host: 127.0.0.1
+        path: /v1/terms
+        port: 6435
+      period_seconds: 2
+      timeout_seconds: 5
+  ddd-server:
+    command: ddd-server --listen 127.0.0.1:3247 --data examples/stack/.state/runs/current/ddd.redb
+    log_configuration:
+      disable_json: true
+      fields_order:
+        - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: examples/stack/.state/runs/current/ddd-server.log
+    readiness_probe:
+      failure_threshold: 60
+      http_get:
+        host: 127.0.0.1
+        path: /ddd/v1/
+        port: 3247
+      period_seconds: 2
+      timeout_seconds: 5
+  ddd-smoke:
+    availability:
+      restart: "no"
+    command: examples/ddd/smoke.sh http://127.0.0.1:18423 http://127.0.0.1:7823 http://127.0.0.1:6435 http://127.0.0.1:9824
+    depends_on:
+      ddd-proxy:
+        condition: process_healthy
+      subbit-claim:
+        condition: process_healthy
+    log_configuration:
+      disable_json: true
+      fields_order:
+        - message
+      flush_each_line: true
+      no_color: true
+      no_metadata: true
+    log_location: examples/stack/.state/runs/current/ddd-smoke.log
+version: "0.5"

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DDD paid write demo</title>
+  <h1>DDD paid write demo</h1>
+  <p>
+    Use a throwaway devnet stamp setup from the local console. It contains a
+    signing key and stays in this page’s memory.
+  </p>
+  <p>
+    <a href="/.well-known/subbit">Provider terms</a>. The test writes one small
+    public blob, not a chat message.
+  </p>
+  <form>
+    <label
+      >Devnet stamp setup <input type="password" autocomplete="off" required
+    /></label>
+    <button>Connect and show quote</button>
+  </form>
+  <button id="write" disabled>Pay and write test blob</button>
+  <p id="status" role="status"></p>
+  <script type="module" src="/smoke.mjs"></script>
+</html>

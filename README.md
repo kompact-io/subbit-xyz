@@ -18,7 +18,7 @@ Status: alpha, under active development. Test funds only.
 ## Try it
 
 The [Echo demo](examples/echo/README.md) runs on a private devnet, no faucet needed:
-`STACK_NETWORK=devnet STACK_APPS=echo stack/bin/run.sh`.
+`STACK_NETWORK=devnet STACK_APPS=echo nix run ./examples#stack`.
 
 ## Repo
 
@@ -31,7 +31,7 @@ $ tree -L 1
 ├── aiken     # Aiken on-chain validators
 ├── docs      # ADRs, designs, glossary, backlog
 ├── examples  # Example integrations (echo demo, vanilla + x402)
-├── packages  # Rust workspace: gate, console, canary, etc.
+├── packages  # Rust workspace: gate, console, etc.
 ├── flake.lock
 └── flake.nix
 ```
@@ -44,13 +44,14 @@ $ tree -L 1
     independently of `gate`), and the chain indexer `subbit-index` (plus
     `mock-index`, and `subbit_index::fake` for tests).
   - (Mostly) Consumer side: `console` (wallet + tx-building engine and CLI -- the
-    shared library the CLI, wasm web UI, and `canary` all build on) and
+    shared library the CLI and wasm web UI build on) and
     `stamp` (the client-side library that authenticates requests against a
     `gate`).
   - Shared: `core`, `cost`, `config`, `tx`, `wallet`, `floe`, `telemetry`,
     `l1-dto`, `l2-dto`, `gate-dto`, `index-dto-http`, `index-client`, `build-info`.
-  - Testing: `canary` (load-test/e2e harness against real Cardano preprod --
-    see `docs/design/canary.md`, `results.md`), `conformance` (Aiken/Rust cross-checks).
+  - Testing: `conformance` (Aiken/Rust cross-checks).
+- **`examples/canary/`** -- Canary's crate, scenarios, and dashboard (see
+  `docs/design/canary.md` and `results.md`).
 - **`docs/`** -- `adrs/` (design decisions and their rationale), `design/`
   (specs and component designs), `glossary.md` (shared terminology),
   `backlog.md` (open work).
@@ -59,8 +60,9 @@ $ tree -L 1
 
 ## Running `canary`
 
-`canary` runs as an app of the process-compose stack, on Cardano preprod by default.
-See the [stack guide](stack/README.md).
+Canary runs as an app of the process-compose stack, on Cardano preprod by default.
+Run the default smoke scenario with `nix run ./examples#stack`; see the
+[stack guide](examples/stack/README.md).
 
 ## Deployment
 

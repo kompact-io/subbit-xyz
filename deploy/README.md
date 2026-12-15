@@ -9,7 +9,7 @@ Write a provider's configs and keys, then check them:
 
 ```sh
 subbit-gate-setup setup deploy/adhoc     # a walkthrough; --defaults to script it
-subbit-gate-setup check deploy/adhoc --overlay stack/scenarios/smoke
+subbit-gate-setup check deploy/adhoc --overlay examples/canary/scenarios/smoke
 ```
 
 Fund the claim wallet it prints with a plain utxo of at least 4 ₳, for collateral.

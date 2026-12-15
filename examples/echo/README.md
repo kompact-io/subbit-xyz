@@ -5,20 +5,20 @@ Subbit Gate to authorize the request before forwarding it to the Echo server.
 
 ## Run the local demo
 
-On a private devnet, with no external wallet or faucet ([stack](../../stack/README.md#devnet)
+On a private devnet, with no external wallet or faucet ([stack](../stack/README.md#devnet)
 has the one-off tool setup):
 
 ```sh
 # from repo root
-STACK_NETWORK=devnet STACK_APPS=echo stack/bin/run.sh
+STACK_NETWORK=devnet STACK_APPS=echo nix run ./examples#stack
 ```
 
 1. Open the [Subbit console](http://127.0.0.1:6433/): Settings → Data → **Load test store**.
 2. Open a channel to `echo`; once it is final, **Copy stamp setup**.
 3. Paste it into [Echo](http://127.0.0.1:6432/), connect, and send a request.
 
-The stack's on-demand `smoke` job (`F7`) does the same from the CLI and waits for Claim's
-`Sub` ([stack](../../stack/README.md#echo)).
+The stack's `echo-smoke` process does the same from the CLI and waits for Claim's
+`Sub` ([stack](../stack/README.md#echo)).
 
 ## Test paid requests without a blockchain
 

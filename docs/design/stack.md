@@ -10,9 +10,9 @@ One process-compose stack runs everything local: a **base** (the network) plus a
 **apps** on top. It replaces `canary-stack`, `echo-stack` and the standalone devnet.
 
 ```sh
-STACK_NETWORK=devnet  STACK_APPS=echo        stack/bin/run.sh   # Echo demo
-STACK_NETWORK=devnet  STACK_APPS=echo,canary stack/bin/run.sh   # Echo + load
-STACK_NETWORK=preprod STACK_APPS=canary      stack/bin/run.sh   # today's canary stack
+STACK_NETWORK=devnet  STACK_APPS=echo        nix run ./examples#stack   # Echo demo
+STACK_NETWORK=devnet  STACK_APPS=echo,canary nix run ./examples#stack   # Echo + load
+STACK_NETWORK=preprod STACK_APPS=canary      nix run ./examples#stack   # today's canary stack
 ```
 
 Non-nix users are first class: every binary is either built by cargo/npm from this repo or
@@ -20,34 +20,37 @@ fetched as a pinned release. Nix is a convenience, never a requirement.
 
 ## Launcher
 
-`stack/bin/run.sh` is the only launcher. `nix run .#stack` is a wrapper that puts the
-nix-built binaries on `PATH` and execs it. Every process finds binaries by name, so the
-`portable` vs store-path split in `nix/*-stack.nix` goes away.
+`examples/stack/bin/run.sh` is the only launcher. `nix run ./examples#stack`
+is a wrapper that puts the nix-built binaries on `PATH` and execs it. For DDD,
+use `nix run ./examples#stack-ddd`; the root flake remains independent of DDD.
 
 `run.sh`:
 
 1. resolves binaries: `$STACK_BIN`, else `target/release`, else `target/debug`; fetched
-   binaries from `stack/.state/bin` (see [Pins](#pins));
-2. checks everything the selected fragments need is on `PATH`;
-3. sources `stack/bin/prehook.sh` (run dir, `runs/current`, log env);
-4. execs `process-compose -f stack/compose/<network>.yaml -f stack/compose/provider.yaml
--f stack/compose/<app>.yaml ...`.
+   binaries from `examples/stack/.state/bin` (see [Pins](#pins));
+2. selects the fragments and config layers, then checks the prerequisites;
+3. creates the run directory, sets `runs/current` and exports the config layers and log env;
+4. execs `process-compose -f examples/stack/compose/<network>.yaml -f examples/stack/compose/provider.yaml
+ -f examples/<app>/stack.yaml ...`.
 
-process-compose merges the files. Fragments are generated from nix (one source for
-`nix/ports.nix`), checked in, and kept in sync by the nix-sync hook.
+process-compose merges the files. The YAML fragments are the editable source of
+truth: shared network/provider fragments live in `examples/stack/compose/`, and
+each app's fragment is colocated at `examples/<app>/stack.yaml`.
 
-On-demand jobs (`smoke`, `canary-tidy`) are `disabled: true`; start them from the TUI
-(`F7`). Nothing stops the stack except the user or a failing one-shot.
+Each selected example automatically runs its own smoke process; Canary's
+default `smoke` scenario is its validation. Only on-demand jobs such as
+`canary-tidy` are disabled until explicitly started.
 
 ## Fragments
 
-| Fragment   | Processes                                                                                          |
-| ---------- | -------------------------------------------------------------------------------------------------- |
-| `devnet`   | `devnet-seed` (one-shot) → `amaru` → `floe` → `devnet-ref` (one-shot) → `chain-ready`              |
-| `preprod`  | none: Floe is remote                                                                               |
-| `provider` | `setup` → `subbit-index`, `subbit-gate`, `subbit-claim`                                            |
-| `canary`   | `canary-init`, `canary`, `canary-tidy` (on demand), VictoriaMetrics, `canary-stats`, `vm-snapshot` |
-| `echo`     | `echo-server`, `echo-proxy`, `console`, `smoke` (on demand)                                        |
+| Fragment   | Processes                                                                                       |
+| ---------- | ----------------------------------------------------------------------------------------------- |
+| `devnet`   | `devnet-seed` (one-shot) → `amaru` → `floe` → `devnet-ref` (one-shot) → `chain-ready`           |
+| `preprod`  | none: Floe is remote                                                                            |
+| `provider` | `setup` → `subbit-index`, `subbit-gate`, `subbit-claim`                                         |
+| `canary`   | `canary-init`, `canary` (smoke scenario), `canary-tidy` (on demand), VictoriaMetrics, dashboard |
+| `echo`     | `echo-server`, `echo-proxy`, `console`, `echo-smoke` (automatic)                                |
+| `ddd`      | DDD server, proxy, console, and `ddd-smoke` (automatic)                                         |
 
 Cross-fragment dependencies name a process that every base provides: `provider` depends on
 a `chain-ready` one-shot, which on devnet waits on `devnet-ref` and on preprod is a probe
@@ -57,33 +60,32 @@ of Floe.
 
 Three layers, each loaded over the previous:
 
-1. **base**: `stack/<network>/<service>.toml`, plus `secrets/` (gitignored);
-2. **app / scenario**: `stack/scenarios/<name>/<service>.toml` (canary), or
-   `stack/apps/<app>/<service>.toml` (echo's gate terms and catalog);
-3. **run**: `stack/.state/runs/current/<service>.toml`, values that exist only once a
+1. **base**: `examples/stack/<network>/<service>.toml`, plus `secrets/` (gitignored);
+2. **app / scenario**: `examples/canary/scenarios/<name>/<service>.toml` (canary), or
+   `examples/echo/config/<service>.toml` (Echo's gate terms and catalog);
+3. **run**: `examples/stack/.state/runs/current/<service>.toml`, values that exist only once a
    chain is up, e.g. devnet's profile path and wallet keys. Written by `devnet-seed`;
    absent on preprod.
 
 Service tuning (poll intervals, claim thresholds) lives in these files, not in env
-overrides in nix. Env in fragments is wiring only: listen addresses and URLs from
-`ports.nix`.
+overrides in Nix. Process wiring, including listeners and URLs, is defined directly
+in the shared and per-example YAML fragments.
 
 ## Devnet
 
 A fresh chain every launch (Amaru's forging window makes old chains unusable); keys in
-`stack/devnet/secrets/` persist across launches. Chain state lives in the run dir.
+`examples/stack/devnet/secrets/` persist across launches. Chain state lives in the run dir.
 
-- `devnet-seed` (`stack/bin/devnet.sh seed`): `subbit-devnet-seed` writes the Amaru chain
-  and ledger stores, the Floe seed archive, and `profile.json` (network params, clock,
-  wallets). Genesis funds every wallet the stack needs, generously: `claim` (several
-  outputs, so it has fuel and collateral), `consumer` (Echo) and `canary`, each a fresh key
-  per launch. It writes the run layer: `devnet_profile` for claim and canary, and each
-  service's wallet key.
-- `amaru`, `floe`: `stack/bin/devnet.sh`, with readiness probes (Amaru's
+- `devnet-seed` (`examples/stack/bin/devnet.sh seed`): `amaru-seed` writes the Amaru chain and ledger
+  stores, `profile.json` (network params, clock, protocol parameters, anchor) and Floe's seed
+  archives (`snapshots/testnet_42/`). Stack-side key generation adds the wallets. It writes
+  the run layer: `devnet_profile` for claim and canary, and each service's wallet key.
+- `amaru`, `floe`: `examples/stack/bin/devnet.sh`, with readiness probes (Amaru's
   `peer probe --tip` past the seed tip; Floe's `/health` `.run.phase == "volatile"`).
-- `devnet-ref`: a one-shot that publishes the validator reference script from the claim
-  wallet (`subbit-console reference upload`), before claim starts. Genesis outputs are
-  coin-only, so the script can't be seeded.
+- `devnet-ref`: a one-shot that splits the funder's genesis output into freshly generated
+  `claim`, `consumer` (Echo) and `canary` wallets, then publishes the validator reference
+  script from claim (`subbit-console reference upload`), before claim starts. Genesis outputs
+  are coin-only, so the script can't be seeded.
 
 ## Echo
 
@@ -97,13 +99,14 @@ A fresh chain every launch (Amaru's forging window makes old chains unusable); k
 
 ## Pins
 
-One pin file (URL + sha256 per binary, per platform) read by both `run.sh` (curl +
-`sha256sum -c` into `stack/.state/bin`) and nix (`fetchurl`):
+Subbit owns `examples/stack/assets.json` (URL + sha256 per asset, per platform for devnet tools).
+Explicit setup via `bash examples/stack/bin/prepare.sh devnet` checks hashes and installs into
+`examples/stack/.state/bin`; the optional Nix package `stack-devnet-tools` uses the same pins:
 
-- `amaru`: upstream release tarball (`pragma-org/amaru`, `v10.11.20261204`);
+- `amaru`: upstream release tarball (`pragma-org/amaru`, `v10.11.20261210`);
 - `floe`: `kompact-io/floe` release `v0.1.2`;
-- `subbit-devnet-seed`: release asset of this repo, built by CI against Amaru's pinned
-  workspace with its nightly toolchain. Its source (`seed.rs`) moves somewhere tracked.
+- `amaru-seed`: `kompact-io/amaru-seed` release `v0.1.1`. It seeds one funder wallet;
+  `devnet-ref` splits those funds into the stack's three service wallets on chain.
 
 Linux x86-64 only to start.
 
@@ -126,16 +129,15 @@ Don't rediscover:
   `equalsByteString` and Amaru refused Claim's `Sub`.
 - The console finds a reference script at a provider's own address (`Ctx::references`).
 
-`stack/README.md` is the user doc; this file is the plan and is deleted once landed.
+`examples/stack/README.md` is the user guide; this file records implementation
+notes for the completed refactor.
 
 ## Order
 
-1. Pins + fetch in `run.sh`; seed release CI. Then delete `stack/devnet/prepare.sh` and
-   move `seed.rs`.
-2. Fragments + `run.sh` composition; port canary onto it. Done, except `nix run .#stack`
-   has never run.
+1. Shared pins and explicit setup. Done; the launcher no longer fetches assets.
+2. Fragments + `run.sh` composition; port canary onto it. Done.
 3. Console CLI gaps. Done.
 4. `devnet` fragment, seeded wallets, `devnet-ref`. Done.
 5. `echo` fragment: console dev build + dev store, smoke. Done; browser flow verified
    2026-12-10.
-6. Deletions, `stack/README.md`, backlog. Done.
+6. Deletions, `examples/stack/README.md`, backlog. Done.

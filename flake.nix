@@ -21,7 +21,6 @@
       inputs.rust-overlay.follows = "rust-overlay";
     };
     aiken.url = "github:aiken-lang/aiken";
-    process-compose-flake.url = "github:Platonic-Systems/process-compose-flake";
   };
 
   outputs = inputs @ {
@@ -36,7 +35,6 @@
         inputs.treefmt-nix.flakeModule
         inputs.rust-flake.flakeModules.default
         inputs.rust-flake.flakeModules.nixpkgs
-        inputs.process-compose-flake.flakeModule
       ];
       systems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
       perSystem = {
@@ -77,11 +75,8 @@
               # PRE-COMMIT
               pkgs.prek
               pkgs.jless
-              # stack
-              pkgs.process-compose
-              pkgs.darkhttpd
-              pkgs.victoriametrics
               pkgs.just
+              pkgs.patchelf
             ]
             ++ lib.concatMap (crate: crate.crane.args.nativeBuildInputs) (lib.attrValues config.rust-project.crates);
 
@@ -116,7 +111,6 @@
           consoleWasm = consoleWasmNix.consoleWasm;
           wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_130;
         };
-        stack = import ./nix/stack.nix {inherit lib pkgs;};
       in {
         checks = {
           aiken-lock-is-nix-compatible = aikenNix.lockIsNixCompatible;
@@ -126,17 +120,13 @@
         packages.echo-www = echoWwwNix;
         packages.subbit-app = appWww;
         # The e2e build: offers a served dev-store.json (packages/app/src/dev.js). The stack's
-        # Echo console only.
+        # Used only by the devnet consoles.
         packages.subbit-app-dev = appWww.overrideAttrs {
           pname = "subbit-app-dev";
           npmBuildScript = "build:e2e";
         };
         packages.subbit-console-wasm = consoleWasmNix.consoleWasm;
-        packages.canary-stats = import ./nix/canary-stats.nix {
-          inherit pkgs;
-          page = ./stack/canary-stats/index.html;
-        };
-        # Its own module so that, being Linux only, it can be absent elsewhere.
+        # Expose these only on supported platforms.
         imports = [
           {
             packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -147,41 +137,6 @@
             };
           }
         ];
-        # The stack (docs/design/stack.md): the checkout's stack/bin/run.sh with the nix-built
-        # binaries. Its fragments are stack/compose/, kept in sync with `stack-compose` by the
-        # nix-sync hook.
-        packages.stack-compose = stack.compose;
-        packages.stack = pkgs.writeShellApplication {
-          name = "stack";
-          runtimeInputs = [
-            pkgs.git
-            pkgs.process-compose
-            pkgs.curl
-            pkgs.jq
-            pkgs.coreutils
-            pkgs.util-linux
-            pkgs.victoriametrics
-            pkgs.darkhttpd
-          ];
-          text = ''
-            export STACK_BIN=${pkgs.symlinkJoin {
-              name = "stack-bin";
-              paths = with config.packages; [
-                subbit-index
-                subbit-gate
-                subbit-claim
-                subbit-canary
-                subbit-console
-                subbit-examples-echo-server
-                subbit-examples-echo-proxy
-                subbit-examples-echo-client
-              ];
-            }}/bin
-            export STACK_CANARY_STATS=${config.packages.canary-stats}
-            export STACK_APP_DEV=${config.packages.subbit-app-dev}
-            exec "$(git rev-parse --show-toplevel)/stack/bin/run.sh" "$@"
-          '';
-        };
         rust-project = {
           src = lib.fileset.toSource {
             root = ./.;
@@ -218,7 +173,6 @@
           settings.excludes = [
             "treefmt.toml"
             ".pre-commit-config.yaml"
-            "stack/compose/*"
           ];
           programs = {
             prettier.enable = true;
@@ -246,7 +200,7 @@
               nix-sync = {
                 enable = true;
                 name = "nix-sync";
-                description = "Copy nix-generated configs to committed files (${precommitConfig}, ${treefmtConfig}, the stack configs), without nix store paths";
+                description = "Copy Nix-generated configs to committed files (${precommitConfig}, ${treefmtConfig}), without nix store paths";
                 entry = ''
                   sh -c '
                     if [ -f ${nixPrekConfig} ]; then
@@ -254,12 +208,6 @@
                       grep -v "^#" ${nixPrekConfig} | jq ".repos[].hooks[].entry |= gsub(\"/nix/store/[^/]+/bin/\"; \"\")" > ${precommitConfig}
                       git add ${precommitConfig}
                       git add ${treefmtConfig}
-                      # STACK, for stack/bin/run.sh (nix/stack.nix)
-                      rm -rf stack/compose && mkdir stack/compose
-                      for f in ${stack.compose}/*; do
-                        { echo "# Generated from nix/stack.nix by the nix-sync hook: do not edit."; grep -v "^%YAML" "$f"; } > "stack/compose/$(basename "$f")"
-                      done
-                      git add -A stack/compose
                     fi
                   '
                 '';
